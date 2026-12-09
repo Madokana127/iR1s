@@ -1,0 +1,432 @@
+# iR1s 示例配置（请复制为 config.local.yaml 后按需修改）
+# 分层加载顺序：内置默认值 -> 配置文件 -> 环境变量覆盖
+# 注意：切勿把真实 API Key 提交到版本库（config.local.yaml 已加入 .gitignore）
+
+# 运行适配器类型：sim（模拟群聊，默认）| qqbot（官方 QQ Bot）
+adapter: sim
+
+llm:
+  # 模型提供方列表（仅支持 openai 兼容接口或 anthropic）
+  providers:
+    - name: main-openai
+      kind: openai
+      # 请替换为实际 API 地址（占位示例地址）
+      baseUrl: https://api.example.com/v1
+      # 推荐通过环境变量提供密钥；也可临时填写 apiKey 字段（注意保密）
+      apiKeyEnv: OPENAI_API_KEY
+      # 可选：网关所需的额外 HTTP 请求头（键名按大小写不敏感合并，可覆盖默认值）
+      # headers:
+      #   X-Custom-Header: custom-value
+      # 可选（仅 openai 提供方）：o 系列等模型可显式切换参数与指令角色（默认 max_tokens 与 system）
+      # maxTokensParam: max_tokens # max_tokens | max_completion_tokens
+      # instructionRole: system    # system | developer
+      # 可选：应答器输出协议模式（默认 tools，可由 scripts/probe-protocol.ts 探测建议）
+      # protocolMode: tools        # tools | json
+
+    - name: backup-anthropic
+      kind: anthropic
+      baseUrl: https://api.example.com
+      apiKeyEnv: ANTHROPIC_API_KEY
+
+  # 模型槽位映射：provider 必须引用上方 providers 中的 name
+  slots:
+    # 必填：主对话模型（也可在单槽位覆盖 contextWindow / maxOutputTokens / maxTokensParam / instructionRole / protocolMode）
+    chat:
+      provider: main-openai
+      model: gpt-4o-mini
+      contextWindow: 16384
+      maxOutputTokens: 1024
+      # maxTokensParam: max_completion_tokens
+      # instructionRole: developer
+      # protocolMode: tools
+    # 必填：图片与表情包视觉理解模型
+    vision:
+      provider: main-openai
+      model: gpt-4o-mini
+      contextWindow: 16384
+      maxOutputTokens: 1024
+    # 可选：低成本发言门控模型
+    # gate:
+    #   provider: main-openai
+    #   model: gpt-4o-mini
+    # 可选：向量嵌入模型
+    # embedding:
+    #   provider: main-openai
+    #   model: text-embedding-3-small
+
+store:
+  # 数据目录（SQLite 数据库与媒体缓存存放位置）。
+  # 留空或设为 null 时自动按系统选用默认用户数据目录：
+  #   Windows: %APPDATA%\ir1s
+  #   macOS:   ~/Library/Application Support/ir1s
+  #   Linux:   $XDG_DATA_HOME/ir1s 或 ~/.local/share/ir1s
+  dataDir: null
+
+groups:
+  # 允许机器人参与的群白名单（默认空列表，表示默认拒绝所有群；run 启动必须至少配置一个群）
+  # 注意：adapter 为 qqbot 时必须填写 group_openid（不是数字 QQ 群号），可通过以下命令只读获取：
+  #   ir1s qqbot-probe --app-id <AppID> --secret-file <密钥文件> --list-groups
+  allowlist: []
+
+logging:
+  # 日志级别：debug | info | warn | error
+  level: info
+  # 日志输出格式：pretty | json
+  format: pretty
+
+persona:
+  # 人设 Markdown 文件路径（留空或设为 null 时使用内置默认中性人设；可参考 examples/persona.example.md）
+  file: null
+
+behavior:
+  # 默认群活跃度档位：quiet（基本只回应点名）| normal（适度闲聊）| lively（较活跃）
+  activity: normal
+  # 显式呼唤别名列表（仅作弱信号，需满足词边界；不依赖昵称/群名片）
+  aliases: []
+  # 忽略的黑名单用户 ID 列表（填写稳定 userId，不要填昵称）
+  blacklistUserIds: []
+  # 已知的其他机器人稳定 userId 列表（写入本列表或平台标记 author.bot=true 会触发机器人识别）
+  knownBotIds: []
+  # 是否回应其他机器人的 @ 或引用（布尔，默认 true；即使开启也仅限 @/引用，绝不对机器人自发插话；设为 false 完全忽略）
+  allowReplyToBots: true
+  # 可选的旧版机器人每群/全局额外频控（单位：次/分钟 或 次/小时，默认 null 关闭；禁止填 0，必须设 null 或省略才关闭）
+  botReplyMaxPerMinute: null
+  botReplyMaxPerHour: null
+  botReplyGlobalMaxPerMinute: null
+  botReplyGlobalMaxPerHour: null
+  # 可选的同发言者短时防刷熔断（默认 enabled=false 关闭；开启后仅约束自发插话与机器人，真人的 @/引用默认豁免）
+  speakerReplyLoopBreaker:
+    # 是否启用（默认 false；设为 false 显式关闭，不通过 0 关闭）
+    enabled: false
+    # 统计滑动窗口（毫秒，默认 180000ms，最小 1000，不支持 0）
+    windowMs: 180000
+    # 窗口内同发言者最大回复轮次（次/窗口，默认 3，最小 1，不支持 0）
+    maxReplies: 3
+    # 是否对非机器人的真人 @/引用免除熔断（默认 true；设 false 时熔断一并作用于真人点名）
+    exemptHumanMentions: true
+  # 每群每分钟机器人最多发言条数（条/分钟，默认 3，最小 1，不支持 0）
+  maxBotMessagesPerMinute: 3
+  # 单次应答最多允许发送的消息条数
+  maxReplyMessages: 4
+  # 单条应答消息允许的最大字符数（按 Unicode 码位计）
+  maxReplyChars: 200
+  # 被点名且 tools 模式首次返回 parse_error 时，是否允许唯一一次重试切到 json 模式（默认关闭）
+  retryJsonFallbackOnParseError: false
+  # 单轮对话总截止时间（毫秒，覆盖模型调用、重试与退避）
+  turnTimeoutMs: 45000
+  # 停止会话时等待本地排队任务收尾的最长时限（毫秒，超时后强制放弃未完成等待）
+  stopTimeoutMs: 2000
+  # 整个运行时 stop() 的总超时时限（毫秒，超时后强制收尾避免信号退出挂死）
+  runtimeStopTimeoutMs: 5000
+  # 思考/打字期间到达的新消息达到该条数时触发重规划（最多重规划一次）
+  replanNewMessageThreshold: 3
+  # 当本轮上下文已读消息被撤回或编辑时的处理方式：replan（重规划一次）| discard（丢弃本轮）
+  contextInvalidationAction: replan
+  # 收到平台 muted/removed 拒绝后，允许尝试一次恢复探测的最小间隔（毫秒，0 表示仅等恢复事件）
+  unsendableProbeIntervalMs: 300000
+  # 已确认发送的机器人消息写入本地库失败时的最大重试次数
+  persistMaxRetries: 2
+  # 群会话长时间无事件且无待处理工作时的空闲回收时限（毫秒，0 表示不按空闲定时回收）
+  sessionIdleTtlMs: 1800000
+  # 内存中最多同时保留的群会话数量上限
+  maxSessions: 200
+  # 每次送入上下文的最近消息条数
+  contextMessages: 30
+  # 机器人刚发言后的冷却时长（毫秒，期间降低主动发言概率）
+  cooldownMs: 30000
+  # 冷却期内的概率衰减系数（0~1）
+  cooldownProbabilityFactor: 0.2
+  # 被 @ 或被引用时的最大防抖合并等待时间（毫秒，上限 2000）
+  mentionDebounceMs: 800
+  # 命中显式别名弱信号时叠加的概率增量（0~1）
+  weakAliasBoost: 0.15
+  # 短时复读检测的时间窗口（毫秒，0 表示关闭）
+  repeatWindowMs: 60000
+  # 同一内容在窗口内重复达到该次数后抑制触发（最小 2）
+  repeatThreshold: 3
+  # 真人点名调用配额（滑动窗口，调用模型前扣取；不支持 0；按每分钟折算上限 120 / 3600 / 48000）
+  mentionQuota:
+    # 滑动窗口时长（毫秒，默认 60000ms，最小 1000）
+    windowMs: 60000
+    # 单用户每窗口最大点名次数（次/窗口，默认 60；折算上限 120 次/分钟）
+    perUser: 60
+    # 单群每窗口最大点名次数（次/窗口，默认 1800；折算上限 3600 次/分钟）
+    perGroup: 1800
+    # 全局跨群每窗口最大点名次数（次/窗口，默认 24000；折算上限 48000 次/分钟）
+    global: 24000
+  # 机器人点名调用配额（默认为真人的一半；不支持 0；按每分钟折算上限 120 / 3600 / 48000）
+  botMentionQuota:
+    # 滑动窗口时长（毫秒，默认 60000ms，最小 1000）
+    windowMs: 60000
+    # 单机器人每窗口最大点名次数（次/窗口，默认 30；折算上限 120 次/分钟）
+    perUser: 30
+    # 单群对机器人每窗口最大回复次数（次/窗口，默认 900；折算上限 3600 次/分钟）
+    perGroup: 900
+    # 全局跨群对机器人每窗口最大回复次数（次/窗口，默认 12000；折算上限 48000 次/分钟）
+    global: 12000
+  # 各活跃度档位的防抖、合并上限与基础发言概率
+  tiers:
+    quiet:
+      allowNonMention: true
+      baseProbability: 0.015
+      debounceMs: 2500
+      maxCoalesceMs: 5000
+    normal:
+      allowNonMention: true
+      baseProbability: 0.07
+      debounceMs: 4500
+      maxCoalesceMs: 9000
+    lively:
+      allowNonMention: true
+      baseProbability: 0.14
+      debounceMs: 6000
+      maxCoalesceMs: 12000
+
+budget:
+  # 全局每日 token 总上限（所有群与所有尝试共用，默认 5000000）
+  dailyTokens: 5000000
+  # 可选：单群每日 token 上限（默认 null 不限制；非速率限制默认只做全局，显式设置 >= 1 整数才生效，禁止填 0）
+  perGroupDailyTokens: null
+  # 为被动点名（@或引用）保留的预算比例（0~0.95；非点名达到 1-ratio 后即停止主动发言）
+  reservedForMentionsRatio: 0.2
+  # 预留输入 token 的悲观安全系数（1~3，默认 1.25；最大超支严格受限于在途请求尚未结算时的估算误差之和）
+  inputReserveMultiplier: 1.25
+  # 硬上限耗尽后的降级动作：silent（静默）| fixed_reply（限频固定回复）
+  degradeAction: silent
+  # degradeAction 为 fixed_reply 时发送的固定提示语
+  fixedDegradeReply: 今天聊得太开心了，稍微休息一会儿再继续～
+  # 固定降级回复的每群冷却时长（毫秒，下限 1000）
+  fixedReplyCooldownMs: 300000
+  # 按日清零的时区偏移（分钟，默认 480 即 UTC+8 零点）
+  dayResetOffsetMinutes: 480
+  # 陈旧预算预留的超时对账阈值（毫秒，默认 120000，应大于两倍单轮截止时间；超过后在重启对账时悲观结算为已用）
+  staleReservationMs: 120000
+
+send:
+  # 账号级每分钟最大发送条数（条/分钟，默认 12，同一账号下所有群叠加计算，不支持 0）
+  accountPerMinute: 12
+  # 单群每分钟最大发送条数（条/分钟，默认 4，不支持 0）
+  groupPerMinute: 4
+  # 全局每日最大发送消息条数（条/天，默认 4096，最大 65536；按日界线 dayResetOffsetMinutes 跨重启持久化清零；不支持 0）
+  dailyMaxMessages: 4096
+  # 安全模式：开启后使用更保守的账号级发送上限（适合个人号防风控）
+  safeMode: false
+  # 可选：显式指定安全模式下的账号每分钟上限（不填时按 accountPerMinute 的 40% 保守折算）
+  # safeModeAccountPerMinute: 4
+  # 收到限频或风控信号后的暂停时长（毫秒），期间丢弃已过期计划
+  pauseOnRateLimitMs: 60000
+  # 等待适配器返回发送回执的最长时限（毫秒），超时后按结果未知结算并释放群发送队列
+  ackTimeoutMs: 15000
+
+humanize:
+  # 是否启用句末标点自动断句
+  enableSplit: true
+  # 低于该字数（按字形簇计）的短句不拆分
+  minSplitChars: 18
+  # 单段最小字数（低于此长度的碎片会尽量与相邻段合并）
+  minSegmentChars: 4
+  # 超长无标点文本按长度兜底拆分的单段上限
+  maxSegmentChars: 120
+  # 首条消息打字延迟：基础值、每字增量、上限（毫秒）
+  firstDelayBaseMs: 350
+  firstDelayPerCharMs: 25
+  firstDelayMaxMs: 1500
+  # 后续消息打字延迟：基础值、每字增量、上限（毫秒）
+  nextDelayBaseMs: 600
+  nextDelayPerCharMs: 65
+  nextDelayMaxMs: 4500
+  # 纯图或表情包消息的固定延迟（毫秒）
+  mediaDelayMs: 1000
+  # 被点名 / 回应较早消息 / 日常顺接时的引用概率（0~1）
+  replyProbabilityWhenMentioned: 0.45
+  replyProbabilityWhenOlder: 0.85
+  replyProbabilityAmbient: 0
+  # 被点名 / 回应较早消息 / 日常顺接时的 @ 概率（0~1）
+  atProbabilityWhenMentioned: 0.35
+  atProbabilityWhenOlder: 0.5
+  atProbabilityAmbient: 0
+  # 目标消息距离最新消息间隔至少 N 条时视为“较早消息”
+  olderMessageGap: 2
+  # 去重时比对的最近机器人消息条数、字符 n-gram 长度与相似度阈值（0~1）
+  dedupRecentCount: 6
+  dedupNgramSize: 2
+  dedupSimilarityThreshold: 0.78
+
+admin:
+  # 管理员稳定身份列表（按平台与稳定 userId 鉴权，不依赖昵称）
+  # sim 模式按昵称生成的默认 userId 带 sim-nick: 前缀，无法触发管理员指令；需使用 [uid:<userId>] 或剧本里显式指定 userId
+  users: []
+  #  - platform: sim
+  #    userId: sim-admin-1
+  #  - platform: onebot11
+  #    userId: "123456789"
+  # 管理员指令前缀（支持 /mute /unmute /usage /activity 与中文别名）
+  commandPrefix: /
+
+qqbot:
+  # 官方 QQ Bot 接入开关（默认关闭；最小配置仅含 llm 段也可正常加载）
+  enabled: false
+  # 官方平台分配的 Bot AppID
+  appId: ''
+  # AppSecret 来源（secretEnv 与 secretFile 二选一互斥，绝不直接明文写入 YAML）
+  # secretEnv: QQBOT_APP_SECRET
+  # secretFile: ~/.config/ir1s/qqbot.secret
+  # 事件订阅位标记（默认 1<<25 = 33554432，即 GROUP_AND_C2C_EVENT；勿填无权限的位）
+  intents: 33554432
+  # 沙箱环境开关预留（默认 false）
+  sandbox: false
+  # 严格只读开关：默认 false（禁止发送任何消息）；需人工显式设为 true 且群在 groups.allowlist 才允许发消息
+  allowSend: false
+  # 声明测试群是否已由群主开启“接收所有消息”（默认 false）
+  readAllMessages: false
+  # 发送策略：passive-only（默认，仅被动回复）| free（允许在凭证耗尽时主动发言，需群主开启主动开关）
+  sendMode: passive-only
+  # 每条入站消息的被动回复次数预算上限（普通成员为 5，开发者为群主/管理员时官方为 50；默认保守 5）
+  maxPassiveRepliesPerMsg: 5
+  # 主动消息保守频控默认（仅 sendMode=free 且无 msg_id 主动发言时生效；官方上限：未认证 30/分 或 已认证 60/分、单群 20/分、每群每天 1000 条）
+  proactiveAccountPerMinute: 20
+  proactiveGroupPerMinute: 10
+  # 可选：主动消息单群每日保守上限（仅 sendMode=free 时相关；默认 null 不限制，禁止填 0；官方平台本身仍限制每群每天 1000 条主动消息，超限由平台拒绝，拒绝路径不重试且退还全局每日发送名额）
+  proactivePerGroupDaily: null
+
+media:
+  # 是否启用入站图片/贴纸异步下载与本地缓存（默认 true；只读 dry-run 模式也会下载）
+  enabled: true
+  # 单个图片文件允许的最大字节数（默认 10485760 = 10 MiB，可容纳实测 4.3MB GIF）
+  maxFileBytes: 10485760
+  # 单张图片下载超时时间（毫秒，默认 15000，覆盖建连、响应头与流式传输全过程）
+  downloadTimeoutMs: 15000
+  # 全局最大并发下载任务数（默认 3）
+  maxConcurrency: 3
+  # 全局等待下载队列最大长度（超出时丢弃最旧的排队任务并记录日志，默认 32）
+  maxQueueSize: 32
+  # 本地媒体缓存目录（dataDir/media）全局总量上限（字节，默认 536870912 = 512 MiB；超出时自动清理最旧文件）
+  maxTotalBytes: 536870912
+  # 本地媒体缓存全局保留天数上限（天，默认 7；超期文件自动清理）
+  retentionDays: 7
+  # 允许跟随同白名单内 HTTPS 重定向的最大次数（默认 3，0 表示禁止一切重定向；任何跳出允许名单或降级到 HTTP/内网的重定向均直接拒绝）
+  maxRedirects: 3
+  # 允许下载入站图片的远程主机白名单（仅允许 HTTPS 与 QQ 媒体域名；禁止内网与回环地址）
+  allowedHosts:
+    - multimedia.nt.qq.com.cn
+    - '*.nt.qq.com.cn'
+    - '*.gtimg.com'
+    - '*.gtimg.cn'
+    - '*.qpic.cn'
+  # 入站图片/贴纸视觉描述（M3-2，使用 llm.slots.vision 槽位模型；按内容哈希缓存、仅受全局每日预算约束且不占用点名预留）
+  vision:
+    # 是否启用收到图片后自动生成简短中文描述（默认 true）
+    enabled: true
+    # 送入视觉模型的单张图片最大字节数（默认 5242880 = 5 MiB；动图会自动提取首帧后再校验）
+    maxImageBytes: 5242880
+    # 识图全局最大并发数（默认 2）
+    maxConcurrency: 2
+    # 识图全局等待队列最大长度（默认 32；溢出时丢弃最旧任务并记日志）
+    maxQueueSize: 32
+    # 单次识图请求超时时间（毫秒，默认 15000）
+    timeoutMs: 15000
+    # 视觉描述最大字符数（按 Unicode 码位计，默认 80；进入上下文前会清洗边界符与注入字符）
+    maxDescriptionChars: 80
+    # 触发回复时若图片描述尚未完成，最多等待的毫秒数（默认 2500；0 表示不等待，超时先用占位符）
+    waitOnReplyMs: 2500
+    # 识图单次最大输出 token 数（默认 512，范围 16~4096；受 llm.slots.vision.maxOutputTokens 上限约束，为隐藏推理与 JSON 结构预留空间）
+    maxOutputTokens: 512
+
+stickers:
+  # 是否启用表情包库自动收集与管理（默认 false：因会长期保留群友图片，需显式开启）
+  enabled: false
+  # 表情包库全局最大条数上限（默认 500，只设全局不按群拆分；满库后按淘汰策略替换）
+  maxCount: 500
+  # 表情包库全局最大总字节上限（默认 268435456 = 256 MiB；独立存放在 dataDir/stickers，不受 media 7天/512MB 清理影响）
+  maxTotalBytes: 268435456
+  # 静态非平台表情图判为 sticker 后需出现的至少不同消息条数（默认 2；平台表情段与 GIF 直接收录）
+  minAppearancesForStatic: 2
+  # 是否收录机器人（含自己）发送的表情图（默认 false 不收；若平台未把其他机器人标记为机器人，请将其 userId 填入 behavior.knownBotIds，否则也会计入静态图出现次数）
+  collectFromBots: false
+  # 检索范围：group（仅本群出现过的表情，默认）| global（全局表情库）
+  scope: group
+  # 单张表情使用后的冷却时长（毫秒，默认 300000 = 5 分钟）
+  cooldownMs: 300000
+  # 最近使用惩罚窗口（毫秒，默认 3600000 = 1 小时；窗口内使用越近得分越低）
+  recentPenaltyWindowMs: 3600000
+  # 允许收录的单张表情文件最大字节数（默认 5242880 = 5 MiB）
+  maxFileBytes: 5242880
+  # 发送表情包开关与策略（M3-4，默认关闭；开启发送还要求 stickers.enabled 为 true）
+  send:
+    # 是否允许机器人回复时发送库里的表情包（默认 false）
+    enabled: false
+    # 同一个群两次发表情的最小间隔（毫秒，默认 60000，按群速率限制）
+    cooldownMs: 60000
+    # 是否允许发送 GIF 动图表情（默认 true；设为 false 则仅发 PNG/JPEG；WebP 一律不发）
+    allowGif: true
+
+# 可选环境变量覆盖（统一使用 IR1S_ 前缀）：
+#   IR1S_CONFIG                          指定配置文件路径
+#   IR1S_ADAPTER                         覆盖 adapter (sim | qqbot)
+#   IR1S_DATA_DIR                        覆盖 store.dataDir
+#   IR1S_PERSONA_FILE                    覆盖 persona.file
+#   IR1S_BEHAVIOR_ACTIVITY               覆盖 behavior.activity (quiet | normal | lively)
+#   IR1S_BUDGET_DAILY_TOKENS             覆盖 budget.dailyTokens（默认 5000000）
+#   IR1S_BUDGET_PER_GROUP_DAILY_TOKENS   覆盖 budget.perGroupDailyTokens（>=1 整数，或 null 关闭，不支持 0）
+#   IR1S_BUDGET_RESERVED_FOR_MENTIONS_RATIO 覆盖 budget.reservedForMentionsRatio
+#   IR1S_BUDGET_DEGRADE_ACTION           覆盖 budget.degradeAction (silent | fixed_reply)
+#   IR1S_BUDGET_STALE_RESERVATION_MS     覆盖 budget.staleReservationMs
+#   IR1S_SEND_ACCOUNT_PER_MINUTE         覆盖 send.accountPerMinute
+#   IR1S_SEND_GROUP_PER_MINUTE           覆盖 send.groupPerMinute
+#   IR1S_SEND_SAFE_MODE                  覆盖 send.safeMode (true | false)
+#   IR1S_SEND_PAUSE_ON_RATE_LIMIT_MS     覆盖 send.pauseOnRateLimitMs
+#   IR1S_LOG_LEVEL                       覆盖 logging.level
+#   IR1S_LOG_FORMAT                      覆盖 logging.format
+#   IR1S_GROUPS_ALLOWLIST                逗号分隔的群号列表，覆盖 groups.allowlist
+#   IR1S_LLM_CHAT_PROVIDER               覆盖 chat 槽位 provider
+#   IR1S_LLM_CHAT_MODEL                  覆盖 chat 槽位 model
+#   IR1S_LLM_CHAT_CONTEXT_WINDOW         覆盖 chat 槽位 contextWindow
+#   IR1S_LLM_CHAT_MAX_OUTPUT_TOKENS      覆盖 chat 槽位 maxOutputTokens
+#   IR1S_LLM_CHAT_PROTOCOL_MODE          覆盖 chat 槽位 protocolMode (tools | json)
+#   IR1S_LLM_VISION_PROVIDER             覆盖 vision 槽位 provider
+#   IR1S_LLM_VISION_MODEL                覆盖 vision 槽位 model
+#   IR1S_LLM_PROVIDER_<NAME>_BASE_URL    覆盖指定 provider 的 baseUrl
+#   IR1S_LLM_PROVIDER_<NAME>_API_KEY     覆盖指定 provider 的 apiKey
+#   IR1S_LLM_PROVIDER_<NAME>_PROTOCOL_MODE 覆盖指定 provider 的 protocolMode (tools | json)
+#   IR1S_QQBOT_ENABLED                   覆盖 qqbot.enabled (true | false)
+#   IR1S_QQBOT_APP_ID                    覆盖 qqbot.appId
+#   IR1S_QQBOT_SECRET_ENV                覆盖 qqbot.secretEnv
+#   IR1S_QQBOT_SECRET_FILE               覆盖 qqbot.secretFile
+#   IR1S_QQBOT_INTENTS                   覆盖 qqbot.intents
+#   IR1S_QQBOT_SANDBOX                   覆盖 qqbot.sandbox (true | false)
+#   IR1S_QQBOT_ALLOW_SEND                覆盖 qqbot.allowSend (true | false)
+#   IR1S_QQBOT_READ_ALL_MESSAGES         覆盖 qqbot.readAllMessages (true | false)
+#   IR1S_QQBOT_SEND_MODE                 覆盖 qqbot.sendMode (passive-only | free)
+#   IR1S_QQBOT_MAX_PASSIVE_REPLIES_PER_MSG 覆盖 qqbot.maxPassiveRepliesPerMsg
+#   IR1S_QQBOT_PROACTIVE_ACCOUNT_PER_MINUTE 覆盖 qqbot.proactiveAccountPerMinute
+#   IR1S_QQBOT_PROACTIVE_GROUP_PER_MINUTE 覆盖 qqbot.proactiveGroupPerMinute
+#   IR1S_QQBOT_PROACTIVE_PER_GROUP_DAILY 覆盖 qqbot.proactivePerGroupDaily（>=1 整数，或 null 关闭，不支持 0）
+#   IR1S_MEDIA_ENABLED                   覆盖 media.enabled (true | false)
+#   IR1S_MEDIA_MAX_FILE_BYTES            覆盖 media.maxFileBytes
+#   IR1S_MEDIA_DOWNLOAD_TIMEOUT_MS       覆盖 media.downloadTimeoutMs
+#   IR1S_MEDIA_MAX_CONCURRENCY           覆盖 media.maxConcurrency
+#   IR1S_MEDIA_MAX_QUEUE_SIZE            覆盖 media.maxQueueSize
+#   IR1S_MEDIA_MAX_TOTAL_BYTES           覆盖 media.maxTotalBytes
+#   IR1S_MEDIA_RETENTION_DAYS            覆盖 media.retentionDays
+#   IR1S_MEDIA_MAX_REDIRECTS             覆盖 media.maxRedirects
+#   IR1S_MEDIA_ALLOWED_HOSTS             逗号分隔的域名列表，覆盖 media.allowedHosts
+#   IR1S_MEDIA_VISION_ENABLED            覆盖 media.vision.enabled (true | false)
+#   IR1S_MEDIA_VISION_MAX_IMAGE_BYTES    覆盖 media.vision.maxImageBytes
+#   IR1S_MEDIA_VISION_MAX_CONCURRENCY    覆盖 media.vision.maxConcurrency
+#   IR1S_MEDIA_VISION_MAX_QUEUE_SIZE     覆盖 media.vision.maxQueueSize
+#   IR1S_MEDIA_VISION_TIMEOUT_MS         覆盖 media.vision.timeoutMs
+#   IR1S_MEDIA_VISION_MAX_DESCRIPTION_CHARS 覆盖 media.vision.maxDescriptionChars
+#   IR1S_MEDIA_VISION_WAIT_ON_REPLY_MS   覆盖 media.vision.waitOnReplyMs
+#   IR1S_MEDIA_VISION_MAX_OUTPUT_TOKENS  覆盖 media.vision.maxOutputTokens
+#   IR1S_STICKERS_ENABLED                覆盖 stickers.enabled (true | false)
+#   IR1S_STICKERS_MAX_COUNT              覆盖 stickers.maxCount
+#   IR1S_STICKERS_MAX_TOTAL_BYTES        覆盖 stickers.maxTotalBytes
+#   IR1S_STICKERS_MIN_APPEARANCES_FOR_STATIC 覆盖 stickers.minAppearancesForStatic
+#   IR1S_STICKERS_COLLECT_FROM_BOTS      覆盖 stickers.collectFromBots (true | false)
+#   IR1S_STICKERS_SCOPE                  覆盖 stickers.scope (group | global)
+#   IR1S_STICKERS_COOLDOWN_MS            覆盖 stickers.cooldownMs
+#   IR1S_STICKERS_RECENT_PENALTY_WINDOW_MS 覆盖 stickers.recentPenaltyWindowMs
+#   IR1S_STICKERS_MAX_FILE_BYTES         覆盖 stickers.maxFileBytes
+#   IR1S_STICKERS_SEND_ENABLED           覆盖 stickers.send.enabled (true | false)
+#   IR1S_STICKERS_SEND_COOLDOWN_MS       覆盖 stickers.send.cooldownMs
+#   IR1S_STICKERS_SEND_ALLOW_GIF         覆盖 stickers.send.allowGif (true | false)

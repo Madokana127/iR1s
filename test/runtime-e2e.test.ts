@@ -1,0 +1,1820 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ManualClock, SimAdapter, loadJsonlScriptFile } from '../src/adapters/sim/index.js';
+import { runBotCommand } from '../src/cli/run.js';
+import { runSimLlm } from '../src/cli/sim.js';
+import {
+  APP_NAME,
+  APP_SLUG,
+  createAppConfigWithDefaults,
+  createDefaultBehaviorConfig,
+  createDefaultBudgetConfig,
+  createDefaultHumanizeConfig,
+  loadConfig,
+  type AppConfig,
+} from '../src/config/index.js';
+import { AdminCommandHandler } from '../src/core/admin.js';
+import { BudgetLedger } from '../src/core/budget.js';
+import type { ResponderTurnRecord } from '../src/core/responder.js';
+import type { SessionLogEntry } from '../src/core/session.js';
+import { DEFAULT_PERSONA } from '../src/core/persona.js';
+import {
+  createLlmClientForSlot,
+  LlmError,
+  type LlmChatRequest,
+  type LlmChatResponse,
+  type LlmClient,
+} from '../src/llm/index.js';
+import { BotRuntime } from '../src/runtime/index.js';
+import { SqliteStore } from '../src/store/index.js';
+
+const BASE_TIME = 1_765_000_000_000;
+
+function createTempDir(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-e2e-`));
+  return {
+    dir,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+class FakeLlmClient implements LlmClient {
+  public readonly provider = 'fake-e2e';
+  public readonly kind = 'openai' as const;
+  public readonly model = 'fake-chat';
+  public readonly requests: LlmChatRequest[] = [];
+  private readonly handler: (
+    request: LlmChatRequest,
+    callIndex: number,
+  ) => LlmChatResponse | Promise<LlmChatResponse>;
+
+  constructor(
+    handler: (
+      request: LlmChatRequest,
+      callIndex: number,
+    ) => LlmChatResponse | Promise<LlmChatResponse>,
+  ) {
+    this.handler = handler;
+  }
+
+  async chat(request: LlmChatRequest): Promise<LlmChatResponse> {
+    this.requests.push(request);
+    return this.handler(request, this.requests.length);
+  }
+}
+
+const activeServers: Array<{ close: () => Promise<void> }> = [];
+
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    const server = activeServers.pop();
+    if (server !== undefined) {
+      await server.close();
+    }
+  }
+});
+
+async function startFakeOpenAiServer(
+  handler: (bodyJson: Record<string, unknown>, res: ServerResponse) => void,
+): Promise<string> {
+  const server = createServer((rawReq: IncomingMessage, res: ServerResponse) => {
+    const chunks: Buffer[] = [];
+    rawReq.on('data', (chunk: Buffer) => chunks.push(chunk));
+    rawReq.on('end', () => {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      handler(parsed, res);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address() as AddressInfo;
+  activeServers.push({
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  });
+  return `http://127.0.0.1:${address.port}/v1`;
+}
+
+function buildTestConfig(dataDir: string, overrides?: Partial<AppConfig>): AppConfig {
+  const base = createAppConfigWithDefaults({
+    llm: {
+      providers: [
+        {
+          name: 'fake-e2e',
+          kind: 'openai',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-runtime-secret-must-not-leak',
+          apiKeySource: 'config',
+        },
+      ],
+      slots: {
+        chat: { provider: 'fake-e2e', model: 'fake-chat' },
+        vision: { provider: 'fake-e2e', model: 'fake-vision' },
+      },
+    },
+    store: { dataDir },
+    groups: { allowlist: ['eval-group', 'g-admin'] },
+    behavior: {
+      mentionDebounceMs: 400,
+      cooldownMs: 3_000,
+      tiers: {
+        quiet: { allowNonMention: true, baseProbability: 0, debounceMs: 500, maxCoalesceMs: 1000 },
+        normal: { allowNonMention: true, baseProbability: 1, debounceMs: 500, maxCoalesceMs: 1000 },
+        lively: { allowNonMention: true, baseProbability: 1, debounceMs: 500, maxCoalesceMs: 1000 },
+      },
+    },
+    humanize: {
+      firstDelayBaseMs: 200,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 200,
+      nextDelayBaseMs: 400,
+      nextDelayPerCharMs: 0,
+      nextDelayMaxMs: 400,
+      replyProbabilityWhenMentioned: 0,
+      atProbabilityWhenMentioned: 0,
+    },
+    admin: {
+      users: [{ platform: 'sim', userId: 'sim-user-admin' }],
+      commandPrefix: '/',
+    },
+    send: {
+      accountPerMinute: 60,
+      groupPerMinute: 60,
+      safeMode: false,
+      pauseOnRateLimitMs: 60_000,
+    },
+  });
+  return { ...base, ...overrides };
+}
+
+describe('Runtime wiring & sim E2E (M1-6)', () => {
+  it('replays examples/sim-eval.jsonl end-to-end with verbose traces, store persistence, and default builtin persona', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const outputs: string[] = [];
+      const verboseLines: string[] = [];
+      const scriptEntries = await loadJsonlScriptFile(path.resolve('examples/sim-eval.jsonl'));
+
+      const config = buildTestConfig(temp.dir);
+      const adapter = new SimAdapter({
+        groupId: 'eval-group',
+        botNickname: DEFAULT_PERSONA.name,
+        extraBotMentions: [DEFAULT_PERSONA.name],
+        showMessageIndex: true,
+        clock,
+        enableStdin: false,
+        output: (line) => outputs.push(line),
+      });
+
+      const fakeLlm = new FakeLlmClient((req) => {
+        const userMsg = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+        if (userMsg.includes('财务报销单号')) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'call_silent',
+                name: 'stay_silent',
+                arguments: { reason: '群友内部约明天对接报销，不用插话' },
+              },
+            ],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 150, outputTokens: 120, totalTokens: 270 },
+          };
+        }
+        if (userMsg.includes('省事呀') || userMsg.includes('嗓子有点冒烟')) {
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'call_reply',
+                name: 'send_messages',
+                arguments: {
+                  messages: [
+                    { text: '煮个清汤番茄鸡蛋面最省事' },
+                    { text: '嗓子不舒服刚好喝点热汤' },
+                  ],
+                },
+              },
+            ],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 180, outputTokens: 165, totalTokens: 345 },
+          };
+        }
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'c_chat', name: 'stay_silent', arguments: { reason: '先看看大家聊啥' } },
+          ],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 100, outputTokens: 80, totalTokens: 180 },
+        };
+      });
+
+      // Deterministic RNG: 0.9 skips non-mention probability? No, baseProbability=1 for normal,
+      // and we want first casual chatter to either speak or stay silent, mention to reply, and unrelated to stay silent.
+      const runtime = await BotRuntime.create({
+        config,
+        adapter,
+        llmClient: fakeLlm,
+        clock,
+        random: () => 0.1,
+        verbose: true,
+        showInboundSequence: true,
+        logWriter: (line) => verboseLines.push(line),
+      });
+
+      expect(runtime.persona.name).toBe(APP_NAME);
+      expect(runtime.persona.source).toBe('builtin');
+
+      await runtime.start();
+      const replayPromise = adapter.replayScript(scriptEntries);
+      await clock.runAll();
+      await replayPromise;
+      await runtime.flushEvents();
+
+      // Verify inbound + outbound messages persisted into SQLite Store
+      const stored = await runtime.store.recentMessages('eval-group', 50, 'sim');
+      const inboundCount = stored.filter((m) => !m.isSelf).length;
+      const botReplies = stored.filter((m) => m.isSelf);
+      expect(inboundCount).toBe(scriptEntries.length);
+      expect(botReplies).toHaveLength(2);
+      expect(outputs).toHaveLength(2);
+      expect(outputs[0]).toContain('煮个清汤番茄鸡蛋面最省事');
+      expect(outputs[1]).toContain('嗓子不舒服刚好喝点热汤');
+
+      // Verbose traces cover gate reasons, silence with reason, typing delays, and never leak secrets
+      const combinedLogs = verboseLines.join('\n');
+      expect(combinedLogs).toContain('[verbose][gate][eval-group]');
+      expect(combinedLogs).toContain('被点名(@/引用)');
+      expect(combinedLogs).toContain('结局=保持沉默');
+      expect(combinedLogs).toContain('群友内部约明天对接报销，不用插话');
+      expect(combinedLogs).toContain('打字延迟 200ms');
+      expect(combinedLogs).toContain('打字延迟 400ms');
+      expect(combinedLogs).not.toContain('sk-runtime-secret-must-not-leak');
+
+      await runtime.stop();
+      expect(clock.pendingCount).toBe(0);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('executes deterministic admin commands without calling LLM, invalidates pending plans on /mute, and preserves daily usage across restarts', async () => {
+    const temp = createTempDir();
+    const clock = new ManualClock(BASE_TIME);
+
+    try {
+      const config = buildTestConfig(temp.dir, {
+        budget: {
+          ...createDefaultBudgetConfig(),
+          dailyTokens: 100_000,
+          perGroupDailyTokens: 50_000,
+          reservedForMentionsRatio: 0.2,
+          inputReserveMultiplier: 1.25,
+          degradeAction: 'silent',
+          fixedDegradeReply: '休息一会',
+          fixedReplyCooldownMs: 300_000,
+          dayResetOffsetMinutes: 480,
+        },
+      });
+
+      const outputs1: string[] = [];
+      const adapter1 = new SimAdapter({
+        groupId: 'g-admin',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+        output: (line) => outputs1.push(line),
+      });
+
+      const llm1 = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c1',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '正常回应一下' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 200, outputTokens: 150, totalTokens: 350 },
+      }));
+
+      const runtime1 = await BotRuntime.create({
+        config,
+        adapter: adapter1,
+        llmClient: llm1,
+        clock,
+        random: () => 0.1,
+        verbose: true,
+        logWriter: () => undefined,
+      });
+      await runtime1.start();
+
+      // 1) Normal mention triggers 1 LLM call (350 tokens)
+      await adapter1.pushInputLine('小明: @bot 帮我看看');
+      await clock.advanceBy(400);
+      expect(llm1.requests).toHaveLength(1);
+      await clock.advanceBy(200);
+      expect(outputs1.some((line) => line.includes('正常回应一下'))).toBe(true);
+
+      // 2) Unauthorized user trying /usage or /mute is rejected without calling LLM or muting
+      await adapter1.pushInputLine('路人: /usage');
+      await adapter1.pushInputLine('路人: /mute');
+      await runtime1.flushEvents();
+      expect(llm1.requests).toHaveLength(1);
+      expect(runtime1.sessionManager.getSession('g-admin')?.getSnapshot().sendable).toBe(true);
+
+      // 3) Admin (by stable platform+userId, even with any nickname) runs /usage & /activity without LLM
+      await adapter1.emitEvent({
+        type: 'message.created',
+        message: {
+          platform: 'sim',
+          groupId: 'g-admin',
+          messageId: 'admin-cmd-usage',
+          sender: { userId: 'sim-user-admin', nickname: '伪装昵称' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '/usage' }],
+          isSelf: false,
+        },
+      });
+      await runtime1.flushEvents();
+      expect(llm1.requests).toHaveLength(1);
+      expect(
+        outputs1.some(
+          (line) =>
+            line.includes('[用量统计') &&
+            line.includes('350') &&
+            line.includes('上限 100000') &&
+            line.includes('上限 50000（剩余 49650）'),
+        ),
+      ).toBe(true);
+
+      await adapter1.pushInputLine('[uid:sim-user-admin] admin: /activity quiet');
+      await runtime1.flushEvents();
+      expect(outputs1.some((line) => line.includes('已切换本群活跃度为 quiet'))).toBe(true);
+
+      // 4) Pending mention plan invalidated immediately when admin sends /mute
+      await adapter1.pushInputLine('小明: @bot 这条刚发就被静音');
+      await runtime1.flushEvents();
+      expect(runtime1.sessionManager.getSession('g-admin')?.getState()).toBe('debouncing');
+
+      await adapter1.pushInputLine('[uid:sim-user-admin] admin: /mute');
+      await runtime1.flushEvents();
+      expect(outputs1.some((line) => line.includes('已静音本群'))).toBe(true);
+      expect(runtime1.sessionManager.getSession('g-admin')?.getState()).toBe('idle');
+
+      // Advancing clock must NOT fire the cancelled debounce plan
+      await clock.advanceBy(2_000);
+      expect(llm1.requests).toHaveLength(1);
+
+      // Inbound message while muted is persisted to Store, not sent to LLM
+      await adapter1.pushInputLine('小明: @bot 静音期间的消息');
+      await clock.advanceBy(1_000);
+      expect(llm1.requests).toHaveLength(1);
+      const storedAfterMute = await runtime1.store.recentMessages('g-admin', 20, 'sim');
+      expect(
+        storedAfterMute.some((m) => JSON.stringify(m.segments).includes('静音期间的消息')),
+      ).toBe(true);
+
+      // 5) /unmute restores gating
+      await adapter1.pushInputLine('[uid:sim-user-admin] admin: /unmute');
+      await runtime1.flushEvents();
+      expect(outputs1.some((line) => line.includes('已恢复本群发言'))).toBe(true);
+
+      await runtime1.stop();
+
+      // 6) Restart with SAME dataDir: preserves daily token usage & context, never auto-resends old replies
+      const outputs2: string[] = [];
+      const adapter2 = new SimAdapter({
+        groupId: 'g-admin',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+        output: (line) => outputs2.push(line),
+      });
+      const llm2 = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [{ id: 'c2', name: 'stay_silent', arguments: { reason: '重启测试' } }],
+        stopReason: 'tool_use',
+      }));
+
+      const runtime2 = await BotRuntime.create({
+        config,
+        adapter: adapter2,
+        llmClient: llm2,
+        clock,
+        logWriter: () => undefined,
+      });
+      await runtime2.start();
+      await clock.advanceBy(5_000);
+
+      // Zero automatic resends on startup
+      expect(outputs2).toHaveLength(0);
+      expect(llm2.requests).toHaveLength(0);
+
+      // Daily token usage persisted from runtime1!
+      const statusAfterRestart = await runtime2.budgetLedger.getGroupStatus('g-admin', 'sim');
+      expect(statusAfterRestart.snapshot.globalUsedTokens).toBe(350);
+      expect(statusAfterRestart.snapshot.groupUsedTokens).toBe(350);
+
+      // Context history from runtime1 is still present in Store
+      const restoredHistory = await runtime2.store.recentMessages('g-admin', 20, 'sim');
+      expect(
+        restoredHistory.some(
+          (m) => m.isSelf && JSON.stringify(m.segments).includes('正常回应一下'),
+        ),
+      ).toBe(true);
+
+      await runtime2.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('supports CLI sim --llm --verbose with fake HTTP OpenAI server and run subcommand graceful shutdown on AbortSignal', async () => {
+    const temp = createTempDir();
+    try {
+      const baseUrl = await startFakeOpenAiServer((bodyJson, res) => {
+        const msgs = bodyJson['messages'] as Array<{ content?: string }>;
+        const userText = msgs[msgs.length - 1]?.content ?? '';
+        const shouldSilent = userText.includes('财务报销单号');
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  content: null,
+                  tool_calls: [
+                    shouldSilent
+                      ? {
+                          id: 'c_silent',
+                          type: 'function',
+                          function: {
+                            name: 'stay_silent',
+                            arguments: '{"reason":"群友私事不插嘴"}',
+                          },
+                        }
+                      : {
+                          id: 'c_send',
+                          type: 'function',
+                          function: {
+                            name: 'send_messages',
+                            arguments: '{"messages":[{"text":"煮个面吃吧"}]}',
+                          },
+                        },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 120, completion_tokens: 140, total_tokens: 260 },
+          }),
+        );
+      });
+
+      const cfgPath = path.join(temp.dir, 'config.yaml');
+      writeFileSync(
+        cfgPath,
+        `
+llm:
+  providers:
+    - name: fake-http
+      kind: openai
+      baseUrl: ${baseUrl}
+      apiKey: sk-cli-fake-secret-0001
+  slots:
+    chat:
+      provider: fake-http
+      model: fake-gpt
+    vision:
+      provider: fake-http
+      model: fake-gpt
+store:
+  dataDir: ${path.join(temp.dir, 'data')}
+groups:
+  allowlist:
+    - sim-group-1
+behavior:
+  mentionDebounceMs: 10
+  cooldownMs: 10
+  tiers:
+    normal:
+      allowNonMention: true
+      baseProbability: 0
+      debounceMs: 10
+      maxCoalesceMs: 20
+humanize:
+  firstDelayBaseMs: 5
+  firstDelayPerCharMs: 0
+  firstDelayMaxMs: 5
+  replyProbabilityWhenMentioned: 0
+  atProbabilityWhenMentioned: 0
+`,
+        'utf8',
+      );
+
+      // 1) runSimLlm with ManualClock + fake LlmClient + configPath
+      const clock = new ManualClock(BASE_TIME);
+      const simLogs: string[] = [];
+      const simErrors: string[] = [];
+      const cliFakeLlm = new FakeLlmClient((req) => {
+        const msg = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+        if (msg.includes('财务报销单号')) {
+          return {
+            text: '',
+            toolCalls: [
+              { id: 'c_silent', name: 'stay_silent', arguments: { reason: '群友私事不插嘴' } },
+            ],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 120, outputTokens: 100, totalTokens: 220 },
+          };
+        }
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_send',
+              name: 'send_messages',
+              arguments: { messages: [{ text: '煮个面吃吧' }] },
+            },
+          ],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 120, outputTokens: 140, totalTokens: 260 },
+        };
+      });
+
+      let simDone = false;
+      const simTask = runSimLlm({
+        configPath: cfgPath,
+        scriptPath: path.resolve('examples/sim-eval.jsonl'),
+        intervalMs: 10,
+        verbose: true,
+        clock,
+        llmClient: cliFakeLlm,
+        random: () => 0.99,
+        output: (line) => simLogs.push(line),
+        info: (line) => simLogs.push(line),
+        errorOut: (line) => simErrors.push(line),
+        registerSignals: false,
+      }).finally(() => {
+        simDone = true;
+      });
+
+      while (!simDone) {
+        await clock.runAll();
+        if (!simDone) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+      const exitCode = await simTask;
+      expect(exitCode).toBe(0);
+      expect(simErrors).toEqual([]);
+      const simOut = simLogs.join('\n');
+      expect(simOut).toContain('剧本回放完成');
+      expect(simOut).toContain('煮个面吃吧');
+      expect(simOut).toContain('[verbose][gate]');
+      expect(simOut).not.toContain('sk-cli-fake-secret-0001');
+
+      // Also verify real config loads and builds OpenAiCompatibleClient targeting local fake HTTP server
+      const loadedCfg = loadConfig({ configPath: cfgPath });
+      const httpClient = createLlmClientForSlot(loadedCfg.config, 'chat');
+      const httpResp = await httpClient.chat({
+        messages: [{ role: 'user', content: '点名试试' }],
+      });
+      expect(httpResp.toolCalls[0]?.name).toBe('send_messages');
+
+      // 2) runBotCommand graceful shutdown via AbortSignal (no late deliveries after stop)
+      const runClock = new ManualClock(BASE_TIME);
+      const stdin = new PassThrough();
+      const runLogs: string[] = [];
+      const runErrs: string[] = [];
+      const shutdownCtrl = new AbortController();
+
+      let runDone = false;
+      const runTask = runBotCommand({
+        configPath: cfgPath,
+        verbose: true,
+        clock: runClock,
+        llmClient: cliFakeLlm,
+        input: stdin,
+        output: (line) => runLogs.push(line),
+        info: (line) => runLogs.push(line),
+        errorOut: (line) => runErrs.push(line),
+        signal: shutdownCtrl.signal,
+        registerSignals: false,
+      }).finally(() => {
+        runDone = true;
+      });
+
+      while (!runDone && !runLogs.some((line) => line.includes('[run] 已启动运行时'))) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      await runClock.flush();
+      stdin.write('小明: @bot 测试优雅退出\n');
+      await runClock.flush();
+
+      // Abort immediately while debouncing -> must exit cleanly without late output
+      shutdownCtrl.abort();
+      while (!runDone) {
+        await runClock.runAll();
+        if (!runDone) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+      }
+      const runCode = await runTask;
+      stdin.end();
+      await runClock.advanceBy(5_000);
+
+      expect(runCode).toBe(0);
+      expect(runErrs).toEqual([]);
+      expect(runLogs.join('\n')).toContain('已安全退出');
+      expect(runLogs.join('\n')).toContain('当前生效白名单: sim-group-1');
+      expect(runLogs.join('\n')).not.toContain('煮个面吃吧');
+      expect(runClock.pendingCount).toBe(0);
+    } finally {
+      temp.cleanup();
+    }
+  });
+});
+
+describe('b41.32 runtime regressions (Review Fix M)', () => {
+  it('1 & 7) enforces default-deny empty allowlist, run startup error, sim --group implicit allowlist, once-per-group verbose notice, and blocks admin replies in disallowed groups', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const llmCalls: LlmChatRequest[] = [];
+      const fakeLlm = new FakeLlmClient((req) => {
+        llmCalls.push(req);
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'c1', name: 'send_messages', arguments: { messages: [{ text: '收到' }] } },
+          ],
+          stopReason: 'tool_use',
+        };
+      });
+
+      // a) Empty allowlist in BotRuntime denies all groups (even @bot and admin commands)
+      const emptyCfg = buildTestConfig(path.join(temp.dir, 'd1'), {
+        groups: { allowlist: [] },
+      });
+      const outEmpty: string[] = [];
+      const logEmpty: string[] = [];
+      const emptyAdapter = new SimAdapter({
+        groupId: 'g-unlisted',
+        clock,
+        enableStdin: false,
+        output: (l) => outEmpty.push(l),
+      });
+      const emptyRuntime = await BotRuntime.create({
+        config: emptyCfg,
+        adapter: emptyAdapter,
+        llmClient: fakeLlm,
+        clock,
+        verbose: true,
+        logWriter: (l) => logEmpty.push(l),
+      });
+      await emptyRuntime.start();
+      await emptyAdapter.pushInputLine('[uid:sim-user-admin] 管理员: /usage');
+      await emptyAdapter.pushInputLine('[uid:sim-user-admin] 管理员: /mute');
+      await emptyAdapter.pushInputLine('小明: @bot 在吗');
+      await emptyAdapter.pushInputLine('小红: @bot 再问一次');
+      await clock.advanceBy(5_000);
+      await emptyRuntime.flushEvents();
+      expect(llmCalls).toHaveLength(0);
+      expect(outEmpty).toHaveLength(0);
+      const ignoreNotices = logEmpty.filter((l) => l.includes('群 g-unlisted 不在白名单，已忽略'));
+      expect(ignoreNotices).toHaveLength(1);
+      await emptyRuntime.stop();
+
+      // b) runBotCommand fails immediately at startup when allowlist is empty and prints YAML example
+      const runErrs: string[] = [];
+      const runCode = await runBotCommand({
+        config: emptyCfg,
+        llmClient: fakeLlm,
+        clock,
+        registerSignals: false,
+        errorOut: (l) => runErrs.push(l),
+      });
+      expect(runCode).toBe(1);
+      expect(runErrs.join('\n')).toContain('groups.allowlist 为空');
+      expect(runErrs.join('\n')).toContain('allowlist:');
+
+      // c) runSimLlm fails when allowlist is empty and --group is omitted; succeeds with explicit --group
+      const simNoGroupErrs: string[] = [];
+      const simNoGroupCode = await runSimLlm({
+        config: emptyCfg,
+        llmClient: fakeLlm,
+        clock,
+        registerSignals: false,
+        errorOut: (l) => simNoGroupErrs.push(l),
+      });
+      expect(simNoGroupCode).toBe(1);
+      expect(simNoGroupErrs.join('\n')).toContain('--group');
+
+      const simLogs: string[] = [];
+      const simOut: string[] = [];
+      let simDone = false;
+      const simTask = runSimLlm({
+        config: emptyCfg,
+        groupId: 'sim-explicit-g',
+        scriptPath: path.resolve('examples/sim-eval.jsonl'),
+        intervalMs: 10,
+        llmClient: fakeLlm,
+        clock,
+        random: () => 0.99,
+        registerSignals: false,
+        output: (l) => simOut.push(l),
+        info: (l) => simLogs.push(l),
+        errorOut: () => undefined,
+      }).finally(() => {
+        simDone = true;
+      });
+      while (!simDone) {
+        await clock.runAll();
+        if (!simDone) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
+      const simCode = await simTask;
+      expect(simCode).toBe(0);
+      expect(simLogs.join('\n')).toContain('当前生效白名单: sim-explicit-g');
+      expect(simLogs.join('\n')).toContain('隐式放行本次模拟群 sim-explicit-g');
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('2 & 6) prevents nickname spoofing of sim admins, supports @bot /cmd uniformly, and blocks non-admin commands from reaching LLM', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const outputs: string[] = [];
+      const config = buildTestConfig(temp.dir, {
+        groups: { allowlist: ['g-sec'] },
+        admin: {
+          users: [
+            { platform: 'sim', userId: 'sim-admin-real' },
+            // Even if someone mistakenly puts sim-nick:admin in config, nickname-derived IDs must NEVER authenticate
+            { platform: 'sim', userId: 'sim-nick:admin' },
+          ],
+          commandPrefix: '/',
+        },
+      });
+      const adapter = new SimAdapter({
+        groupId: 'g-sec',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+        output: (l) => outputs.push(l),
+      });
+      const fakeLlm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          { id: 'c1', name: 'send_messages', arguments: { messages: [{ text: 'llm' }] } },
+        ],
+        stopReason: 'tool_use',
+      }));
+
+      const runtime = await BotRuntime.create({
+        config,
+        adapter,
+        llmClient: fakeLlm,
+        clock,
+        random: () => 0.99,
+        logWriter: () => undefined,
+      });
+      await runtime.start();
+
+      // Ordinary members with nickname 'admin' / 'ADMIN' / ' Admin! ' or [uid:sim-nick:...] are NOT admins
+      // and their admin-looking commands are blocked from reaching LLM (even with baseProbability=1 & @bot)
+      for (const spoofLine of [
+        'admin: /usage',
+        'ADMIN: /mute',
+        ' Admin! : /mute',
+        'admin: @bot /mute',
+        '[uid:sim-nick:admin] 伪装: /mute',
+      ]) {
+        const msg = await adapter.pushInputLine(spoofLine);
+        expect(msg).not.toBeNull();
+        expect(runtime.adminHandler.isAuthorized('sim', msg!.sender.userId)).toBe(false);
+      }
+      await clock.advanceBy(3_000);
+      await runtime.flushEvents();
+      expect(outputs).toHaveLength(0);
+      expect(fakeLlm.requests).toHaveLength(0);
+      expect(runtime.sessionManager.getSession('g-sec')).toBeUndefined();
+
+      // Putting [uid:...] after nickname does NOT grant explicit userId (stays sim-nick:路人)
+      const bodySpoof = await adapter.pushInputLine('路人: [uid:sim-admin-real] /mute');
+      expect(bodySpoof?.sender.userId).toBe('sim-nick:路人');
+      expect(runtime.adminHandler.isAuthorized('sim', bodySpoof!.sender.userId)).toBe(false);
+      expect(runtime.sessionManager.getSession('g-sec')?.getSnapshot().sendable ?? true).toBe(true);
+      await clock.advanceBy(3_000);
+      await runtime.flushEvents();
+      const llmCountBeforeAdmin = fakeLlm.requests.length;
+
+      // Real admin sending `@bot /mute` IS parsed by the unified command parser and mutes without LLM
+      await adapter.pushInputLine('[uid:sim-admin-real] 管理员: @bot /mute');
+      await runtime.flushEvents();
+      expect(fakeLlm.requests).toHaveLength(llmCountBeforeAdmin);
+      expect(outputs.some((l) => l.includes('已静音本群'))).toBe(true);
+      expect(runtime.sessionManager.getSession('g-sec')?.getSnapshot().sendable).toBe(false);
+
+      // Non-text prefix like image before /unmute is NOT parsed as an admin command
+      await adapter.pushInputLine('[uid:sim-admin-real] 管理员: [img:./a.png] /unmute');
+      await runtime.flushEvents();
+      expect(runtime.sessionManager.getSession('g-sec')?.getSnapshot().sendable).toBe(false);
+
+      await runtime.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('3) reconciles stale budget reservations on BotRuntime startup', async () => {
+    const temp = createTempDir();
+    try {
+      const dbPath = path.join(temp.dir, `${APP_SLUG}.db`);
+      const store = await SqliteStore.open({ path: dbPath });
+      const dayKey = '2025-12-06';
+      await store.reserveBudget({
+        reservationId: 'crashed-turn',
+        dayKey,
+        groupKey: 'sim:g-reconcile',
+        tokens: 4000,
+        globalLimit: 5000,
+        groupLimit: 5000,
+        timestamp: BASE_TIME - 300_000, // 5 mins stale (> default 120s)
+        instanceId: 'dead-pid',
+      });
+      await store.close();
+
+      const clock = new ManualClock(BASE_TIME);
+      const logs: string[] = [];
+      const cfg = buildTestConfig(temp.dir, {
+        groups: { allowlist: ['g-reconcile'] },
+        budget: {
+          ...createDefaultBudgetConfig(),
+          dailyTokens: 5000,
+          perGroupDailyTokens: 5000,
+          staleReservationMs: 120_000,
+        },
+      });
+      const runtime = await BotRuntime.create({
+        config: cfg,
+        clock,
+        logWriter: (l) => logs.push(l),
+      });
+      const status = await runtime.budgetLedger.getGroupStatus('g-reconcile', 'sim');
+      expect(status.snapshot.globalReservedTokens).toBe(0);
+      expect(status.snapshot.globalUsedTokens).toBe(4000);
+      expect(logs.join('\n')).toContain('启动对账结算了 1 条陈旧预算预留');
+      await runtime.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('4 & 5) enforces stop() total timeout, catches stop() rejections, registers SIGBREAK/SIGHUP, and force-exits on second signal', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const cfg = buildTestConfig(temp.dir, {
+        groups: { allowlist: ['g-stop'] },
+        behavior: { ...createDefaultBehaviorConfig(), runtimeStopTimeoutMs: 500 },
+      });
+
+      // a) BotRuntime.stop() completes at runtimeStopTimeoutMs when adapter.stop() hangs forever
+      const hangingAdapter = {
+        platform: 'sim' as const,
+        selfUserId: 'sim-bot',
+        capabilities: {
+          canReadAllMessages: true,
+          canSendImage: true,
+          canSendSticker: false,
+          canFetchHistory: false,
+          canPoke: false,
+          canReact: false,
+          observableEvents: {
+            messageCreated: true,
+            messageRecalled: true,
+            messageUpdated: true,
+            groupSendabilityChanged: true,
+          },
+        },
+        start: () => Promise.resolve(),
+        stop: () => new Promise<void>(() => undefined),
+        onEvent: () => () => undefined,
+        onMessage: () => () => undefined,
+        sendGroupMessage: () => Promise.resolve({ messageId: 'm1', timestamp: clock.now() }),
+      };
+      const logs: string[] = [];
+      const runtime = await BotRuntime.create({
+        config: cfg,
+        adapter: hangingAdapter,
+        llmClient: new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' })),
+        clock,
+        logWriter: (l) => logs.push(l),
+      });
+      await runtime.start();
+      let stopResolved = false;
+      const stopTask = runtime.stop().then(() => {
+        stopResolved = true;
+      });
+      await clock.advanceBy(499);
+      expect(stopResolved).toBe(false);
+      await clock.advanceBy(1);
+      await stopTask;
+      expect(stopResolved).toBe(true);
+      expect(logs.join('\n')).toContain('停止超时 (500ms)');
+
+      // b) runBotCommand & runSimLlm catch stop() rejections without unhandledRejection
+      const failingAdapter = {
+        ...hangingAdapter,
+        stop: () => Promise.reject(new Error('stop boom sk-runtime-secret-must-not-leak')),
+      };
+      const abortCtrl = new AbortController();
+      const errOut: string[] = [];
+      const runTask = runBotCommand({
+        config: cfg,
+        adapter: failingAdapter,
+        llmClient: new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' })),
+        clock,
+        signal: abortCtrl.signal,
+        registerSignals: false,
+        info: () => undefined,
+        errorOut: (l) => errOut.push(l),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      abortCtrl.abort();
+      const exitCode = await runTask;
+      expect(exitCode).toBe(1);
+      expect(errOut.join('\n')).toContain('stop boom');
+      expect(errOut.join('\n')).not.toContain('sk-runtime-secret-must-not-leak');
+
+      // c) Second signal invokes forceExit(130) and SIGBREAK/SIGHUP listeners are registered & cleaned up
+      const forcedCodes: number[] = [];
+      const slowStopAdapter = {
+        ...hangingAdapter,
+        stop: () => new Promise<void>(() => undefined),
+      };
+      const sigLogs: string[] = [];
+      const sigErrs: string[] = [];
+      let sigDone = false;
+      const sigTask = runBotCommand({
+        config: cfg,
+        adapter: slowStopAdapter,
+        llmClient: new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' })),
+        clock,
+        registerSignals: true,
+        forceExit: (code) => {
+          forcedCodes.push(code);
+        },
+        info: (l) => sigLogs.push(l),
+        errorOut: (l) => sigErrs.push(l),
+      }).finally(() => {
+        sigDone = true;
+      });
+      // Wait for runtime.start() and signal registration
+      while (!sigDone && !sigLogs.some((l) => l.includes('[run] 已启动运行时'))) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      expect(process.listenerCount('SIGBREAK')).toBeGreaterThan(0);
+      expect(process.listenerCount('SIGHUP')).toBeGreaterThan(0);
+
+      // First SIGBREAK initiates graceful stop, immediate duplicate is ignored, SIGBREAK after >=1s triggers forceExit(130)
+      process.emit('SIGBREAK' as NodeJS.Signals, 'SIGBREAK');
+      process.emit('SIGBREAK' as NodeJS.Signals, 'SIGBREAK');
+      expect(forcedCodes).toEqual([]);
+      await clock.advanceBy(1_000);
+      process.emit('SIGBREAK' as NodeJS.Signals, 'SIGBREAK');
+      expect(forcedCodes).toEqual([130]);
+      expect(sigErrs.join('\n')).toContain('再次收到退出信号 (SIGBREAK)');
+
+      // Advance clock past runtimeStopTimeoutMs so the test's runBotCommand exits cleanly
+      await clock.advanceBy(600);
+      await sigTask;
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('8) wires logging.level/logging.format and scrubs secrets from onSessionLog and onResponderLog', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const jsonLogs: string[] = [];
+      const warnLogs: string[] = [];
+      const seenSessionLogs: SessionLogEntry[] = [];
+      const seenResponderLogs: ResponderTurnRecord[] = [];
+
+      const secret = 'sk-runtime-secret-must-not-leak';
+      const jsonCfg = buildTestConfig(path.join(temp.dir, 'json'), {
+        groups: { allowlist: ['g-log'] },
+        logging: { level: 'debug', format: 'json', timestamp: 'time' },
+      });
+
+      const adapter = new SimAdapter({
+        groupId: 'g-log',
+        clock,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const failingLlm = new FakeLlmClient(() => {
+        throw new LlmError({
+          category: 'auth',
+          provider: 'fake-e2e',
+          message: `auth failed for key ${secret}`,
+          retryable: false,
+          statusCode: 401,
+        });
+      });
+
+      const rt = await BotRuntime.create({
+        config: jsonCfg,
+        adapter,
+        llmClient: failingLlm,
+        clock,
+        verbose: false,
+        logWriter: (l) => jsonLogs.push(l),
+        onSessionLog: (entry) => seenSessionLogs.push(entry),
+        onResponderLog: (entry) => seenResponderLogs.push(entry),
+      });
+      await rt.start();
+      await adapter.pushInputLine('小明: @bot 触发脱敏测试');
+      await clock.advanceBy(400);
+      await rt.flushEvents();
+
+      expect(jsonLogs.length).toBeGreaterThan(0);
+      for (const line of jsonLogs) {
+        const parsed = JSON.parse(line) as Record<string, unknown>;
+        expect(parsed).toHaveProperty('level');
+        expect(parsed).toHaveProperty('message');
+        expect(line).not.toContain(secret);
+      }
+      expect(seenResponderLogs.length).toBeGreaterThan(0);
+      expect(JSON.stringify(seenResponderLogs)).not.toContain(secret);
+      expect(JSON.stringify(seenSessionLogs)).not.toContain(secret);
+      await rt.stop();
+
+      // logging.level='warn' suppresses info/debug logs
+      const warnCfg = buildTestConfig(path.join(temp.dir, 'warn'), {
+        groups: { allowlist: ['g-log'] },
+        logging: { level: 'warn', format: 'pretty', timestamp: 'time' },
+      });
+      const warnAdapter = new SimAdapter({
+        groupId: 'g-log',
+        clock,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const warnRt = await BotRuntime.create({
+        config: warnCfg,
+        adapter: warnAdapter,
+        llmClient: new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' })),
+        clock,
+        verbose: false,
+        showInboundSequence: true,
+        logWriter: (l) => warnLogs.push(l),
+      });
+      await warnRt.start();
+      await warnAdapter.pushInputLine('小明: 普通消息');
+      await warnRt.flushEvents();
+      expect(warnLogs).toHaveLength(0);
+      await warnRt.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+});
+
+describe('b41.33 runtime & CLI regressions (Review Fix N)', () => {
+  it('2a) enforces exclusive dataDir lock across runtimes, rejects concurrent owner with PID info, and reclaims stale locks', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const dataDir = path.join(temp.dir, 'shared-data');
+      const cfg = buildTestConfig(dataDir, { groups: { allowlist: ['g-lock'] } });
+      const fakeLlm = new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' }));
+
+      const rt1 = await BotRuntime.create({
+        config: cfg,
+        llmClient: fakeLlm,
+        clock,
+        logWriter: () => undefined,
+      });
+
+      // Second runtime on the SAME dataDir must refuse startup and identify the occupying PID
+      await expect(
+        BotRuntime.create({
+          config: cfg,
+          llmClient: fakeLlm,
+          clock,
+          logWriter: () => undefined,
+        }),
+      ).rejects.toThrow(new RegExp(`${process.pid}`));
+
+      await rt1.stop();
+
+      // After stop(), lock is released and a new runtime starts cleanly
+      const rt2 = await BotRuntime.create({
+        config: cfg,
+        llmClient: fakeLlm,
+        clock,
+        logWriter: () => undefined,
+      });
+      await rt2.stop();
+
+      // Stale lock with a dead PID in dataDir is detected and taken over cleanly
+      mkdirSync(dataDir, { recursive: true });
+      const lockPath = path.join(dataDir, `${APP_SLUG}.lock`);
+      writeFileSync(
+        lockPath,
+        JSON.stringify({
+          pid: 999_999_999,
+          instanceId: 'crashed-dead-instance',
+          startedAt: BASE_TIME - 60_000,
+        }),
+        'utf8',
+      );
+      const staleLogs: string[] = [];
+      const rt3 = await BotRuntime.create({
+        config: cfg,
+        llmClient: fakeLlm,
+        clock,
+        logWriter: (l) => staleLogs.push(l),
+      });
+      expect(staleLogs.join('\n')).toMatch(/陈旧|接管/);
+      await rt3.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('3 & 7) runBotCommand rejects non-empty allowlist missing the sim running group, and logs ignored groups at warn level without --verbose', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const fakeLlm = new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' }));
+      const cfg = buildTestConfig(path.join(temp.dir, 'data-allow'), {
+        groups: { allowlist: ['real-group-1'] },
+      });
+
+      const runErrs: string[] = [];
+      const stdin = new PassThrough();
+      stdin.end('Alice: hello\n');
+      const code = await runBotCommand({
+        config: cfg,
+        llmClient: fakeLlm,
+        clock,
+        registerSignals: false,
+        input: stdin,
+        output: () => undefined,
+        errorOut: (l) => runErrs.push(l),
+      });
+      expect(code).toBe(1);
+      expect(runErrs.join('\n')).toContain('sim-group-1');
+      expect(runErrs.join('\n')).toContain('real-group-1');
+
+      // Ignored group warning appears at default info level WITHOUT --verbose, once per group, and set stays bounded
+      const warnAdapter = new SimAdapter({
+        groupId: 'unlisted-1',
+        clock,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const logs: string[] = [];
+      const rt = await BotRuntime.create({
+        config: cfg,
+        adapter: warnAdapter,
+        llmClient: fakeLlm,
+        clock,
+        verbose: false,
+        logWriter: (l) => logs.push(l),
+      });
+      await rt.start();
+      await warnAdapter.pushInputLine('Alice: hello 1');
+      await warnAdapter.pushInputLine('Alice: hello 2');
+      await rt.flushEvents();
+      const firstGroupNotices = logs.filter((l) => l.includes('群 unlisted-1 不在白名单，已忽略'));
+      expect(firstGroupNotices).toHaveLength(1);
+
+      // Push >1005 distinct unlisted groups to ensure bounded ignoredGroupsLogged does not grow unboundedly
+      for (let i = 0; i < 1005; i += 1) {
+        await warnAdapter.emitEvent({
+          type: 'message.created',
+          message: {
+            platform: 'sim',
+            groupId: `unlisted-flood-${i}`,
+            messageId: `flood-${i}`,
+            sender: { userId: 'u1', nickname: 'U1' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: 'hi' }],
+            isSelf: false,
+          },
+        });
+      }
+      await rt.flushEvents();
+      await rt.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('4) AdminCommandHandler replies explicitly when session capacity is full (getSession returns null) and runtime logs warning', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const ledger = new BudgetLedger({
+        config: createDefaultBudgetConfig(),
+        clock,
+      });
+      const handler = new AdminCommandHandler({
+        adminConfig: {
+          users: [{ platform: 'sim', userId: 'boss' }],
+          commandPrefix: '/',
+        },
+        budgetLedger: ledger,
+        getSession: () => null,
+        selfUserId: 'sim-bot',
+      });
+
+      const muteRes = await handler.tryHandle(
+        {
+          platform: 'sim',
+          groupId: 'g-full',
+          messageId: 'cmd-1',
+          sender: { userId: 'boss', nickname: 'Boss' },
+          timestamp: BASE_TIME,
+          segments: [{ type: 'text', text: '/mute' }],
+          isSelf: false,
+        },
+        { inserted: true },
+      );
+      expect(muteRes.matched).toBe(true);
+      expect(muteRes.handled).toBe(true);
+      expect(muteRes.authorized).toBe(true);
+      expect(muteRes.sessionUnavailable).toBe(true);
+      expect(muteRes.replyText).toContain('会话数已满');
+
+      // End-to-end BotRuntime: maxSessions=1 occupied by active thinking session -> admin /mute in g-full replies & logs warn
+      const pendingModel = Promise.withResolvers<LlmChatResponse>();
+      const e2eOutputs: string[] = [];
+      const e2eLogs: string[] = [];
+      const e2eCfg = buildTestConfig(path.join(temp.dir, 'admin-full'), {
+        groups: { allowlist: ['g-busy', 'g-full'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          maxSessions: 1,
+          mentionDebounceMs: 0,
+          turnTimeoutMs: 10_000,
+        },
+        admin: { users: [{ platform: 'sim', userId: 'boss' }], commandPrefix: '/' },
+      });
+      const e2eAdapter = new SimAdapter({
+        groupId: 'g-busy',
+        clock,
+        enableStdin: false,
+        output: (l) => e2eOutputs.push(l),
+      });
+      const e2eRt = await BotRuntime.create({
+        config: e2eCfg,
+        adapter: e2eAdapter,
+        llmClient: new FakeLlmClient(() => pendingModel.promise),
+        clock,
+        verbose: false,
+        logWriter: (l) => e2eLogs.push(l),
+      });
+      await e2eRt.start();
+      await e2eAdapter.pushInputLine('用户A: @bot 占住会话');
+      await Promise.resolve();
+      await Promise.resolve();
+
+      await e2eAdapter.emitEvent({
+        type: 'message.created',
+        message: {
+          platform: 'sim',
+          groupId: 'g-full',
+          messageId: 'cmd-full-1',
+          sender: { userId: 'boss', nickname: 'Boss' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '/mute' }],
+          isSelf: false,
+        },
+      });
+      await e2eRt.flushEvents();
+      expect(e2eOutputs.some((l) => l.includes('会话数已满'))).toBe(true);
+      expect(e2eLogs.some((l) => l.includes('会话数已满'))).toBe(true);
+
+      pendingModel.resolve({
+        text: '',
+        toolCalls: [{ id: 'c', name: 'stay_silent', arguments: { reason: 'done' } }],
+        stopReason: 'tool_use',
+      });
+      await e2eRt.stop();
+    } finally {
+      temp.cleanup();
+    }
+  });
+});
+
+describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () => {
+  it('1) sim-nick mention with atProbabilityWhenMentioned=1 delivers reply instead of Post-segmentation policy rejected', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const outputs: string[] = [];
+      const logs: string[] = [];
+      const cfg = buildTestConfig(path.join(temp.dir, 'data'), {
+        groups: { allowlist: ['g-sim-nick'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+        },
+        humanize: {
+          ...createDefaultHumanizeConfig(),
+          atProbabilityWhenMentioned: 1,
+          replyProbabilityWhenMentioned: 1,
+          firstDelayBaseMs: 0,
+          firstDelayPerCharMs: 0,
+          firstDelayMaxMs: 0,
+        },
+      });
+      const adapter = new SimAdapter({
+        groupId: 'g-sim-nick',
+        clock,
+        enableStdin: false,
+        output: (l) => outputs.push(l),
+      });
+      const fakeLlm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_sim_nick',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '哈哈谢谢呀' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      }));
+      const rt = await BotRuntime.create({
+        config: cfg,
+        adapter,
+        llmClient: fakeLlm,
+        clock,
+        verbose: true,
+        logWriter: (l) => logs.push(l),
+      });
+      await rt.start();
+      await adapter.pushInputLine('小红: @bot 你好可爱');
+      await rt.flushEvents();
+      await rt.waitForSessionsIdle();
+      await rt.stop();
+
+      expect(logs.join('\n')).not.toContain('Post-segmentation policy rejected');
+      expect(outputs.some((l) => l.includes('哈哈谢谢呀'))).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('2) GroupSession strips invalid post-segmentation non-@all atUserId instead of dropping reply', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const outputs: string[] = [];
+      const logs: string[] = [];
+      const cfg = buildTestConfig(path.join(temp.dir, 'data-fallback'), {
+        groups: { allowlist: ['g-post-at'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+        },
+        humanize: {
+          ...createDefaultHumanizeConfig(),
+          atProbabilityWhenMentioned: 1,
+          replyProbabilityWhenMentioned: 1,
+          firstDelayBaseMs: 0,
+          firstDelayPerCharMs: 0,
+          firstDelayMaxMs: 0,
+        },
+      });
+      const adapter = new SimAdapter({
+        groupId: 'g-post-at',
+        clock,
+        enableStdin: false,
+        output: (l) => outputs.push(l),
+      });
+      const rt = await BotRuntime.create({
+        config: cfg,
+        adapter,
+        llmClient: new FakeLlmClient(() => ({ text: '', toolCalls: [], stopReason: 'stop' })),
+        clock,
+        random: () => 0,
+        verbose: true,
+        logWriter: (l) => logs.push(l),
+      });
+      // Simulate a Responder returning an unverified/invalid atUserId that slips into GroupSession
+      rt.responder.respond = () =>
+        Promise.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '保底文本必须发出', atUserId: 'bad-unverified-id' }],
+          llmCalled: true,
+        });
+
+      await rt.start();
+      await adapter.pushInputLine('[uid:u-real-1] 小红: @bot 试试');
+      await rt.flushEvents();
+      await rt.waitForSessionsIdle();
+      await rt.stop();
+
+      expect(logs.join('\n')).not.toContain('Post-segmentation policy rejected');
+      expect(outputs.some((l) => l.includes('保底文本必须发出'))).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('3) runSimLlm --bot-name sets SimAdapter selfDisplayName without changing persona.name', async () => {
+    const temp = createTempDir();
+    try {
+      const scriptPath = path.join(temp.dir, 'mention-bot-name.jsonl');
+      writeFileSync(
+        scriptPath,
+        `${JSON.stringify({ nickname: '小红', text: '@FAKE_SIM_NAME 你好呀', delayMs: 0 })}\n`,
+        'utf8',
+      );
+      const cfg = buildTestConfig(path.join(temp.dir, 'data'), {
+        groups: { allowlist: ['g-bot-name'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+        },
+        humanize: {
+          ...createDefaultHumanizeConfig(),
+          firstDelayBaseMs: 0,
+          firstDelayPerCharMs: 0,
+          firstDelayMaxMs: 0,
+        },
+      });
+      const fakeLlm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_bn',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '我叫测试显示名呀' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      }));
+      const outputs: string[] = [];
+      const infos: string[] = [];
+
+      const code = await runSimLlm({
+        config: cfg,
+        scriptPath,
+        groupId: 'g-bot-name',
+        botName: 'FAKE_SIM_NAME',
+        llmClient: fakeLlm,
+        output: (l) => outputs.push(l),
+        info: (l) => infos.push(l),
+        registerSignals: false,
+      });
+
+      expect(code).toBe(0);
+      expect(fakeLlm.requests).toHaveLength(1);
+      const req = fakeLlm.requests[0]!;
+      expect(req.system).toContain(APP_NAME);
+      expect(req.system).toContain('FAKE_SIM_NAME');
+      expect(req.system).toContain('@FAKE_SIM_NAME');
+      const userContent =
+        typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+      expect(userContent).toContain('@FAKE_SIM_NAME(你)');
+      expect(outputs.some((l) => l.includes('FAKE_SIM_NAME: '))).toBe(true);
+      expect(infos.some((l) => l.includes(`人设=${APP_NAME}`))).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.61 item 7: runSimLlm strips control chars/newlines from --bot-name and rejects >32 codepoints', async () => {
+    const temp = createTempDir();
+    try {
+      const scriptPath = path.join(temp.dir, 'bot-name-ctrl.jsonl');
+      writeFileSync(
+        scriptPath,
+        `${JSON.stringify({ nickname: '小红', text: '@测试 名字 你好呀', delayMs: 0 })}\n`,
+        'utf8',
+      );
+      const cfg = buildTestConfig(path.join(temp.dir, 'data'), {
+        groups: { allowlist: ['g-bot-ctrl'] },
+        behavior: { ...createDefaultBehaviorConfig(), mentionDebounceMs: 0, cooldownMs: 0 },
+        humanize: {
+          ...createDefaultHumanizeConfig(),
+          firstDelayBaseMs: 0,
+          firstDelayPerCharMs: 0,
+          firstDelayMaxMs: 0,
+        },
+      });
+      const fakeLlm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_ctrl',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '收到' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      }));
+      const outputs: string[] = [];
+      const code = await runSimLlm({
+        config: cfg,
+        scriptPath,
+        intervalMs: 0,
+        groupId: 'g-bot-ctrl',
+        botName: '测试\n\x07名字',
+        llmClient: fakeLlm,
+        output: (l) => outputs.push(l),
+        info: () => undefined,
+        registerSignals: false,
+      });
+      expect(code).toBe(0);
+      expect(outputs.some((l) => l.includes('测试 名字: '))).toBe(true);
+      expect(outputs.join('\n')).not.toContain('\x07');
+
+      const errs: string[] = [];
+      const badCode = await runSimLlm({
+        config: cfg,
+        scriptPath,
+        groupId: 'g-bot-ctrl',
+        botName: '超长'.repeat(17),
+        llmClient: fakeLlm,
+        errorOut: (l) => errs.push(l),
+        registerSignals: false,
+      });
+      expect(badCode).toBe(1);
+      expect(errs.join('\n')).toContain('--bot-name');
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.65 (c): escapes newlines and control chars in sim pretty logs and uses monotonic clock for relative timestamps', async () => {
+    const temp = createTempDir();
+    try {
+      const scriptPath = path.join(temp.dir, 'sim-escape.jsonl');
+      writeFileSync(
+        scriptPath,
+        `${JSON.stringify({ nickname: '坏人\n12:00:00.000 [verbose][gate]', text: '第一行\r\n第二行\x1b[31m红字\x1b[0m', delayMs: 0 })}\n`,
+        'utf8',
+      );
+      const cfg = buildTestConfig(path.join(temp.dir, 'data'), {
+        groups: { allowlist: ['g-sim-esc'] },
+        logging: { level: 'debug', format: 'pretty', timestamp: 'relative' },
+        behavior: { ...createDefaultBehaviorConfig(), mentionDebounceMs: 0, cooldownMs: 0 },
+      });
+      const fakeLlm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [{ id: 'c_esc', name: 'stay_silent', arguments: { reason: 'ok' } }],
+        stopReason: 'tool_use',
+      }));
+      const logs: string[] = [];
+      const rt = await BotRuntime.create({
+        config: cfg,
+        simGroupId: 'g-sim-esc',
+        simScriptPath: scriptPath,
+        simIntervalMs: 0,
+        simEnableStdin: false,
+        showInboundSequence: true,
+        llmClient: fakeLlm,
+        logWriter: (l) => logs.push(l),
+      });
+      await rt.start();
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && !logs.some((l) => l.includes('[sim][#1]'))) {
+        await new Promise<void>((r) => setTimeout(r, 10));
+      }
+      await rt.flushEvents();
+      await rt.stop();
+
+      const simLines = logs.filter((l) => l.includes('[sim][#1]'));
+      expect(simLines).toHaveLength(1);
+      expect(simLines[0]).not.toContain('\n');
+      expect(simLines[0]).not.toContain('\r');
+      expect(simLines[0]).not.toContain('\x1b');
+      expect(simLines[0]).toContain('\\n');
+      expect(simLines[0]).toContain('\\x1b');
+
+      // Monotonic relative timestamp: even if Date.now() jumps backwards by 60s, +S.mmm stays non-negative and monotonic
+      let fakeWall = 1_765_000_100_000;
+      const wallSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeWall);
+      try {
+        const relLogs: string[] = [];
+        const relRt = await BotRuntime.create({
+          config: buildTestConfig(path.join(temp.dir, 'data-rel'), {
+            groups: { allowlist: ['g-rel-mono'] },
+            logging: { level: 'debug', format: 'pretty', timestamp: 'relative' },
+            behavior: { ...createDefaultBehaviorConfig(), mentionDebounceMs: 0, cooldownMs: 0 },
+          }),
+          simGroupId: 'g-rel-mono',
+          simEnableStdin: false,
+          verbose: true,
+          llmClient: fakeLlm,
+          logWriter: (l) => relLogs.push(l),
+        });
+        await relRt.start();
+        const sim = relRt.adapter as unknown as {
+          pushInputLine: (line: string) => Promise<unknown>;
+        };
+        await sim.pushInputLine('Alice: hello 1');
+        fakeWall -= 60_000; // Wall clock rolls back 60s!
+        await new Promise<void>((r) => setTimeout(r, 15));
+        await sim.pushInputLine('Alice: hello 2');
+        await relRt.flushEvents();
+        await relRt.stop();
+
+        const deltas = relLogs
+          .map((l) => /^\+(\d+\.\d{3})s \[verbose\]/.exec(l)?.[1])
+          .filter((v): v is string => v !== undefined)
+          .map(Number);
+        expect(deltas.length).toBeGreaterThanOrEqual(2);
+        expect(deltas[deltas.length - 1]!).toBeGreaterThan(0);
+        for (let i = 1; i < deltas.length; i += 1) {
+          expect(deltas[i]!).toBeGreaterThanOrEqual(deltas[i - 1]!);
+        }
+      } finally {
+        wallSpy.mockRestore();
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.72: formats /usage with global 5000000 and unlimited per-group cap by default', async () => {
+    const temp = createTempDir();
+    const clock = new ManualClock(BASE_TIME);
+    try {
+      const outputs: string[] = [];
+      const adapter = new SimAdapter({
+        groupId: 'g-usage-default',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+        output: (line) => outputs.push(line),
+      });
+      const rt = await BotRuntime.create({
+        config: buildTestConfig(temp.dir, {
+          groups: { allowlist: ['g-usage-default'] },
+          admin: {
+            users: [{ platform: 'sim', userId: 'sim-admin' }],
+            commandPrefix: '/',
+          },
+          // budget intentionally uses default (5_000_000 global, null perGroupDailyTokens)
+        }),
+        adapter,
+        llmClient: new FakeLlmClient(() => ({
+          text: '',
+          toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
+          stopReason: 'tool_use',
+        })),
+        clock,
+        logWriter: () => undefined,
+      });
+      await rt.start();
+      await adapter.pushInputLine('[uid:sim-admin] admin: /usage');
+      await rt.flushEvents();
+      await rt.stop();
+
+      expect(
+        outputs.some(
+          (line) =>
+            line.includes('[用量统计') &&
+            line.includes('上限 5000000（剩余 5000000）') &&
+            line.includes('上限 不限'),
+        ),
+      ).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.74 rework (2): BotRuntime scrubs real provider secrets in onBudgetWarning & Responder/Vision budget warnings (including truncated errors)', async () => {
+    const temp = createTempDir();
+    const clock = new ManualClock(BASE_TIME);
+    const bareSecret = 'sk-runtime-bare-secret-42-tail';
+    const logs: string[] = [];
+    try {
+      const store = await SqliteStore.open({ path: path.join(temp.dir, 'ir1s.db') });
+      const origSettle = store.settleBudget.bind(store);
+      let failNextSettles = 3;
+      store.settleBudget = (params) => {
+        if (failNextSettles > 0) {
+          failNextSettles -= 1;
+          return Promise.reject(new Error(`SQLITE_BUSY ${'x'.repeat(42)} ${bareSecret}`));
+        }
+        return origSettle(params);
+      };
+
+      const cfg = buildTestConfig(temp.dir, {
+        groups: { allowlist: ['g-scrub'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+        },
+        logging: {
+          level: 'warn',
+          format: 'json',
+          timestamp: 'time',
+        },
+        llm: {
+          ...createAppConfigWithDefaults({
+            llm: {
+              providers: [
+                {
+                  name: 'fake-p',
+                  kind: 'openai',
+                  baseUrl: 'https://example.invalid/v1',
+                  apiKey: bareSecret,
+                  apiKeySource: 'config',
+                },
+              ],
+              slots: {
+                chat: { provider: 'fake-p', model: 'fake-chat' },
+                vision: { provider: 'fake-p', model: 'fake-vision' },
+              },
+            },
+          }).llm,
+        },
+      });
+
+      const adapter = new SimAdapter({
+        groupId: 'g-scrub',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+      });
+
+      const rt = await BotRuntime.create({
+        config: cfg,
+        adapter,
+        store,
+        llmClient: new FakeLlmClient(() => ({
+          text: '',
+          toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+        })),
+        clock,
+        logWriter: (line) => logs.push(line),
+      });
+
+      await rt.start();
+      await adapter.pushInputLine(`[uid:u-1] Alice: @${DEFAULT_PERSONA.name} 测试`);
+      await clock.advanceBy(500);
+      await rt.flushEvents();
+
+      // Also verify direct emitWarning scrubs both detail and data.error with real secrets
+      rt.budgetLedger.emitWarning({
+        kind: 'direct_secret_test',
+        detail: `warning detail leaking ${bareSecret}`,
+        data: { error: `data error leaking ${bareSecret}` },
+      });
+
+      await rt.stop();
+
+      expect(logs.length).toBeGreaterThanOrEqual(2);
+      for (const line of logs) {
+        expect(line).not.toContain('sk-runtim');
+        expect(line).not.toContain(bareSecret);
+      }
+      expect(logs.some((l) => l.includes('预算连续结算失败'))).toBe(true);
+      expect(logs.some((l) => l.includes('warning detail leaking'))).toBe(true);
+    } finally {
+      temp.cleanup();
+    }
+  });
+});

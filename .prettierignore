@@ -1,0 +1,16 @@
+.agents/
+.beads/
+.claude/
+.codex/
+.cursor/
+AGENTS.md
+CLAUDE.md
+docs/
+dist/
+node_modules/
+data/
+coverage/
+package-lock.json
+*.db
+*.db-wal
+*.db-shm
