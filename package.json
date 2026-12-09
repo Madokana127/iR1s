@@ -3,7 +3,20 @@
   "version": "0.1.0",
   "license": "AGPL-3.0-or-later",
   "author": "Madokana127",
+  "homepage": "https://github.com/Madokana127/iR1s#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Madokana127/iR1s.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Madokana127/iR1s/issues"
+  },
   "private": true,
+  "files": [
+    "dist",
+    "examples",
+    "config.example.yaml"
+  ],
   "type": "module",
   "bin": {
     "ir1s": "./dist/cli/bin.js"
