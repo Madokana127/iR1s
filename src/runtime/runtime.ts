@@ -46,7 +46,7 @@ import {
 } from '../core/responder.js';
 import { DailySendLedger, SendScheduler } from '../core/send.js';
 import { GroupSessionManager, type SessionLogEntry } from '../core/session.js';
-import { loadExtensionProviders } from '../extensions/index.js';
+import { loadExtensionProviders, type BuiltinProviderFactories } from '../extensions/index.js';
 import {
   collectProviderSecrets,
   createLlmClientForSlot,
@@ -68,7 +68,18 @@ import {
   type DataDirLockHandle,
   type Store,
 } from '../store/index.js';
-import { ToolAuditLogger, ToolRegistry } from '../tools/index.js';
+import {
+  ToolAuditLogger,
+  ToolRegistry,
+  createDeepSeekSearchProvider,
+  createTavilySearchProvider,
+  createTranslateToolProvider,
+  createWebSearchToolProvider,
+  type SearchProvider,
+} from '../tools/index.js';
+
+/** Upper bound for the translate tool's output tokens (keeps one tool call cheap). */
+const MAX_TRANSLATE_OUTPUT_TOKENS = 2_048;
 
 export interface MediaRuntimeTestOptions {
   /** @internal Test-only loopback media download allowance. */
@@ -148,6 +159,8 @@ export interface CreateRuntimeOptions {
   readonly mediaCache?: InboundMediaCache;
   /** Optional injected tool registry instance (primarily for tests). */
   readonly toolRegistry?: ToolRegistry;
+  /** Optional injected search provider adapter (tests; real adapters land in a later block). */
+  readonly searchProvider?: SearchProvider;
   /** @internal Test-only overrides for QqbotAdapter wiring in automated offline tests. */
   readonly qqbotTestOptions?: QqbotRuntimeTestOptions;
   /** @internal Test-only overrides for InboundMediaCache wiring in automated offline tests. */
@@ -769,6 +782,40 @@ export function createShutdownGuardedMediaStore(inner: Store): {
   };
 }
 
+async function resolveSearchApiKey(
+  config: AppConfig,
+  envForSecrets: NodeJS.ProcessEnv,
+  options: Pick<CreateRuntimeOptions, 'cwd' | 'platform' | 'homeDir'>,
+): Promise<{ readonly value?: string; readonly error?: string }> {
+  const search = config.search;
+  if (search === undefined) {
+    return {};
+  }
+  if (search.secretFile !== undefined) {
+    try {
+      const resolved = await resolveSecret({
+        filePath: search.secretFile,
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        env: envForSecrets,
+        ...(options.platform !== undefined ? { platform: options.platform } : {}),
+        ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+        label: '搜索服务 API Key',
+      });
+      return { value: resolved.value };
+    } catch {
+      return { error: '无法解析 search.secretFile' };
+    }
+  }
+  if (search.secretEnv !== undefined) {
+    const value = envForSecrets[search.secretEnv];
+    if (typeof value === 'string' && value.trim().length > 0) {
+      return { value };
+    }
+    return { error: 'search.secretEnv 指向的环境变量未设置或为空' };
+  }
+  return { error: '缺少搜索服务密钥配置' };
+}
+
 export class BotRuntime {
   public readonly config: AppConfig;
   public readonly persona: Persona;
@@ -914,10 +961,13 @@ export class BotRuntime {
         // Leave missing/invalid secretFile reporting to QqbotAdapter.start().
       }
     }
+    const searchApiKey = await resolveSearchApiKey(config, envForSecrets, options);
+    const searchSecretError = searchApiKey.error;
     const secrets = [
       ...config.llm.providers.flatMap((provider) =>
         collectProviderSecrets(provider.apiKey, provider.headers),
       ),
+      ...(searchApiKey.value !== undefined ? [searchApiKey.value] : []),
       ...(typeof qqbotEnvSecret === 'string' && qqbotEnvSecret.length > 0 ? [qqbotEnvSecret] : []),
       ...(typeof qqbotFileSecret === 'string' && qqbotFileSecret.length > 0
         ? [qqbotFileSecret]
@@ -1348,7 +1398,97 @@ export class BotRuntime {
           ...(typeof config.qqbot.secretEnv === 'string' && config.qqbot.secretEnv.length > 0
             ? [config.qqbot.secretEnv]
             : []),
+          ...(typeof config.search?.secretEnv === 'string' && config.search.secretEnv.length > 0
+            ? [config.search.secretEnv]
+            : []),
         ];
+        const emitToolsLog = (
+          level: LoggingConfig['level'],
+          message: string,
+          event?: string,
+        ): void => {
+          emitStructuredLog({
+            level,
+            component: 'tools',
+            prettyLine: `[runtime][tools] ${message}`,
+            jsonMessage: message,
+            ...(event !== undefined ? { data: { event } } : {}),
+          });
+        };
+
+        const builtinProviders: BuiltinProviderFactories = {
+          'web-search': () => {
+            const search = config.search;
+            if (search === undefined) {
+              return { kind: 'unavailable', reason: '未配置 search 配置节' };
+            }
+            if (searchSecretError !== undefined) {
+              emitToolsLog(
+                'warn',
+                `搜索工具不可用: ${searchSecretError}`,
+                'search_secret_unavailable',
+              );
+              return { kind: 'unavailable', reason: searchSecretError };
+            }
+            const searchApiKeyValue = searchApiKey.value;
+            const searchProvider =
+              options.searchProvider ??
+              (searchApiKeyValue === undefined
+                ? undefined
+                : search.provider === 'tavily'
+                  ? createTavilySearchProvider({ apiKey: searchApiKeyValue })
+                  : search.provider === 'deepseek'
+                    ? createDeepSeekSearchProvider({
+                        apiKey: searchApiKeyValue,
+                        budgetLedger,
+                        ...(search.model !== undefined ? { model: search.model } : {}),
+                        onLog: (entry) => {
+                          emitToolsLog(entry.level, entry.message, `deepseek_${entry.event}`);
+                        },
+                      })
+                    : undefined);
+            if (searchProvider === undefined) {
+              return {
+                kind: 'unavailable',
+                reason: `${search.provider} 搜索服务商适配尚未实现`,
+              };
+            }
+            return {
+              kind: 'available',
+              provider: createWebSearchToolProvider({
+                searchProvider,
+                maxResults: search.maxResults,
+                dailyMaxCalls: search.dailyMaxCalls,
+                clock,
+                dayResetOffsetMinutes: config.budget.dayResetOffsetMinutes,
+              }),
+            };
+          },
+          translate: () => {
+            const translateSlot = config.llm.slots.translate;
+            const maxOutputTokens = Math.min(
+              translateSlot !== undefined
+                ? translateSlot.maxOutputTokens
+                : config.llm.slots.chat.maxOutputTokens,
+              MAX_TRANSLATE_OUTPUT_TOKENS,
+            );
+            // Without a dedicated translate slot we reuse the chat client instance.
+            const translateClient =
+              translateSlot !== undefined ? createLlmClientForSlot(config, 'translate') : llmClient;
+            return {
+              kind: 'available',
+              provider: createTranslateToolProvider({
+                llmClient: translateClient,
+                budgetLedger,
+                maxOutputTokens,
+                onLog: (entry) => {
+                  emitToolsLog(entry.level, entry.message, `translate_${entry.event}`);
+                },
+              }),
+            };
+          },
+        };
+
         await loadExtensionProviders({
           botDir: options.botDir,
           dataDir: config.store.dataDir,
@@ -1358,13 +1498,9 @@ export class BotRuntime {
           knownSecrets: secrets,
           hostSecretEnvNames,
           clock,
+          builtinProviders,
           onLog: (entry) => {
-            emitStructuredLog({
-              level: entry.level,
-              component: 'tools',
-              prettyLine: `[runtime][tools] ${entry.message}`,
-              jsonMessage: entry.message,
-            });
+            emitToolsLog(entry.level, entry.message);
           },
         });
       }

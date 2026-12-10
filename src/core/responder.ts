@@ -3312,6 +3312,7 @@ export class Responder {
               args: call.arguments,
               groupKey,
               groupId: input.groupId,
+              isDirectMention,
               turnId: effectiveTurnId,
               round: infoRoundsUsed,
               callIndexInRound: idx,

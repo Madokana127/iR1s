@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
+import { RawAppConfigSchema } from '../src/config/schema.js';
 import {
   APP_NAME,
   APP_SLUG,
@@ -283,6 +284,231 @@ logging:
     expect(Buffer.from(APP_NAME, 'utf8').toString('hex')).toBe('69523173');
     expect(Buffer.from(APP_SLUG, 'utf8').toString('hex')).toBe('69723173');
     expect(Buffer.from(ENV_PREFIX, 'utf8').toString('hex')).toBe('495231535f');
+  });
+
+  it('validates the optional search section (defaults, bounds, mutual exclusion, minimal config)', () => {
+    const baseConfig = {
+      llm: {
+        providers: [
+          {
+            name: 'p',
+            kind: 'openai' as const,
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-test',
+          },
+        ],
+        slots: {
+          chat: { provider: 'p', model: 'm' },
+          vision: { provider: 'p', model: 'm' },
+        },
+      },
+    };
+
+    // Omitted section => disabled, minimal config still valid.
+    const withoutSearch = RawAppConfigSchema.safeParse(baseConfig);
+    expect(withoutSearch.success).toBe(true);
+    if (withoutSearch.success) {
+      expect(withoutSearch.data.search).toBeUndefined();
+    }
+
+    // Defaults for dailyMaxCalls / maxResults.
+    const withDefaults = RawAppConfigSchema.safeParse({
+      ...baseConfig,
+      search: { provider: 'tavily', secretEnv: 'TAVILY_API_KEY' },
+    });
+    expect(withDefaults.success).toBe(true);
+    if (withDefaults.success) {
+      expect(withDefaults.data.search).toEqual({
+        provider: 'tavily',
+        secretEnv: 'TAVILY_API_KEY',
+        dailyMaxCalls: 50,
+        maxResults: 5,
+      });
+    }
+
+    const withFileSecret = RawAppConfigSchema.safeParse({
+      ...baseConfig,
+      search: { provider: 'deepseek', secretFile: './secrets/search.key', model: 'deepseek-chat' },
+    });
+    expect(withFileSecret.success).toBe(true);
+
+    const invalidCases: readonly Record<string, unknown>[] = [
+      { provider: 'tavily' }, // 缺少密钥来源
+      { provider: 'tavily', secretEnv: 'A_KEY', secretFile: './k' }, // 互斥
+      { provider: 'bing', secretEnv: 'A_KEY' }, // 未知服务商
+      { provider: 'tavily', secretEnv: 'A_KEY', dailyMaxCalls: 0 },
+      { provider: 'tavily', secretEnv: 'A_KEY', dailyMaxCalls: 1_001 },
+      { provider: 'tavily', secretEnv: 'A_KEY', maxResults: 0 },
+      { provider: 'tavily', secretEnv: 'A_KEY', maxResults: 6 },
+      { provider: 'tavily', secretEnv: 'not a name' },
+      { provider: 'tavily', secretEnv: 'A_KEY', unexpected: true },
+    ];
+    for (const search of invalidCases) {
+      const parsed = RawAppConfigSchema.safeParse({ ...baseConfig, search });
+      expect(parsed.success, JSON.stringify(search)).toBe(false);
+    }
+
+    // YAML-level: an invalid search section is reported through loadConfig.
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'search.yaml');
+      writeFileSync(
+        yamlPath,
+        `
+llm:
+  providers:
+    - name: p
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-test
+  slots:
+    chat: { provider: p, model: m }
+    vision: { provider: p, model: m }
+search:
+  provider: tavily
+  secretEnv: TAVILY_KEY
+  secretFile: ./also.key
+`,
+        'utf8',
+      );
+      expect(() => loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' })).toThrowError(
+        /search\.secretEnv and search\.secretFile are mutually exclusive/,
+      );
+
+      writeFileSync(
+        yamlPath,
+        `
+llm:
+  providers:
+    - name: p
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-test
+  slots:
+    chat: { provider: p, model: m }
+    vision: { provider: p, model: m }
+`,
+        'utf8',
+      );
+      expect(() => loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' })).not.toThrow();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('keeps search and translate from real YAML and resolves secretFile like qqbot', () => {
+    const temp = createTempDir();
+    const header = `
+llm:
+  providers:
+    - name: p
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKeyEnv: PRIMARY_KEY
+      apiKey: inline-key
+  slots:
+    chat: { provider: p, model: m }
+    vision: { provider: p, model: m }
+    translate: { provider: p, model: translate-model }
+`;
+    const write = (body: string): string => {
+      const file = path.join(temp.dir, 'bot.yaml');
+      writeFileSync(file, `${header}${body}`, 'utf8');
+      return file;
+    };
+
+    try {
+      // (a) every search field survives the real loader
+      const fullSearch = write(`
+search:
+  provider: tavily
+  secretEnv: TAVILY_KEY
+  dailyMaxCalls: 7
+  maxResults: 3
+  model: deepseek-chat
+`);
+      const full = loadConfig({
+        configPath: fullSearch,
+        env: { PRIMARY_KEY: 'sk-primary-env' },
+        platform: 'linux',
+        homeDir: '/home/tester',
+      });
+      expect(full.config.search).toEqual({
+        provider: 'tavily',
+        secretEnv: 'TAVILY_KEY',
+        dailyMaxCalls: 7,
+        maxResults: 3,
+        model: 'deepseek-chat',
+      });
+
+      // Defaults are filled when the section omits them
+      const defaulted = loadConfig({
+        configPath: write(`
+search:
+  provider: deepseek
+  secretFile: ./secrets/search.key
+`),
+        env: { PRIMARY_KEY: 'sk-primary-env' },
+        platform: 'linux',
+        homeDir: '/home/tester',
+      });
+      expect(defaulted.config.search).toEqual({
+        provider: 'deepseek',
+        secretFile: path.join(temp.dir, 'secrets', 'search.key'),
+        dailyMaxCalls: 50,
+        maxResults: 5,
+      });
+
+      // (b) ~ expansion for search.secretFile
+      const homeFile = loadConfig({
+        configPath: write(`
+search:
+  provider: tavily
+  secretFile: ~/secret/search.key
+`),
+        env: { PRIMARY_KEY: 'sk-primary-env' },
+        platform: 'linux',
+        homeDir: '/home/tester',
+      });
+      expect(homeFile.config.search?.secretFile).toBe('/home/tester/secret/search.key');
+
+      // Absolute paths stay untouched
+      const absoluteFile = loadConfig({
+        configPath: write(`
+search:
+  provider: tavily
+  secretFile: /var/lib/ir1s/search.key
+`),
+        env: { PRIMARY_KEY: 'sk-primary-env' },
+        platform: 'linux',
+        homeDir: '/home/tester',
+      });
+      expect(absoluteFile.config.search?.secretFile).toBe('/var/lib/ir1s/search.key');
+
+      // (c) translate slot keeps its provider/model and resolves the provider key like other slots
+      expect(full.config.llm.slots.translate).toEqual({
+        provider: 'p',
+        model: 'translate-model',
+        contextWindow: DEFAULT_LLM_CONTEXT_WINDOW,
+        maxOutputTokens: DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+      });
+      expect(full.config.llm.providers[0]?.apiKey).toBe('sk-primary-env');
+      expect(full.config.llm.providers[0]?.apiKeySource).toBe('env');
+
+      // Env overrides still reach the translate slot
+      const overridden = loadConfig({
+        configPath: fullSearch,
+        env: {
+          PRIMARY_KEY: 'sk-primary-env',
+          [envVarName('LLM_TRANSLATE_MODEL')]: 'env-translate-model',
+        },
+        platform: 'linux',
+        homeDir: '/home/tester',
+      });
+      expect(overridden.config.llm.slots.translate?.model).toBe('env-translate-model');
+    } finally {
+      temp.cleanup();
+    }
   });
 
   it('loads a minimal config containing only the llm section and populates all conservative defaults', () => {

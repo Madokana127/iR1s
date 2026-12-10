@@ -7,11 +7,12 @@ import { APP_SLUG, createDefaultToolsConfig } from '../src/config/index.js';
 import {
   loadExtensionProviders,
   parseExtensionManifestObject,
+  type BuiltinProviderFactories,
   type ExtensionLoadLogEntry,
   type ExtensionLoadSummary,
 } from '../src/extensions/index.js';
 import type { ExtensionApprovalRecord, Store } from '../src/store/types.js';
-import { ToolRegistry } from '../src/tools/index.js';
+import { ToolRegistry, type ToolProvider } from '../src/tools/index.js';
 
 const FAKE_SERVER_SOURCE = fileURLToPath(new URL('./helpers/fake-mcp-server.mjs', import.meta.url));
 const FAKE_EXTENSION_ID = 'fake-kit';
@@ -94,12 +95,22 @@ async function installExtension(
 
 async function writeExtensionsYaml(
   layout: Layout,
-  entries: readonly { readonly id: string; readonly groups: readonly string[] }[],
+  entries: readonly {
+    readonly id: string;
+    readonly groups: readonly string[];
+    readonly source?: 'path' | 'builtin';
+    readonly enabled?: boolean;
+  }[],
 ): Promise<void> {
   const lines = ['extensions:'];
   for (const entry of entries) {
     lines.push(`  - id: ${entry.id}`);
-    lines.push(`    source: path:./extensions/${entry.id}`);
+    lines.push(
+      `    source: ${entry.source === 'builtin' ? 'builtin' : `path:./extensions/${entry.id}`}`,
+    );
+    if (entry.enabled !== undefined) {
+      lines.push(`    enabled: ${entry.enabled ? 'true' : 'false'}`);
+    }
     lines.push('    groups:');
     for (const group of entry.groups) {
       lines.push(`      - ${group}`);
@@ -146,7 +157,10 @@ interface LoadOutcome {
 
 async function runLoad(
   layout: Layout,
-  options: { readonly store?: Pick<Store, 'listExtensionApprovals'> } = {},
+  options: {
+    readonly store?: Pick<Store, 'listExtensionApprovals'>;
+    readonly builtinProviders?: BuiltinProviderFactories;
+  } = {},
 ): Promise<LoadOutcome> {
   const registry = createRegistry();
   const logs: ExtensionLoadLogEntry[] = [];
@@ -156,11 +170,31 @@ async function runLoad(
     platform: 'sim',
     registry,
     ...(options.store !== undefined ? { store: options.store } : {}),
+    ...(options.builtinProviders !== undefined
+      ? { builtinProviders: options.builtinProviders }
+      : {}),
     onLog: (entry) => {
       logs.push(entry);
     },
   });
   return { summary, registry, logs };
+}
+
+function makeBuiltinTranslateProvider(text = '译文'): ToolProvider {
+  return {
+    id: 'translate',
+    listTools: () => [
+      {
+        name: 'translate',
+        description: '内置翻译',
+        parameters: { type: 'object', properties: { text: { type: 'string' } } },
+        limits: { timeoutMs: 8_000, maxResultBytes: 4_096, maxCallsPerMinute: 6 },
+        source: { kind: 'builtin', id: 'translate' },
+      },
+    ],
+    call: () => Promise.resolve({ ok: true, text }),
+    close: () => Promise.resolve(),
+  };
 }
 
 function logText(logs: readonly ExtensionLoadLogEntry[]): string {
@@ -286,6 +320,104 @@ describe('loadExtensionProviders', () => {
     try {
       expect(summary.loaded).toEqual([]);
       expect(logText(logs)).toContain('授权记录');
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it('内置扩展按 builtinProviders 装载，并按群可见', async () => {
+    const layout = await createLayout();
+    await writeExtensionsYaml(layout, [{ id: 'translate', source: 'builtin', groups: ['g1'] }]);
+
+    const { summary, registry, logs } = await runLoad(layout, {
+      builtinProviders: {
+        translate: () => ({
+          kind: 'available',
+          provider: makeBuiltinTranslateProvider('内置译文'),
+        }),
+      },
+    });
+    try {
+      expect(summary.loaded).toEqual(['translate']);
+      expect(summary.skipped).toEqual([]);
+      expect(registry.listTools({ groupKey: GROUP_KEY }).map((spec) => spec.name)).toEqual([
+        'translate',
+      ]);
+      expect(registry.listTools({ groupKey: OTHER_GROUP_KEY })).toEqual([]);
+
+      const result = await registry.executeToolCall({
+        name: 'translate',
+        args: { text: 'Hello' },
+        groupKey: GROUP_KEY,
+        turnId: 'turn-1',
+        round: 0,
+      });
+      expect(result.status).toBe('ok');
+      expect(result.rawText).toBe('内置译文');
+      expect(logText(logs)).toContain('内置');
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it('没有工厂、工厂不可用或抛错时跳过内置扩展', async () => {
+    const layout = await createLayout();
+    await writeExtensionsYaml(layout, [{ id: 'translate', source: 'builtin', groups: ['g1'] }]);
+
+    const noFactory = await runLoad(layout);
+    try {
+      expect(noFactory.summary.loaded).toEqual([]);
+      expect(noFactory.summary.skipped).toEqual([{ id: 'translate', status: 'builtin' }]);
+      expect(noFactory.registry.listTools()).toEqual([]);
+      expect(logText(noFactory.logs)).toContain('未提供内置扩展');
+    } finally {
+      await noFactory.registry.close();
+    }
+
+    const unavailable = await runLoad(layout, {
+      builtinProviders: {
+        translate: () => ({ kind: 'unavailable', reason: '缺少模型配置' }),
+      },
+    });
+    try {
+      expect(unavailable.summary.loaded).toEqual([]);
+      expect(logText(unavailable.logs)).toContain('缺少模型配置');
+      expect(unavailable.registry.listTools()).toEqual([]);
+    } finally {
+      await unavailable.registry.close();
+    }
+
+    const throwing = await runLoad(layout, {
+      builtinProviders: {
+        translate: () => {
+          throw new Error('factory blew up');
+        },
+      },
+    });
+    try {
+      expect(throwing.summary.loaded).toEqual([]);
+      expect(logText(throwing.logs)).toContain('装载失败');
+      expect(throwing.registry.listTools()).toEqual([]);
+    } finally {
+      await throwing.registry.close();
+    }
+  });
+
+  it('内置扩展条目启用 false 时不装载', async () => {
+    const layout = await createLayout();
+    await writeExtensionsYaml(layout, [
+      { id: 'translate', source: 'builtin', groups: ['g1'], enabled: false },
+    ]);
+
+    const { summary, registry } = await runLoad(layout, {
+      builtinProviders: {
+        translate: () => ({ kind: 'available', provider: makeBuiltinTranslateProvider() }),
+      },
+    });
+    try {
+      expect(summary.loaded).toEqual([]);
+      expect(summary.skipped).toEqual([{ id: 'translate', status: 'disabled' }]);
+      expect(registry.listTools()).toEqual([]);
     } finally {
       await registry.close();
     }

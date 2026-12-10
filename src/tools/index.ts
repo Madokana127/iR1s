@@ -11,6 +11,21 @@ export {
   type ToolAuditWriter,
 } from './audit.js';
 export { DEMO_ECHO_TOOL_NAME, createDemoBuiltinToolProvider } from './demo-provider.js';
+export {
+  TARGET_LANG_PATTERN,
+  TRANSLATE_SYSTEM_PROMPT,
+  TRANSLATE_TARGET_LANG_MAX_CHARS,
+  TRANSLATE_TOOL_MAX_CALLS_PER_MINUTE,
+  TRANSLATE_TOOL_MAX_RESULT_BYTES,
+  TRANSLATE_TOOL_MAX_TEXT_CHARS,
+  TRANSLATE_TOOL_NAME,
+  TRANSLATE_TOOL_SPEC,
+  TRANSLATE_TOOL_TIMEOUT_MS,
+  createTranslateToolProvider,
+  type CreateTranslateToolProviderOptions,
+  type TranslateToolLogEntry,
+  type TranslateToolLogEvent,
+} from './translate.js';
 export { ToolRegistry, type ToolRegistryClock, type ToolRegistryOptions } from './registry.js';
 export {
   DEFAULT_TOOL_ARGS_SUMMARY_MAX_KEY_CHARS,
@@ -40,6 +55,47 @@ export {
   type ValidateToolParametersSchemaOptions,
   type ValidatedToolSchemaKeyword,
 } from './schema.js';
+export {
+  DEEPSEEK_DEFAULT_BASE_URL,
+  DEEPSEEK_DEFAULT_MODEL,
+  DEEPSEEK_MAX_OUTPUT_TOKENS,
+  DEEPSEEK_MAX_RESPONSE_BYTES,
+  DEEPSEEK_MESSAGES_PATH,
+  DEEPSEEK_RESERVE_INPUT_TOKENS,
+  createDeepSeekSearchProvider,
+  type CreateDeepSeekSearchProviderOptions,
+  type DeepSeekSearchLogEntry,
+  type DeepSeekSearchLogEvent,
+} from './search-deepseek.js';
+export {
+  TAVILY_DEFAULT_BASE_URL,
+  TAVILY_MAX_RESPONSE_BYTES,
+  TAVILY_SEARCH_PATH,
+  createTavilySearchProvider,
+  type CreateTavilySearchProviderOptions,
+} from './search-tavily.js';
+export {
+  NO_SEARCH_RESULTS_TEXT,
+  SearchError,
+  WEB_SEARCH_ENTRY_MAX_CHARS,
+  WEB_SEARCH_EXTENSION_ID,
+  WEB_SEARCH_MAX_QUERY_CHARS,
+  WEB_SEARCH_MAX_RESULTS_LIMIT,
+  WEB_SEARCH_MAX_URL_CHARS,
+  WEB_SEARCH_TOOL_MAX_CALLS_PER_MINUTE,
+  WEB_SEARCH_TOOL_MAX_RESULT_BYTES,
+  WEB_SEARCH_TOOL_NAME,
+  WEB_SEARCH_TOOL_SPEC,
+  WEB_SEARCH_TOOL_TIMEOUT_MS,
+  createWebSearchToolProvider,
+  describeSearchError,
+  formatSearchResults,
+  type CreateWebSearchToolProviderOptions,
+  type SearchErrorCategory,
+  type SearchProvider,
+  type SearchProviderSearchOptions,
+  type SearchResult,
+} from './web-search.js';
 export {
   RESERVED_TOOL_NAMES,
   TOOL_NAME_PATTERN,

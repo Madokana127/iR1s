@@ -146,8 +146,8 @@ extensions:
 
 ## 10. 内置工具
 
-- `translate`：参数 `{ text, target_lang }`。用 LLM 完成，槽位 `llm.slots.translate`（可选，缺省回退 `chat`）。它是对模型的嵌套调用，必须走同一个预算账本，输入上限 1000 字符，输出同样做清洗。
-- `web_search`：参数 `{ query, max_results }`（上限 5）。定义 `SearchProvider` 接口：`search(query, { signal, maxResults })` 返回 `{ title, url, snippet }[]`，结果压成纯文本列表，每条不超过 200 字。服务商与密钥由 `search:` 配置节决定，密钥沿用 `resolveSecret`（`secretFile` 或 `secretEnv`）。默认关闭，有每日调用上限。第一阶段先用假服务端测试，真实服务商由用户另行决定。
+- `translate`：参数 `{ text, target_lang }`（`text` 1..1000 字符，`target_lang` 1..32 字符且只允许字母/空格/连字符/括号）。用 LLM 完成，槽位 `llm.slots.translate`（可选，缺省复用 chat 槽位的客户端）。它是对模型的嵌套调用，必须走同一个预算账本；输出按工具限额截断（4096 字节），空输出与 `content_filter` 视为失败。
+- `web_search`：参数 `{ query, max_results }`（`query` 1..200 字符，`max_results` 1..5 且与实际条数取与 `search.maxResults` 的较小值）。定义 `SearchProvider` 接口：`search(query, { signal, maxResults, groupKey, isDirectMention })` 返回 `{ title, url, snippet }[]`；结果渲染成编号纯文本列表，每条「标题+摘要」不超过 200 字，只保留 `http`/`https` 链接，超过 200 字符的链接省略。服务商（`tavily` / `deepseek`）与密钥由 `search:` 配置节决定，密钥沿用 `resolveSecret`（`secretFile` 或 `secretEnv`）。默认关闭，有每日尝试次数上限（实现细节见第 16 节）。第一阶段先用假服务端测试，真实服务商由用户另行决定。
 
 ## 11. 审计、配置与限额
 
@@ -209,3 +209,16 @@ M4-2 与 M4-3 另外覆盖：清单校验、哈希变化使确认失效、用 No
 - **超时与取消**：每次调用有独立超时；工具超时用带标记的 `ToolTimeoutAbortError` 中止（`isToolTimeoutAbortReason` 可判定）并强制回收子进程；回合取消用普通 reason 只中止本次调用，子进程继续存活且扩展仍可用。
 - **预检与展示**：`ext show` / `ext approve` / `doctor` 用 `prepareExtensionLaunch({createWorkDir: false})` 做只读预检（不建目录、不写文件），输出 `enforced.summary` 或“启动会被拒绝：<原因>”；`ext approve` 即使预检失败也允许继续写入确认记录，但会提示启动时该扩展会被跳过。
 - **已知限制**：`manifestHash` 只覆盖 `manifest.json`，不校验扩展目录中的代码或可执行文件；`chatContext` 尚未向扩展提供任何聊天内容（扩展只收到工具参数）；禁网只在 Node 26 及以上生效，Node 24 未实测；软链接扫描只覆盖启动前已存在的链接，运行期新建链接依赖 Node 权限模型拦截（实测 `fs.symlinkSync` 在 `--permission` 下返回 `ERR_ACCESS_DENIED`）；`kind: process` 扩展没有任何沙箱，`network` 与 `fsWrite` 只是作者声明。
+
+## 16. M4-4 实现约定
+
+- **三处开关**：`extensions.yaml` 里要有该内置扩展的条目（`id: translate` 或 `id: web-search`、`source: builtin`、必填 `groups`）；配置里 `tools.enabled` 必须为 `true`（默认 `false`）；`web-search` 还需要 `search:` 配置节（`provider` 为 `tavily` 或 `deepseek`，`secretEnv` 与 `secretFile` 二选一）。只有 `ir1s run --bot <目录>` 会装载，改动配置或条目后需要重启；`tools.enabled: false` 时完全不读 `extensions.yaml`。内置扩展随主程序审核，不需要确认记录。
+- **翻译（`translate`）**：模型槽位 `llm.slots.translate` 可选，未配置时复用聊天槽位的客户端；`maxOutputTokens` 取该槽位值与 2048 的较小值。每次调用强制一次预算预留 + 按响应 usage 结算，重试（`onBeforeRetryAttempt`）先结清上一次再预留下一次；预算不足不调用模型。工具限额沿用 8 秒 / 4096 字节 / 每分钟 6 次，错误按类别给固定中文文字，不回显供应商报文。
+- **搜索参数与渲染（`web_search`）**：`query` 1..200 字符，`max_results` 1..5 且实际条数与 `search.maxResults` 取较小值。渲染为编号纯文本列表：每条的标题与摘要合计不超过 200 字（不切断代理对），去掉换行与控制字符，只保留 `http`/`https` 链接，超过 200 字符的链接省略；没有结果时明确说明“没有找到相关结果”。结果作为不可信数据经 untrusted 包装回给模型。
+- **每日搜索上限**：按“尝试次数”统计（失败也算），按 `budget.dayResetOffsetMinutes` 换日；到达上限后不再调用服务商。计数器**只在进程内存里**，重启即清零（不写入数据库）。
+- **预算**：翻译与 DeepSeek 搜索都是嵌套模型调用，和聊天回合共用同一个 `BudgetLedger`（记账键为 `<platform>:<groupId>`，`isDirectMention` 沿用当前回合）。翻译按真实 usage 结算；DeepSeek 搜索每次固定预留 8000 输入 + 256 输出，成功后按响应 usage（`input_tokens` + `cache_read_input_tokens` + `cache_creation_input_tokens` 与 `output_tokens`）结算，HTTP 4xx（含 429）释放预留，5xx/网络错误/中止/响应无法解析按超时结算。任何路径都不得留下未结清预留。
+- **Tavily 适配**：`POST https://api.tavily.com/search`，`Authorization: Bearer <key>`，体 `{query, max_results, search_depth: "basic"}`（显式 basic，避免自动升到 2 个点数）。`401/403` → `auth`、`429` → `rate_limit`、`432/433` → `quota`、其他 4xx → `invalid_request`、5xx 与网络错误 → `server`、非 JSON 或结构不符 → `bad_response`；响应体上限 1 MiB，单条结果缺字段只丢那一条。`redirect: 'error'`，无重试，一次调用最多一次计费请求。
+- **DeepSeek 适配**：`POST https://api.deepseek.com/anthropic/v1/messages`（Anthropic 兼容），`x-api-key` + `anthropic-version: 2023-06-01`，默认模型 `deepseek-flash`（`search.model` 可覆盖），体里带 `thinking: {type: "disabled"}` 与 `tools: [{type: "web_search_20250305", name: "web_search", max_uses: 1}]`。只解析 `web_search_tool_result` 块里的 `title`/`url`/`snippet`（`snippet` 缺失给空串），忽略模型的文字回答；`stop_reason: max_tokens` 属正常。`error_code` 映射：`too_many_requests` → `rate_limit`，`invalid_tool_input`/`query_too_long` → `invalid_request`，其他 → `server`；完全没有 `web_search_tool_result` 块 → `bad_response`。响应体上限 4 MiB，无重试。
+- **超时**：两个工具都受注册表 8 秒单次超时限制（超时以带标记的 abort 通知工具并强制结算）。DeepSeek 搜索是“一次模型调用 + 一次服务端搜索”，必须在 8 秒内完成，因此长查询或服务端慢时会超时失败。
+- **隐私**：搜索词由模型根据群聊内容生成，会随请求发给所选第三方搜索服务（Tavily 或 DeepSeek）；除非显式打开，不额外做搜索词脱敏。发送的 API 密钥会加入宿主的 `secrets` 列表，因此结果与日志里的密钥会被清洗；`search.secretEnv` 同时加入扩展子进程的 `hostSecretEnvNames`。
+- **已知限制**：搜索结果与翻译结果都是不可信数据（统一 untrusted 包装，不得当作指令执行）；`network` 域名声明对 Tavily/DeepSeek 这类宿主侧请求不生效（宿主自己发起，不经过扩展沙箱）；每日搜索上限不持久化；DeepSeek 适配只经过假 `fetch` 单测，**未用真实密钥与真实服务验证**；Node 24 上未实测。

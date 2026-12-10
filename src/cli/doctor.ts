@@ -1198,6 +1198,53 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
             }
           }
         }
+
+        if (loadedConfig !== null) {
+          const anyExtensionEnabled = yamlRes.entries.some((entry) => entry.enabled);
+          if (anyExtensionEnabled && loadedConfig.tools.enabled !== true) {
+            warnings.push(
+              `extensions.yaml 中启用了扩展，但配置里 tools.enabled 不是 true，扩展不会加载（需以 ${APP_SLUG} run --bot 启动并设置 tools.enabled: true）`,
+            );
+          }
+          for (const entry of yamlRes.entries) {
+            if (!entry.enabled || entry.source.kind !== 'builtin' || entry.id !== 'web-search') {
+              continue;
+            }
+            const search = loadedConfig.search;
+            if (search === undefined) {
+              warnings.push(
+                '启用了内置扩展 "web-search"，但配置里没有 search 配置节，联网搜索不会加载',
+              );
+              continue;
+            }
+            if (search.secretEnv !== undefined) {
+              const value = env[search.secretEnv];
+              if (typeof value !== 'string' || value.trim().length === 0) {
+                warnings.push(
+                  '启用了内置扩展 "web-search"，但 search.secretEnv 指向的环境变量未设置或为空，联网搜索不会加载',
+                );
+              }
+              continue;
+            }
+            if (search.secretFile !== undefined) {
+              try {
+                // Read-only check of the key file; the file content never enters the report.
+                await resolveSecret({
+                  filePath: search.secretFile,
+                  ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+                  env,
+                  platform,
+                  ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+                  label: '搜索服务 API Key',
+                });
+              } catch {
+                warnings.push(
+                  '启用了内置扩展 "web-search"，但 search.secretFile 无法读取，联网搜索不会加载',
+                );
+              }
+            }
+          }
+        }
       }
     }
 

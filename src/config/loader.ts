@@ -610,7 +610,7 @@ function applyEnvironmentOverrides(
   }
 
   // LLM slot overrides
-  const slotNames = ['chat', 'vision', 'gate', 'embedding'] as const;
+  const slotNames = ['chat', 'vision', 'gate', 'translate', 'embedding'] as const;
   for (const slotName of slotNames) {
     const upperSlot = slotName.toUpperCase();
     const providerEnv = env[envVarName(`LLM_${upperSlot}_PROVIDER`)];
@@ -935,6 +935,29 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfigResult 
       : pathImpl.resolve(baseDir, expanded);
   }
 
+  const rawSearch = parsed.search;
+  let resolvedSearch: typeof parsed.search;
+  if (rawSearch !== undefined) {
+    let resolvedSearchSecretFile: string | undefined;
+    if (rawSearch.secretFile !== undefined) {
+      // Same base-directory rules as qqbot.secretFile (bot dir > config dir > cwd).
+      const expanded = expandHomePath(rawSearch.secretFile, platform, homeDir);
+      const baseDir =
+        resolvedBotDir !== undefined
+          ? resolvedBotDir
+          : resolvedPath !== null
+            ? pathImpl.dirname(resolvedPath)
+            : cwd;
+      resolvedSearchSecretFile = pathImpl.isAbsolute(expanded)
+        ? expanded
+        : pathImpl.resolve(baseDir, expanded);
+    }
+    resolvedSearch = {
+      ...rawSearch,
+      ...(resolvedSearchSecretFile !== undefined ? { secretFile: resolvedSearchSecretFile } : {}),
+    };
+  }
+
   return {
     config: {
       adapter: parsed.adapter,
@@ -958,6 +981,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfigResult 
       media: parsed.media,
       stickers: parsed.stickers,
       tools: parsed.tools,
+      ...(resolvedSearch !== undefined ? { search: resolvedSearch } : {}),
     },
     configPath: resolvedPath,
     configSource: source,

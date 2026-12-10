@@ -34,6 +34,9 @@ export {
 export {
   EXTENSIONS_YAML_FILENAME,
   loadExtensionProviders,
+  type BuiltinProviderFactories,
+  type BuiltinProviderFactory,
+  type BuiltinProviderFactoryResult,
   type ExtensionLoadLogEntry,
   type ExtensionLoadLogLevel,
   type ExtensionLoadSummary,

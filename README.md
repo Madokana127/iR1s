@@ -14,10 +14,11 @@
   - **官方 QQ Bot 适配器（`qqbot`）**：WebSocket 网关接入、只读探针（`ir1s qqbot-probe`）、群消息与附件入站归一化、默认严格只读（`qqbot.allowSend: false`）与被动/主动发送限流。
   - **媒体管线、识图与表情包（M3）**：入站图片安全下载（HTTPS、域名白名单、私网/回环地址与 DNS 重绑定拦截、动图首帧提取）与哈希缓存、视觉模型生成图片描述、本地表情包库管理（`ir1s stickers list` / `remove`）及回复时发送表情包。
   - **个人号前期准备（仅只读工具）**：OneBot 11 正向 WebSocket 只读原始帧采集（`ir1s capture`）与匿名化/泄露扫描工具（`ir1s capture-anon`）。
+  - **内置工具（M4-4，工具总开关默认关闭）**：`translate`（可选 `llm.slots.translate`，缺省回退 chat）与 `web_search`（Tavily / DeepSeek 服务商，`search:` 配置节）；翻译与 DeepSeek 搜索走每日 token 预算账本，Tavily 搜索只受每日尝试次数上限约束，结果统一按不可信数据处理。
   - **第三方 MCP 扩展（M4-2 / M4-3，工具总开关默认关闭）**：`extensions.yaml` 与 `manifest.json` 严格校验、清单哈希绑定用户确认（`ir1s ext list/show/approve/revoke`）、按群启用、`ir1s run --bot` 在 `tools.enabled: true` 时懒启动 MCP 子进程（Node `--permission` 加固、软链接扫描、最小环境、超时/退避/空闲回收，详见 `docs/m4-tools-design.md`）。
 - **计划中（尚未实现）**：
   - **OneBot 11 个人号运行时适配器**：目前 `ir1s run` 仅支持 `sim` 与 `qqbot`，个人号实时收发接入将在后续版本中实现。
-  - **内置实用工具与记忆（M4-4 / M4-5）**：联网搜索、翻译等内置工具、长期记忆与群友画像尚未实现（`init-bot` 仍只生成空的 `extensions.yaml` 占位文件）。
+  - **长期记忆与群友画像（M4-5）**：尚未实现（内置翻译与联网搜索已在 M4-4 落地，见下方“内置工具”）。
 
 ## 快速开始
 
@@ -456,6 +457,44 @@ npx tsx src/cli/bin.ts ext revoke <扩展id> --bot ./bots/my-qqbot
 已确认的扩展会随 `ir1s run --bot <目录>` 装载，前提是该 bot 的配置里 `tools.enabled: true`（默认 `false`）；`tools.enabled: false` 时完全不读 `extensions.yaml`。装载是懒启动的：第一次调用工具时才拉起 MCP 子进程，空闲一段时间后自动关闭。批准记录、`extensions.yaml` 的改动都要重启 bot 才生效。
 
 `runtime.kind: node` 的扩展在 Node 26 及以上会以 `--permission` 启动（读扩展目录与 work 目录、禁子进程/worker/原生模块、按声明决定能否写 work 与联网）；`runtime.kind: process` 的扩展**没有任何沙箱**，只能启动宿主上已有的程序，`network` 与 `fsWrite` 仅代表作者声明。`ext show` 会打印“本机实际限制”与可能的“启动会被拒绝：<原因>”，便于在确认前发现配置问题；细节见 `docs/m4-tools-design.md` 第 15 节。
+
+## 内置工具（翻译 / 联网搜索）
+
+内置工具随主程序发布，不需要 `ext approve` 确认，但仍要满足三个条件：
+
+1. 配置里打开工具总开关：`tools.enabled: true`（默认 `false`）；
+2. 在该 bot 的 `extensions.yaml` 里启用条目（`id` 只能是 `translate` 或 `web-search`，`groups` 必填）；
+3. 仅 `ir1s run --bot <目录>` 会装载；改完配置或 `extensions.yaml` 需重启 bot。
+
+```yaml
+# extensions.yaml
+extensions:
+  - id: translate
+    source: builtin
+    groups: all
+  - id: web-search
+    source: builtin
+    groups:
+      - '123456789'
+```
+
+联网搜索还需要配置里的 `search:` 节（`provider: tavily` 或 `deepseek`）。密钥建议用内置命令写入 bot 的 `secrets/` 目录，再让配置指向该文件：
+
+```bash
+npx tsx src/cli/bin.ts set-secret search.secret --bot ./bots/my-qqbot
+```
+
+```yaml
+search:
+  provider: tavily
+  secretFile: ./secrets/search.secret # 相对于该 bot 目录（也支持 ~ 展开），或用 secretEnv 指向环境变量
+  dailyMaxCalls: 50
+  maxResults: 5
+```
+
+`translate` 可选配置专用模型槽位 `llm.slots.translate`（不配置就复用 chat 槽位的客户端）；`web-search` 的单个工具调用受 8 秒工具超时限制。
+
+> 隐私提醒：**搜索词由模型根据群聊内容生成，会随请求发送给所选第三方搜索服务（Tavily 或 DeepSeek）**。搜索结果与翻译结果都按不可信数据回给模型。每日搜索上限只记在进程内存里，重启清零。
 
 ## 配置与环境变量
 

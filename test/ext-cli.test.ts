@@ -619,12 +619,23 @@ extensions:
       expect(builtinRes.code).toBe(0);
       expect(builtinRes.output).toContain('内置扩展 "translate" 无需确认');
 
-      // 1b) Unknown builtin (empty default table + typo'd id against non-empty table) -> exit 1, records nothing
+      // 1b) Default table now ships translate -> still 无需确认, exit 0
+      const defaultBuiltinApprove = await execExt({
+        action: 'approve',
+        id: 'translate',
+        botDir,
+        yes: true,
+      });
+      expect(defaultBuiltinApprove.code).toBe(0);
+      expect(defaultBuiltinApprove.output).toContain('内置扩展 "translate" 无需确认');
+
+      // 1c) Injected empty table -> unknown builtin, exit 1, records nothing
       const emptyBuiltinApprove = await execExt({
         action: 'approve',
         id: 'translate',
         botDir,
         yes: true,
+        builtins: {},
       });
       expect(emptyBuiltinApprove.code).toBe(1);
       expect(emptyBuiltinApprove.errorOutput).toContain('未知内置扩展 "translate"');

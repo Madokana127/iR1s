@@ -121,6 +121,7 @@ export const LlmSlotsSchema = z.strictObject({
   chat: LlmSlotSchema,
   vision: LlmSlotSchema,
   gate: LlmSlotSchema.optional(),
+  translate: LlmSlotSchema.optional(),
   embedding: LlmSlotSchema.optional(),
 });
 
@@ -1478,6 +1479,56 @@ export const ToolsConfigSchema = z
   .default(() => createDefaultToolsConfig());
 export type ToolsConfig = z.infer<typeof ToolsConfigSchema>;
 
+export const SEARCH_PROVIDER_KINDS = ['tavily', 'deepseek'] as const;
+export const SearchProviderKindSchema = z.enum(SEARCH_PROVIDER_KINDS);
+export type SearchProviderKind = z.infer<typeof SearchProviderKindSchema>;
+
+export const DEFAULT_SEARCH_DAILY_MAX_CALLS = 50;
+export const DEFAULT_SEARCH_MAX_RESULTS = 5;
+
+export const SearchConfigSchema = z
+  .strictObject({
+    provider: SearchProviderKindSchema,
+    secretEnv: z
+      .string()
+      .trim()
+      .regex(ENV_VAR_NAME_PATTERN, 'search.secretEnv must be a valid environment variable name')
+      .optional(),
+    secretFile: z.string().trim().min(1, 'search.secretFile must not be empty').optional(),
+    dailyMaxCalls: boundedIntSchema({
+      label: 'search.dailyMaxCalls',
+      min: 1,
+      max: 1_000,
+      defaultValue: DEFAULT_SEARCH_DAILY_MAX_CALLS,
+      unitHint: '次/天',
+    }),
+    maxResults: boundedIntSchema({
+      label: 'search.maxResults',
+      min: 1,
+      max: 5,
+      defaultValue: DEFAULT_SEARCH_MAX_RESULTS,
+      unitHint: '条/次（上限 5）',
+    }),
+    model: z.string().trim().min(1, 'search.model must not be empty').max(128).optional(),
+  })
+  .superRefine((search, ctx) => {
+    if (search.secretEnv !== undefined && search.secretFile !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['secretFile'],
+        message: 'search.secretEnv and search.secretFile are mutually exclusive',
+      });
+    }
+    if (search.secretEnv === undefined && search.secretFile === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['secretEnv'],
+        message: 'Either search.secretEnv or search.secretFile is required',
+      });
+    }
+  });
+export type SearchConfig = z.infer<typeof SearchConfigSchema>;
+
 export const RawAppConfigSchema = z
   .strictObject({
     adapter: AdapterKindSchema.default(DEFAULT_ADAPTER_KIND),
@@ -1498,6 +1549,7 @@ export const RawAppConfigSchema = z
     media: MediaConfigSchema,
     stickers: StickersConfigSchema,
     tools: ToolsConfigSchema,
+    search: SearchConfigSchema.optional(),
   })
   .superRefine((data, ctx) => {
     const providerNames = new Set<string>();
@@ -1546,6 +1598,7 @@ export const RawAppConfigSchema = z
       ['chat', data.llm.slots.chat],
       ['vision', data.llm.slots.vision],
       ['gate', data.llm.slots.gate],
+      ['translate', data.llm.slots.translate],
       ['embedding', data.llm.slots.embedding],
     ] as const;
 
@@ -1666,6 +1719,8 @@ export interface AppConfig {
   media: MediaConfig;
   stickers: StickersConfig;
   tools: ToolsConfig;
+  /** Absent means the web search tool is disabled. */
+  search?: SearchConfig;
 }
 
 export interface LlmSlotInput {
@@ -1686,6 +1741,7 @@ export interface CreateAppConfigOptions {
       chat: LlmSlotInput;
       vision: LlmSlotInput;
       gate?: LlmSlotInput;
+      translate?: LlmSlotInput;
       embedding?: LlmSlotInput;
     };
   };
@@ -1702,6 +1758,7 @@ export interface CreateAppConfigOptions {
   media?: Omit<Partial<MediaConfig>, 'vision'> & { vision?: Partial<MediaVisionConfig> };
   stickers?: Omit<Partial<StickersConfig>, 'send'> & { send?: Partial<StickersSendConfig> };
   tools?: Partial<ToolsConfig>;
+  search?: SearchConfig;
 }
 
 function normalizeSlotInput(slot: LlmSlotInput): LlmSlotConfig {
@@ -1741,6 +1798,9 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
         vision: normalizeSlotInput(options.llm.slots.vision),
         ...(options.llm.slots.gate !== undefined
           ? { gate: normalizeSlotInput(options.llm.slots.gate) }
+          : {}),
+        ...(options.llm.slots.translate !== undefined
+          ? { translate: normalizeSlotInput(options.llm.slots.translate) }
           : {}),
         ...(options.llm.slots.embedding !== undefined
           ? { embedding: normalizeSlotInput(options.llm.slots.embedding) }
@@ -1835,6 +1895,7 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
       ...defaultTools,
       ...options.tools,
     },
+    ...(options.search !== undefined ? { search: options.search } : {}),
   };
 }
 
@@ -1857,6 +1918,8 @@ export interface RedactedAppConfig {
   media: MediaConfig;
   stickers: StickersConfig;
   tools: ToolsConfig;
+  /** Absent means the web search tool is disabled. */
+  search?: SearchConfig;
 }
 
 export interface ConfigIssue {

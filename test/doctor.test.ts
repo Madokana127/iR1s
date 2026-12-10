@@ -1694,6 +1694,8 @@ qqbot:
   enabled: true
   appId: "APP_DOC_EXT"
   secretEnv: "DOC_TEST_SECRET"
+tools:
+  enabled: true
 `,
         'utf8',
       );
@@ -1858,6 +1860,112 @@ extensions:
       expect(corruptReport.bot?.extensions?.find((e) => e.id === 'ext-ok')?.status).toBe(
         'approvals_unreadable',
       );
+    } finally {
+      await server.close();
+      temp.cleanup();
+    }
+  });
+
+  it('m4-4: warns about web-search config and disabled tools without leaking keys or touching files', async () => {
+    const temp = createTempDir();
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('ok');
+    });
+
+    const writeConfig = (botDir: string, extra: string): void => {
+      mkdirSync(path.join(botDir, 'data'), { recursive: true });
+      writeFileSync(
+        path.join(botDir, 'config.yaml'),
+        `
+adapter: qqbot
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-search-test
+  slots:
+    chat: { provider: local-mock, model: m1 }
+    vision: { provider: local-mock, model: m1 }
+groups:
+  allowlist:
+    - "GROUP_1"
+qqbot:
+  enabled: true
+  appId: "APP_DOC_SEARCH"
+  secretEnv: "DOC_SEARCH_QQ_SECRET"
+${extra}
+`,
+        'utf8',
+      );
+    };
+
+    const writeWebSearchYaml = (botDir: string): void => {
+      writeFileSync(
+        path.join(botDir, 'extensions.yaml'),
+        'extensions:\n  - id: web-search\n    source: builtin\n    groups: all\n',
+        'utf8',
+      );
+    };
+
+    try {
+      // 1) tools.enabled missing + no search section -> both warnings
+      const noSearchBot = path.join(temp.dir, 'bot-no-search');
+      writeConfig(noSearchBot, '');
+      writeWebSearchYaml(noSearchBot);
+      const noSearch = await runDoctor({
+        botDir: noSearchBot,
+        env: { DOC_SEARCH_QQ_SECRET: 'doc-secret-value' },
+        probeTimeoutMs: 1000,
+      });
+      const noSearchText = noSearch.bot?.warnings.join('\n') ?? '';
+      expect(noSearchText).toContain('tools.enabled');
+      expect(noSearchText).toContain('没有 search 配置节');
+      expect(existsSync(path.join(noSearchBot, 'data', 'extensions'))).toBe(false);
+
+      // 2) search.secretEnv points at an unset variable (tools already enabled)
+      const envBot = path.join(temp.dir, 'bot-env-secret');
+      writeConfig(
+        envBot,
+        'tools:\n  enabled: true\nsearch:\n  provider: tavily\n  secretEnv: MISSING_SEARCH_KEY',
+      );
+      writeWebSearchYaml(envBot);
+      const envReport = await runDoctor({ botDir: envBot, env: {}, probeTimeoutMs: 1000 });
+      const envText = envReport.bot?.warnings.join('\n') ?? '';
+      expect(envText).toContain('search.secretEnv');
+      expect(envText).not.toContain('tools.enabled');
+      expect(envText).not.toContain('MISSING_SEARCH_KEY');
+
+      // 3) search.secretFile cannot be read
+      const fileBot = path.join(temp.dir, 'bot-file-secret');
+      writeConfig(
+        fileBot,
+        'tools:\n  enabled: true\nsearch:\n  provider: tavily\n  secretFile: ./secrets/missing.key',
+      );
+      writeWebSearchYaml(fileBot);
+      const fileReport = await runDoctor({ botDir: fileBot, env: {}, probeTimeoutMs: 1000 });
+      const fileText = fileReport.bot?.warnings.join('\n') ?? '';
+      expect(fileText).toContain('search.secretFile 无法读取');
+      expect(fileText).not.toContain('missing.key');
+
+      // 4) Resolvable key + tools enabled -> no extension-related warnings
+      const okBot = path.join(temp.dir, 'bot-search-ok');
+      writeConfig(
+        okBot,
+        'tools:\n  enabled: true\nsearch:\n  provider: tavily\n  secretEnv: PRESENT_SEARCH_KEY',
+      );
+      writeWebSearchYaml(okBot);
+      const okReport = await runDoctor({
+        botDir: okBot,
+        env: { PRESENT_SEARCH_KEY: 'tvly-present-secret', DOC_SEARCH_QQ_SECRET: 'doc-secret' },
+        probeTimeoutMs: 1000,
+      });
+      const okText = okReport.bot?.warnings.join('\n') ?? '';
+      expect(okText).not.toContain('web-search');
+      expect(okText).not.toContain('tools.enabled');
+      expect(okText).not.toContain('tvly-present-secret');
+      expect(existsSync(path.join(okBot, 'data', 'extensions'))).toBe(false);
     } finally {
       await server.close();
       temp.cleanup();

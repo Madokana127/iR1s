@@ -3,7 +3,7 @@ import type { SimClock } from '../adapters/sim/clock.js';
 import { scrubSecrets } from '../config/index.js';
 import type { Platform } from '../core/events.js';
 import type { ExtensionApprovalRecord, Store } from '../store/types.js';
-import type { ToolRegistry } from '../tools/index.js';
+import type { ToolProvider, ToolRegistry } from '../tools/index.js';
 import { loadExtensionsYaml, type ExtensionConfigEntry } from './config.js';
 import { prepareExtensionLaunch } from './launch.js';
 import { McpToolProvider } from './mcp-provider.js';
@@ -42,10 +42,41 @@ export interface LoadExtensionProvidersOptions {
   readonly hostSecretEnvNames?: readonly string[];
   readonly clock?: SimClock;
   readonly onLog?: (entry: ExtensionLoadLogEntry) => void;
+  /** Factories for built-in extension ids; missing ids are skipped with a warning. */
+  readonly builtinProviders?: BuiltinProviderFactories;
   /** Node platform used for path handling; defaults to `process.platform`. */
   readonly nodePlatform?: NodeJS.Platform;
   readonly nodeVersion?: string;
   readonly nodeExecPath?: string;
+}
+
+export type BuiltinProviderFactoryResult =
+  | { readonly kind: 'available'; readonly provider: ToolProvider }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
+export type BuiltinProviderFactory = () => BuiltinProviderFactoryResult;
+
+export type BuiltinProviderFactories =
+  Readonly<Record<string, BuiltinProviderFactory>> | ReadonlyMap<string, BuiltinProviderFactory>;
+
+function isBuiltinFactoryMap(
+  factories: BuiltinProviderFactories,
+): factories is ReadonlyMap<string, BuiltinProviderFactory> {
+  return factories instanceof Map;
+}
+
+function lookupBuiltinProviderFactory(
+  factories: BuiltinProviderFactories | undefined,
+  extensionId: string,
+): BuiltinProviderFactory | undefined {
+  if (factories === undefined) {
+    return undefined;
+  }
+  if (isBuiltinFactoryMap(factories)) {
+    return factories.get(extensionId);
+  }
+  const record: Readonly<Record<string, BuiltinProviderFactory>> = factories;
+  return Object.hasOwn(record, extensionId) ? record[extensionId] : undefined;
 }
 
 function describeError(error: unknown): string {
@@ -131,6 +162,35 @@ export async function loadExtensionProviders(
   const skipped: SkippedExtension[] = [];
 
   for (const extension of resolved.extensions) {
+    if (extension.status === 'builtin') {
+      const factory = lookupBuiltinProviderFactory(options.builtinProviders, extension.id);
+      if (factory === undefined) {
+        log('warn', `宿主未提供内置扩展 "${extension.id}" 的实现，已跳过`);
+        skipped.push({ id: extension.id, status: extension.status });
+        continue;
+      }
+      let builtinProvider: ToolProvider | undefined;
+      try {
+        const built = factory();
+        if (built.kind === 'unavailable') {
+          log('warn', `内置扩展 "${extension.id}" 当前不可用，已跳过: ${built.reason}`);
+          skipped.push({ id: extension.id, status: extension.status });
+          continue;
+        }
+        builtinProvider = built.provider;
+        options.registry.registerProvider(builtinProvider, { groups: extension.groups });
+        loaded.push(extension.id);
+        log('info', `已装载内置扩展 "${extension.id}"`);
+      } catch (error: unknown) {
+        log('warn', `内置扩展 "${extension.id}" 装载失败，已跳过: ${describeError(error)}`);
+        if (builtinProvider !== undefined) {
+          await builtinProvider.close().catch(() => undefined);
+        }
+        skipped.push({ id: extension.id, status: extension.status });
+      }
+      continue;
+    }
+
     let provider: McpToolProvider | undefined;
     try {
       const manifest = extension.manifest;

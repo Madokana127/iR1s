@@ -269,15 +269,21 @@ export function renderBotExtensionsTemplate(): string {
 #   ${APP_SLUG} ext approve <id> --bot <目录>      确认启用第三方扩展（非交互需 --yes）
 #   ${APP_SLUG} ext revoke <id> --bot <目录>       撤销指定扩展的确认记录
 #
-# 取消下方注释即可按需配置:
+# 取消下方注释即可按需配置（内置扩展无需确认，但需要 config 里 tools.enabled: true 才会加载）:
 # extensions:
-#   # 示例 1：内置扩展（无需确认，待后续版本内置工具就绪后启用）
+#   # 示例 1：内置翻译（使用 llm.slots.translate，未配置该槽位时回退到 chat）
 #   - id: translate
 #     source: builtin
 #     enabled: true
 #     groups: all
 #
-#   # 示例 2：本地/社区扩展（启用前必须执行 ${APP_SLUG} ext approve 确认清单哈希）
+#   # 示例 2：内置联网搜索（需要 config 里的 search 节；密钥建议用 ${APP_SLUG} set-secret search.secret 写入）
+#   - id: web-search
+#     source: builtin
+#     enabled: true
+#     groups: all
+#
+#   # 示例 3：本地/社区扩展（启用前必须执行 ${APP_SLUG} ext approve 确认清单哈希）
 #   - id: my-ext
 #     source: path:./extensions/my-ext
 #     enabled: true

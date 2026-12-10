@@ -25,6 +25,11 @@ export interface ToolCallContext {
   readonly groupKey: string;
   readonly turnId: string;
   readonly signal: AbortSignal;
+  /**
+   * Whether the current turn was triggered by a direct mention/quote. Absent means `false`
+   * (stricter non-mention budget accounting).
+   */
+  readonly isDirectMention?: boolean;
 }
 
 export type ToolOutput =
@@ -99,6 +104,8 @@ export interface ToolExecuteRequest {
   readonly args: unknown;
   readonly groupKey: string;
   readonly groupId?: string;
+  /** Forwarded to `ToolCallContext.isDirectMention`; absent means `false`. */
+  readonly isDirectMention?: boolean;
   readonly turnId: string;
   readonly round: number;
   readonly callIndexInRound?: number;

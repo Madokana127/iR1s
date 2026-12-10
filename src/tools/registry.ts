@@ -474,6 +474,7 @@ export class ToolRegistry {
           groupKey: req.groupKey,
           turnId: req.turnId,
           signal: combinedSignal,
+          ...(req.isDirectMention !== undefined ? { isDirectMention: req.isDirectMention } : {}),
         }),
       );
     } catch (syncError: unknown) {

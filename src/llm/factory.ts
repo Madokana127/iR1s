@@ -9,7 +9,7 @@ import { LlmError } from './errors.js';
 import { OpenAiCompatibleClient } from './openai-client.js';
 import type { LlmClient, LlmClientOptions } from './types.js';
 
-export type ChatSlotName = 'chat' | 'vision' | 'gate';
+export type ChatSlotName = 'chat' | 'vision' | 'gate' | 'translate';
 export type LlmSlotName = ChatSlotName | 'embedding';
 
 export interface SlotClientBundle {

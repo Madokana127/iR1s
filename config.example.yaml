@@ -49,6 +49,12 @@ llm:
     # gate:
     #   provider: main-openai
     #   model: gpt-4o-mini
+    # 可选：翻译工具专用模型（不配置时回退到 chat 槽位）
+    # translate:
+    #   provider: main-openai
+    #   model: gpt-4o-mini
+    #   contextWindow: 16384
+    #   maxOutputTokens: 1024
     # 可选：向量嵌入模型
     # embedding:
     #   provider: main-openai
@@ -375,6 +381,15 @@ tools:
   timeoutMs: 8000
   maxResultBytes: 4096
   maxCallsPerMinute: 6
+
+# 联网搜索（可选整节；整节省略即不启用 web_search 工具）
+# search:
+#   provider: tavily            # 必填：tavily | deepseek
+#   secretEnv: TAVILY_API_KEY   # 与 secretFile 二选一（必填）
+#   secretFile: ./secrets/search.secret   # 可用 `ir1s set-secret search.secret --bot <目录>` 生成
+#   dailyMaxCalls: 50           # 每日搜索尝试次数上限（1..1000，失败也计数）
+#   maxResults: 5               # 单次最多返回条数（1..5）
+#   model: deepseek-flash       # 可选，仅 deepseek 使用（默认 deepseek-flash）
 
 # 可选环境变量覆盖（统一使用 IR1S_ 前缀）：
 #   IR1S_CONFIG                          指定配置文件路径

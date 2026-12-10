@@ -1354,17 +1354,15 @@ extensions:
       expect(yamlConfig.fatal).toBeUndefined();
       expect(yamlConfig.errors).toEqual([]);
 
-      // 1) Default empty BUILTIN_EXTENSIONS -> translate is unknown_builtin
-      expect(Object.keys(BUILTIN_EXTENSIONS)).toEqual([]);
+      // 1) Default BUILTIN_EXTENSIONS now ships translate and web-search
+      expect(Object.keys(BUILTIN_EXTENSIONS)).toEqual(['translate', 'web-search']);
       const defaultRes = await resolveExtensions({
         platform: 'qqbot',
         entries: yamlConfig.entries,
         store,
       });
-      expect(defaultRes.extensions.find((e) => e.id === 'translate')?.status).toBe(
-        'unknown_builtin',
-      );
-      expect(defaultRes.active.map((e) => e.id)).toEqual(['approved-ext']);
+      expect(defaultRes.extensions.find((e) => e.id === 'translate')?.status).toBe('builtin');
+      expect(defaultRes.active.map((e) => e.id)).toEqual(['translate', 'approved-ext']);
 
       // 2) Injected fake builtins table -> translate is builtin & active
       const fakeBuiltins: BuiltinExtensionsTable = {
