@@ -314,6 +314,7 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
       simGroupId: groupId,
       showInboundSequence: true,
       ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+      ...(loadedBotDir !== null ? { botDir: loadedBotDir } : {}),
       ...(options.env !== undefined ? { env: options.env } : {}),
       ...(options.platform !== undefined ? { platform: options.platform } : {}),
       ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),

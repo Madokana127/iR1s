@@ -21,6 +21,45 @@ export {
   type ParseExtensionsYamlOptions,
 } from './config.js';
 export {
+  FORBIDDEN_EXTENSION_ENV_KEYS,
+  FORBIDDEN_EXTENSION_ENV_PREFIXES,
+  filterExtensionEnv,
+  prepareExtensionLaunch,
+  type ExtensionEnforcedRestrictions,
+  type FilterExtensionEnvOptions,
+  type FilterExtensionEnvResult,
+  type PrepareExtensionLaunchOptions,
+  type PrepareExtensionLaunchResult,
+} from './launch.js';
+export {
+  EXTENSIONS_YAML_FILENAME,
+  loadExtensionProviders,
+  type ExtensionLoadLogEntry,
+  type ExtensionLoadLogLevel,
+  type ExtensionLoadSummary,
+  type LoadExtensionProvidersOptions,
+  type SkippedExtension,
+} from './load.js';
+export {
+  DEFAULT_MCP_BACKOFF_BASE_MS,
+  DEFAULT_MCP_BACKOFF_MAX_MS,
+  DEFAULT_MCP_IDLE_TIMEOUT_MS,
+  DEFAULT_MCP_LOG_MAX_CHARS,
+  DEFAULT_MCP_SHUTDOWN_GRACE_MS,
+  DEFAULT_MCP_STARTUP_TIMEOUT_MS,
+  DEFAULT_MCP_STDERR_TAIL_BYTES,
+  MCP_STDIO_MAX_BUFFER_BYTES,
+  McpToolProvider,
+  getTrackedChildPidCount,
+  isPidAlive,
+  trackChildPidForExit,
+  untrackChildPidForExit,
+  type McpToolProviderLogEntry,
+  type McpToolProviderLogEvent,
+  type McpToolProviderOptions,
+  type McpToolProviderStatus,
+} from './mcp-provider.js';
+export {
   EXTENSION_ID_PATTERN,
   ExtensionManifestSchema,
   MAX_EXTENSION_CHAT_CONTEXT_MESSAGES,

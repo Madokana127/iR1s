@@ -1,6 +1,6 @@
 import path from 'node:path';
 import readlinePromises from 'node:readline/promises';
-import { APP_SLUG, loadConfig } from '../config/index.js';
+import { APP_SLUG, loadConfig, type AppConfig } from '../config/index.js';
 import {
   BUILTIN_EXTENSIONS,
   formatExtensionDetailLines,
@@ -8,10 +8,13 @@ import {
   loadExtensionManifest,
   loadExtensionsYaml,
   lookupBuiltinExtension,
+  prepareExtensionLaunch,
   resolveAdapterPlatform,
   resolveExtensions,
   sanitizeExtensionOutputText,
   type BuiltinExtensionsTable,
+  type ExtensionManifest,
+  type PrepareExtensionLaunchResult,
 } from '../extensions/index.js';
 import {
   DataDirLockError,
@@ -57,6 +60,45 @@ const UNSAFE_CONTROL_CHAR_PATTERN = /[\u0000-\u001F\u007F]/;
 function formatSingleLineError(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   return sanitizeExtensionOutputText(raw, 240) || '未知错误';
+}
+
+function collectHostSecretEnvNames(config: AppConfig): readonly string[] {
+  return [
+    ...config.llm.providers.flatMap((provider) =>
+      typeof provider.apiKeyEnv === 'string' && provider.apiKeyEnv.length > 0
+        ? [provider.apiKeyEnv]
+        : [],
+    ),
+    ...(typeof config.qqbot.secretEnv === 'string' && config.qqbot.secretEnv.length > 0
+      ? [config.qqbot.secretEnv]
+      : []),
+  ];
+}
+
+async function preflightExtensionLaunch(params: {
+  readonly manifest: ExtensionManifest;
+  readonly extensionDir: string;
+  readonly dataDir: string;
+  readonly botDir: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly hostSecretEnvNames: readonly string[];
+  readonly platform: NodeJS.Platform;
+  readonly nodeVersion?: string;
+}): Promise<PrepareExtensionLaunchResult> {
+  return prepareExtensionLaunch({
+    manifest: params.manifest,
+    extensionDir: params.extensionDir,
+    dataDir: params.dataDir,
+    botDir: params.botDir,
+    env: params.env,
+    knownSecrets: [],
+    createWorkDir: false,
+    platform: params.platform,
+    ...(params.hostSecretEnvNames.length > 0
+      ? { hostSecretEnvNames: params.hostSecretEnvNames }
+      : {}),
+    ...(params.nodeVersion !== undefined ? { nodeVersion: params.nodeVersion } : {}),
+  });
 }
 
 function resolveExtFsPathImpl(
@@ -165,6 +207,7 @@ export async function runExtCommand(options: ExtCommandOptions): Promise<number>
     homeDir,
   );
   const botPlatform = resolveAdapterPlatform(loadedConfig.config.adapter);
+  const hostSecretEnvNames = collectHostSecretEnvNames(loadedConfig.config);
   const dataDir = loadedConfig.config.store.dataDir;
   const dbPath = pathImpl.join(dataDir, `${APP_SLUG}.db`);
   const extensionsPath =
@@ -266,10 +309,24 @@ export async function runExtCommand(options: ExtCommandOptions): Promise<number>
     });
 
     const resolvedEntry = resolved.extensions[0]!;
+    const showPreflight =
+      entry.source.kind === 'path' && resolvedEntry.manifest !== undefined
+        ? await preflightExtensionLaunch({
+            manifest: resolvedEntry.manifest,
+            extensionDir: entry.source.resolvedDir,
+            dataDir,
+            botDir: resolvedBotDir,
+            env: entry.env,
+            hostSecretEnvNames,
+            platform: osPlatform,
+            ...(options.nodeVersion !== undefined ? { nodeVersion: options.nodeVersion } : {}),
+          })
+        : undefined;
     for (const line of formatExtensionDetailLines({
       entry,
       resolved: resolvedEntry,
       approvals: approvalsRes.approvals,
+      ...(showPreflight !== undefined ? { launchPreflight: showPreflight } : {}),
     })) {
       info(line);
     }
@@ -364,13 +421,30 @@ export async function runExtCommand(options: ExtCommandOptions): Promise<number>
         ...(options.builtins !== undefined ? { builtins: options.builtins } : {}),
       });
       const resolvedEntry = resolved.extensions[0]!;
+      const approvePreflight = await preflightExtensionLaunch({
+        manifest: manifestRes.manifest,
+        extensionDir: entry.source.resolvedDir,
+        dataDir,
+        botDir: resolvedBotDir,
+        env: entry.env,
+        hostSecretEnvNames,
+        platform: osPlatform,
+        ...(options.nodeVersion !== undefined ? { nodeVersion: options.nodeVersion } : {}),
+      });
 
       for (const line of formatExtensionDetailLines({
         entry,
         resolved: resolvedEntry,
         approvals: existingApprovals,
+        launchPreflight: approvePreflight,
       })) {
         info(line);
+      }
+
+      if (!approvePreflight.ok) {
+        info(
+          `提示：扩展 "${safeTargetId}" 在本机启动会被拒绝（原因见上）；确认记录仍会写入，但启动 bot 时该扩展会被跳过。`,
+        );
       }
 
       if (!entry.enabled) {

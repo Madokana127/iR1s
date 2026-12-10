@@ -18,6 +18,7 @@ import { validateToolArguments } from './schema.js';
 import {
   RESERVED_TOOL_NAMES,
   TOOL_NAME_PATTERN,
+  ToolTimeoutAbortError,
   type RegisterProviderOptions,
   type ToolAuditRecord,
   type ToolAuditSource,
@@ -208,7 +209,18 @@ export class ToolRegistry {
     }
   }
 
-  private isEntryAllowed(
+  private isProviderAvailable(provider: ToolProvider): boolean {
+    if (provider.isAvailable === undefined) {
+      return true;
+    }
+    try {
+      return provider.isAvailable() !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  private isEntryGroupAllowed(
     entry: RegisteredToolEntry,
     filter?: { readonly groupKey?: string },
   ): boolean {
@@ -219,6 +231,13 @@ export class ToolRegistry {
       return true;
     }
     return filter?.groupKey !== undefined && entry.allowedGroups.has(filter.groupKey);
+  }
+
+  private isEntryAllowed(
+    entry: RegisteredToolEntry,
+    filter?: { readonly groupKey?: string },
+  ): boolean {
+    return this.isEntryGroupAllowed(entry, filter) && this.isProviderAvailable(entry.provider);
   }
 
   listTools(
@@ -380,7 +399,7 @@ export class ToolRegistry {
     }
 
     if (
-      !this.isEntryAllowed(entry, {
+      !this.isEntryGroupAllowed(entry, {
         groupKey: req.groupKey,
       })
     ) {
@@ -388,6 +407,14 @@ export class ToolRegistry {
         status: 'denied',
         source: entry.spec.source,
         reason: `Tool "${entry.spec.name}" is not enabled for this group`,
+      });
+    }
+
+    if (!this.isProviderAvailable(entry.provider)) {
+      return rejectHostFailure({
+        status: 'denied',
+        source: entry.spec.source,
+        reason: `Tool "${entry.spec.name}" is currently unavailable`,
       });
     }
 
@@ -530,7 +557,9 @@ export class ToolRegistry {
     }
 
     if (raceOutcome.kind === 'timeout') {
-      timeoutController.abort();
+      timeoutController.abort(
+        new ToolTimeoutAbortError(entry.spec.name, entry.spec.limits.timeoutMs),
+      );
       const timeoutMsg = sanitizeToolOutputText(
         `Tool "${entry.spec.name}" timed out after ${entry.spec.limits.timeoutMs}ms`,
         entry.spec.limits.maxResultBytes,

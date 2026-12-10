@@ -44,6 +44,7 @@ import {
   formatExtensionStatusLabel,
   loadExtensionManifest,
   loadExtensionsYaml,
+  prepareExtensionLaunch,
   resolveAdapterPlatform,
   resolveExtensions,
   sanitizeExtensionOutputText,
@@ -1171,6 +1172,29 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
               case 'approved':
               case 'disabled':
                 break;
+            }
+
+            if (
+              ext.status === 'approved' &&
+              ext.source.kind === 'path' &&
+              ext.manifest !== undefined
+            ) {
+              // Read-only preflight only: createWorkDir=false never creates directories or files.
+              const preflight = await prepareExtensionLaunch({
+                manifest: ext.manifest,
+                extensionDir: ext.source.resolvedDir,
+                dataDir: targetDataDir,
+                botDir: botDirPath,
+                env: ext.env,
+                knownSecrets: [],
+                createWorkDir: false,
+                platform,
+              });
+              if (!preflight.ok) {
+                warnings.push(
+                  `扩展 "${safeId}" 启动预检失败，实际加载时会被跳过: ${sanitizeExtensionOutputText(preflight.reason, 200)}`,
+                );
+              }
             }
           }
         }

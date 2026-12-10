@@ -46,6 +46,7 @@ import {
 } from '../core/responder.js';
 import { DailySendLedger, SendScheduler } from '../core/send.js';
 import { GroupSessionManager, type SessionLogEntry } from '../core/session.js';
+import { loadExtensionProviders } from '../extensions/index.js';
 import {
   collectProviderSecrets,
   createLlmClientForSlot,
@@ -104,6 +105,8 @@ export interface CreateRuntimeOptions {
   readonly verbose?: boolean;
   readonly showContent?: boolean;
   readonly cwd?: string;
+  /** Bot directory used to locate `extensions.yaml`; when absent no extensions are loaded. */
+  readonly botDir?: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly homeDir?: string;
@@ -719,6 +722,39 @@ export function createShutdownGuardedMediaStore(inner: Store): {
             ),
         }
       : {}),
+    ...(inner.recordExtensionApproval !== undefined
+      ? {
+          recordExtensionApproval: (p) =>
+            track(() => inner.recordExtensionApproval!(p), rejectClosing),
+        }
+      : {}),
+    ...(inner.getExtensionApproval !== undefined
+      ? {
+          getExtensionApproval: (extensionId, manifestHash) =>
+            track(
+              () => inner.getExtensionApproval!(extensionId, manifestHash),
+              () => Promise.resolve(null),
+            ),
+        }
+      : {}),
+    ...(inner.listExtensionApprovals !== undefined
+      ? {
+          listExtensionApprovals: (extensionId) =>
+            track(
+              () => inner.listExtensionApprovals!(extensionId),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.revokeExtensionApprovals !== undefined
+      ? {
+          revokeExtensionApprovals: (extensionId) =>
+            track(
+              () => inner.revokeExtensionApprovals!(extensionId),
+              () => Promise.resolve(0),
+            ),
+        }
+      : {}),
     close: () => Promise.resolve(),
   };
 
@@ -1301,6 +1337,37 @@ export class BotRuntime {
           : process.cwd());
 
       const shutdownMediaStore = createShutdownGuardedMediaStore(store);
+
+      if (options.botDir !== undefined && config.tools.enabled) {
+        const hostSecretEnvNames = [
+          ...config.llm.providers.flatMap((provider) =>
+            typeof provider.apiKeyEnv === 'string' && provider.apiKeyEnv.length > 0
+              ? [provider.apiKeyEnv]
+              : [],
+          ),
+          ...(typeof config.qqbot.secretEnv === 'string' && config.qqbot.secretEnv.length > 0
+            ? [config.qqbot.secretEnv]
+            : []),
+        ];
+        await loadExtensionProviders({
+          botDir: options.botDir,
+          dataDir: config.store.dataDir,
+          platform: adapter.platform,
+          registry: toolRegistry,
+          store: shutdownMediaStore.store,
+          knownSecrets: secrets,
+          hostSecretEnvNames,
+          clock,
+          onLog: (entry) => {
+            emitStructuredLog({
+              level: entry.level,
+              component: 'tools',
+              prettyLine: `[runtime][tools] ${entry.message}`,
+              jsonMessage: entry.message,
+            });
+          },
+        });
+      }
 
       const emitMediaLog = (entry: MediaCacheLogEntry): void => {
         const safeMsg = scrubSecrets(scrubMediaUrls(entry.message), secrets);

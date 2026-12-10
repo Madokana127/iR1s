@@ -30,8 +30,34 @@ export interface ToolCallContext {
 export type ToolOutput =
   { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
 
+export const TOOL_TIMEOUT_ABORT_REASON_BRAND: unique symbol = Symbol('ir1s.toolTimeoutAbortReason');
+
+export class ToolTimeoutAbortError extends Error {
+  readonly [TOOL_TIMEOUT_ABORT_REASON_BRAND] = true;
+  readonly toolName: string;
+  readonly timeoutMs: number;
+
+  constructor(toolName: string, timeoutMs: number) {
+    super(`Tool "${toolName}" timed out after ${timeoutMs}ms`);
+    this.name = 'ToolTimeoutAbortError';
+    this.toolName = toolName;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+export function isToolTimeoutAbortReason(reason: unknown): reason is ToolTimeoutAbortError {
+  return (
+    reason instanceof ToolTimeoutAbortError ||
+    (typeof reason === 'object' &&
+      reason !== null &&
+      TOOL_TIMEOUT_ABORT_REASON_BRAND in reason &&
+      (reason as Record<symbol, unknown>)[TOOL_TIMEOUT_ABORT_REASON_BRAND] === true)
+  );
+}
+
 export interface ToolProvider {
   readonly id: string;
+  isAvailable?(): boolean;
   listTools(): readonly ToolSpec[];
   call(name: string, args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolOutput>;
   close(): Promise<void>;

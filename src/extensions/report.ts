@@ -2,6 +2,7 @@ import type { AdapterKind } from '../config/index.js';
 import type { Platform } from '../core/events.js';
 import type { ExtensionApprovalRecord } from '../store/types.js';
 import type { ExtensionConfigEntry } from './config.js';
+import type { PrepareExtensionLaunchResult } from './launch.js';
 import { formatQualifiedExtensionToolName } from './manifest.js';
 import type { ExtensionStatus, ResolvedExtension } from './resolve.js';
 
@@ -220,10 +221,13 @@ function formatToolParametersSummary(parameters: Readonly<Record<string, unknown
 
 export function formatExtensionPermissionsNotice(): readonly string[] {
   return [
-    '关于权限声明:',
-    '  - network 域名列表、chatContext 条数与 fsWrite 仅作清单声明，宿主当前尚未按声明细粒度强制拦截。',
-    '  - 宿主（M4-1 注册表）对每次调用强制执行：单次超时（timeoutMs）、返回字节上限（maxResultBytes）、每分钟调用频次（maxCallsPerMinute）；“仅向子进程传递精简环境变量”将随 M4-3（扩展子进程启动）落地，目前尚无扩展子进程，也就没有任何环境变量被传递。',
-    '  - 联网限制说明：Node 24 权限模型无法拦截网络访问；Node 26 及以上仅支持全关或全开（不支持按域名放行，见 docs/extensions-design.md 第 2.1 节）。',
+    '关于权限声明（本机实际强制情况）:',
+    '  - kind=node：已启用 Node --permission，扩展只能读扩展目录与 work 目录；只有清单声明 fsWrite: true 才能写 work 目录；子进程、worker_threads 与原生模块一律禁止；扩展目录或 work 目录内指向目录外的软链接会导致拒绝启动。',
+    '  - kind=node 联网：仅当 Node 26 及以上且声明 network: none 时才强制禁网；一旦声明了域名就整体放开（Node 无法按域名放行，见 docs/extensions-design.md 第 2.1 节）；Node 24 无法禁网。',
+    '  - kind=process：没有任何沙箱；network 与 fsWrite 只是作者声明，宿主不强制。',
+    '  - chatContext：目前不向扩展提供任何聊天内容，扩展只会收到工具参数。',
+    '  - 环境变量：只传 extensions.yaml 中该条目的 env（并剔除宿主密钥名等敏感项），外加 MCP SDK 默认携带的 HOME、PATH、USER 等基础变量。',
+    '  - 宿主（M4-1 注册表）对每次调用强制执行：单次超时（timeoutMs）、返回字节上限（maxResultBytes）、每分钟调用频次（maxCallsPerMinute）。',
     '  - 确认启用即表示信任该扩展作者及扩展目录中的可执行代码（清单哈希不校验代码文件）。',
   ];
 }
@@ -233,6 +237,8 @@ export interface FormatExtensionDetailParams {
   readonly resolved: ResolvedExtension;
   readonly approvals: readonly ExtensionApprovalRecord[];
   readonly approvalsError?: string;
+  /** Result of a read-only launch preflight; shown as the enforced limits on this host. */
+  readonly launchPreflight?: PrepareExtensionLaunchResult;
 }
 
 /**
@@ -240,7 +246,7 @@ export interface FormatExtensionDetailParams {
  * Never prints `entry.env` values (keys only) and sanitizes every untrusted string.
  */
 export function formatExtensionDetailLines(params: FormatExtensionDetailParams): string[] {
-  const { entry, resolved, approvals, approvalsError } = params;
+  const { entry, resolved, approvals, approvalsError, launchPreflight } = params;
   const lines: string[] = [];
 
   const sourceText =
@@ -310,6 +316,17 @@ export function formatExtensionDetailLines(params: FormatExtensionDetailParams):
     lines.push(`    args: ${argsText}`);
   } else if (resolved.builtin !== undefined) {
     lines.push(`  内置说明: ${sanitizeExtensionOutputText(resolved.builtin.description, 200)}`);
+  }
+
+  if (launchPreflight !== undefined) {
+    lines.push('本机实际限制:');
+    if (launchPreflight.ok) {
+      for (const item of launchPreflight.enforced.summary) {
+        lines.push(`  - ${sanitizeExtensionOutputText(item, 240)}`);
+      }
+    } else {
+      lines.push(`  启动会被拒绝：${sanitizeExtensionOutputText(launchPreflight.reason, 240)}`);
+    }
   }
 
   if (approvalsError !== undefined) {

@@ -1789,6 +1789,7 @@ extensions:
       const healthyBot = path.join(temp.dir, 'bot-healthy');
       writeBotCfg(healthyBot);
       const healthyHash = writeExtManifest(path.join(healthyBot, 'exts', 'ext-ok'), 'ext-ok');
+      writeFileSync(path.join(healthyBot, 'exts', 'ext-ok', 'index.js'), '// entry\n', 'utf8');
       writeExtManifest(path.join(healthyBot, 'exts', 'ext-off'), 'ext-off');
       const healthyDb = path.join(healthyBot, 'data', `${APP_SLUG}.db`);
       const storeHealthy = await SqliteStore.open({ path: healthyDb });
@@ -1857,6 +1858,94 @@ extensions:
       expect(corruptReport.bot?.extensions?.find((e) => e.id === 'ext-ok')?.status).toBe(
         'approvals_unreadable',
       );
+    } finally {
+      await server.close();
+      temp.cleanup();
+    }
+  });
+
+  it('m4-2: warns when an approved extension fails the launch preflight, without creating files', async () => {
+    const temp = createTempDir();
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('ok');
+    });
+
+    try {
+      const botDir = path.join(temp.dir, 'bot-preflight');
+      mkdirSync(path.join(botDir, 'data'), { recursive: true });
+      writeFileSync(
+        path.join(botDir, 'config.yaml'),
+        `
+adapter: qqbot
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-preflight-test
+  slots:
+    chat: { provider: local-mock, model: m1 }
+    vision: { provider: local-mock, model: m1 }
+groups:
+  allowlist:
+    - "GROUP_1"
+qqbot:
+  enabled: true
+  appId: "APP_DOC_PREFLIGHT"
+  secretEnv: "DOC_PREFLIGHT_SECRET"
+`,
+        'utf8',
+      );
+
+      const extDir = path.join(botDir, 'exts', 'ext-bad-runtime');
+      mkdirSync(extDir, { recursive: true });
+      const json = JSON.stringify({
+        name: 'ext-bad-runtime',
+        version: '1.0.0',
+        description: '启动预检测试扩展',
+        tools: [
+          {
+            name: 'ping',
+            description: 'ping tool',
+            parameters: { type: 'object', properties: {} },
+            timeoutMs: 2000,
+            maxResultBytes: 1024,
+            maxCallsPerMinute: 4,
+          },
+        ],
+        permissions: { network: 'none', chatContext: { maxMessages: 0 }, fsWrite: false },
+        runtime: { kind: 'node', command: 'sh', args: ['index.js'] },
+      });
+      writeFileSync(path.join(extDir, 'manifest.json'), json, 'utf8');
+      const parsed = parseExtensionManifestJson(json);
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      const store = await SqliteStore.open({ path: path.join(botDir, 'data', `${APP_SLUG}.db`) });
+      await store.recordExtensionApproval({
+        extensionId: 'ext-bad-runtime',
+        manifestHash: parsed.manifestHash,
+        approvedAt: 1_765_000_000_000,
+      });
+      await store.close();
+      writeFileSync(
+        path.join(botDir, 'extensions.yaml'),
+        'extensions:\n  - id: ext-bad-runtime\n    source: path:./exts/ext-bad-runtime\n    groups: all\n',
+        'utf8',
+      );
+
+      const report = await runDoctor({
+        botDir,
+        env: { DOC_PREFLIGHT_SECRET: 'doc-preflight-secret-value' },
+        probeTimeoutMs: 1000,
+      });
+      const warningText = report.bot?.warnings.join('\n') ?? '';
+      expect(warningText).toContain('ext-bad-runtime');
+      expect(warningText).toContain('启动预检失败');
+      expect(warningText).not.toContain('doc-preflight-secret-value');
+      // Preflight is read-only: no work directory tree is created.
+      expect(existsSync(path.join(botDir, 'data', 'extensions'))).toBe(false);
     } finally {
       await server.close();
       temp.cleanup();

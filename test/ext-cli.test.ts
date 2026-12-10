@@ -473,8 +473,9 @@ extensions:
       expect(showRes.output).toContain(new Date(1_765_000_000_000).toISOString());
       expect(showRes.output).toContain('关于权限声明');
       expect(showRes.output).toContain('M4-1 注册表');
-      expect(showRes.output).toContain('将随 M4-3（扩展子进程启动）落地');
-      expect(showRes.output).toContain('目前尚无扩展子进程，也就没有任何环境变量被传递');
+      expect(showRes.output).toContain('环境变量：只传 extensions.yaml 中该条目的 env');
+      expect(showRes.output).toContain('本机实际限制');
+      expect(showRes.output).toContain('启动会被拒绝：');
 
       // Must NEVER print env values
       expect(showRes.output).not.toContain(envSecretVal);
@@ -491,6 +492,73 @@ extensions:
       const unreadableShow = await execExt({ action: 'show', id: 'weather-kit', botDir });
       expect(unreadableShow.code).toBe(1);
       expect(unreadableShow.errorOutput).toContain('无法读取确认记录');
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('shows the limits enforced on this host and keeps the launch preflight read-only', async () => {
+    const temp = createTempDir();
+    try {
+      const botDir = path.join(temp.dir, 'limits-bot');
+      createBotWithConfig({
+        botDir,
+        extensionsYaml: `
+extensions:
+  - id: weather-kit
+    source: path:./exts/weather-kit
+    groups: all
+  - id: blocked-kit
+    source: path:./exts/blocked-kit
+    groups: all
+`,
+      });
+
+      const okDir = path.join(botDir, 'exts', 'weather-kit');
+      writeManifestDir(
+        okDir,
+        makeManifest({
+          runtime: { kind: 'node', command: 'node', args: ['server.js'] },
+        }),
+      );
+      writeFileSync(path.join(okDir, 'server.js'), '// entry\n', 'utf8');
+
+      const blockedDir = path.join(botDir, 'exts', 'blocked-kit');
+      writeManifestDir(
+        blockedDir,
+        makeManifest({
+          name: 'blocked-kit',
+          runtime: { kind: 'node', command: 'sh', args: ['server.js'] },
+        }),
+      );
+
+      const okShow = await execExt({ action: 'show', id: 'weather-kit', botDir });
+      expect(okShow.code).toBe(0);
+      expect(okShow.output).toContain('本机实际限制');
+      expect(okShow.output).toContain('已启用 Node --permission');
+      expect(okShow.output).not.toContain('启动会被拒绝');
+
+      const blockedShow = await execExt({ action: 'show', id: 'blocked-kit', botDir });
+      expect(blockedShow.code).toBe(0);
+      expect(blockedShow.output).toContain('本机实际限制');
+      expect(blockedShow.output).toContain('启动会被拒绝：');
+      expect(blockedShow.output).toContain('runtime.command');
+
+      // Preflight must not create the work directory tree.
+      expect(existsSync(path.join(botDir, 'data', 'extensions'))).toBe(false);
+
+      const approveRes = await execExt({
+        action: 'approve',
+        id: 'blocked-kit',
+        botDir,
+        yes: true,
+        now: () => 1_765_000_000_000,
+      });
+      expect(approveRes.code).toBe(0);
+      expect(approveRes.output).toContain('启动会被拒绝：');
+      expect(approveRes.output).toContain('仍会写入');
+      expect(approveRes.output).toContain('已确认扩展 "blocked-kit"');
+      expect(existsSync(path.join(botDir, 'data', 'extensions'))).toBe(false);
     } finally {
       temp.cleanup();
     }
@@ -589,7 +657,8 @@ extensions:
       expect(nonInteractiveNoYes.errorOutput).toContain('--yes');
       expect(nonInteractiveNoYes.output).toContain('关于权限声明');
       expect(nonInteractiveNoYes.output).toContain('M4-1 注册表');
-      expect(nonInteractiveNoYes.output).toContain('将随 M4-3（扩展子进程启动）落地');
+      expect(nonInteractiveNoYes.output).toContain('本机实际限制');
+      expect(nonInteractiveNoYes.output).toContain('启动会被拒绝：');
       expect(nonInteractiveNoYes.output).not.toContain(envSecretVal);
 
       // 4) Interactive answering 'n' -> exit 1, records nothing
@@ -628,7 +697,8 @@ extensions:
       expect(interactiveRes.code).toBe(0);
       expect(promptChunks.join('')).toContain('确认启用扩展');
       expect(interactiveRes.output).toContain('关于权限声明');
-      expect(interactiveRes.output).toContain('将随 M4-3（扩展子进程启动）落地');
+      expect(interactiveRes.output).toContain('本机实际限制');
+      expect(interactiveRes.output).toContain('启动会被拒绝：');
       expect(interactiveRes.output).toContain('低于 v26');
       expect(interactiveRes.output).toContain('已确认扩展 "weather-kit"');
       expect(interactiveRes.output).not.toContain(envSecretVal);

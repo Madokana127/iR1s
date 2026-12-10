@@ -137,12 +137,12 @@ extensions:
 
 ## 9. MCP 客户端
 
-- 使用官方 TypeScript SDK 的 `StdioClientTransport`。依赖版本与许可证在 M4-3 开工时核对，写代码前先查官方文档，不凭记忆。
-- 精简环境：不传任何用户配置的变量；只有 `extensions.yaml` 里为该扩展显式写了 `env:`，且不含已知密钥名时才传。工作目录为 `<bot>/data/extensions/<id>/work`。
+- 使用官方 TypeScript SDK 的 `@modelcontextprotocol/client`（`^2.5.0`，实测 2.5.0，Apache-2.0）的 `StdioClientTransport`。写代码前先查官方文档，不凭记忆。
+- 精简环境：宿主自己的变量一律不继承；只传 `extensions.yaml` 里为该扩展显式写的 `env:`，且先剔除宿主密钥名、`IR1S_*`、Node/动态链接器注入变量与含已知密钥值的项。MCP SDK 仍会合并自己的默认基础变量（`HOME`、`PATH`、`USER` 等），所以“最小环境”不等于空环境。工作目录为 `<dataDir>/extensions/<id>/work`（`dataDir` 默认 `<bot>/data`）。
 - 懒启动：第一次需要时才启动子进程，空闲一段时间后关闭。
 - 每次调用独立超时；结果超限截断；频率超限直接拒绝。
 - 子进程崩溃或挂起：标记为不健康，退避一段时间内不再提供它的工具，不影响会话。
-- Node 扩展加固（依据 `docs/extensions-design.md` 第 2.1 节的实测）：Node 26 及以上、清单声明不联网时，用 `node --permission --allow-fs-read=<扩展目录> --allow-fs-write=<work 目录>` 启动且不给 `--allow-net`；声明联网时加 `--allow-net`（全开，无法按域名限制）。Node 24 上无法禁网，`ext approve` 时明确提示。
+- Node 扩展加固（依据 `docs/extensions-design.md` 第 2.1 节的实测）：用 `node --permission --allow-fs-read=<扩展目录> --allow-fs-read=<work 目录>` 启动，**只有清单声明 `fsWrite: true` 时才追加 `--allow-fs-write=<work 目录>`**；清单声明了联网域名且宿主 Node ≥ 26 时才追加 `--allow-net`（全开，无法按域名限制）；声明 `network: "none"` 且 Node ≥ 26 时不给 `--allow-net`。Node 24 上无法禁网，`ext approve` 时明确提示。启动前还会扫描扩展目录与 work 目录里的软链接，指向这两处之外的链接会让启动被拒绝（Node 权限模型按请求路径判定、不解析软链接目标）。
 
 ## 10. 内置工具
 
@@ -195,3 +195,17 @@ M4-2 与 M4-3 另外覆盖：清单校验、哈希变化使确认失效、用 No
 - **内置扩展表与解析状态**：`BUILTIN_EXTENSIONS` 当前为空表（M4-4 填充）。解析器输出每项状态为 `builtin`、`approved`、`unapproved`、`hash_changed`、`manifest_error`、`unknown_builtin`、`disabled`（`enabled: false` 时仍尽可能附带清单与授权状态）；`active = enabled && (status === 'builtin' || status === 'approved')`。
 - **`ext` 命令与只读/锁约定**：`ir1s ext`（`list` / `show <id>` / `approve <id> [--yes]` / `revoke <id>`）强制要求 `--bot <目录>`（与 `-c/--config` 互斥）；`config.adapter` 复用运行时规则映射平台（`qqbot` -> `'qqbot'`，其余 -> `'sim'`）。只读路径（`ext list`、`ext show`、`doctor --bot`）不加 `dataDir` 独占锁且不运行迁移或新建文件，通过 `src/store/readonly-approvals.ts` 只读打开数据库读取确认表（库文件或表缺失返回空列表，损坏或独占锁定返回错误原因并报告“无法读取确认记录”，绝不伪装为未确认）；`doctor` 将 YAML 致命错记为 `bot` 错误，将坏条目/无效清单/未知内置/未确认/清单变更记为单条中文告警。写路径（`ext approve`、`ext revoke`）必须获取 `dataDir` 独占锁（持锁失败提示先停 bot 且变更下次启动生效），`approve` 仅解析一次清单并在打印工具/限额/权限声明与哈希后才确认写入（Node < 26 且声明 `network: "none"` 时附加无法禁网警告，非交互必须传 `--yes`），`revoke` 可撤销任意 id 的全部确认行（0 行亦退出 0）。所有来自清单与 YAML 的输出字段均经单行清洗且绝不输出 `env` 值。
 
+## 15. M4-3 实现约定
+
+- **依赖**：MCP 客户端用官方 `@modelcontextprotocol/client`，依赖声明 `^2.5.0`（实测 2.5.0，Apache-2.0）。许可证核对在引入时完成，未复制任何 GPL/AGPL 代码。
+- **装载条件**：只有 `ir1s run --bot <目录>` 且 `tools.enabled: true` 时才读 `extensions.yaml`；`tools.enabled: false` 时完全不读该文件。只装载状态为 `approved` 且 `source: path:` 的条目（`builtin` 留给 M4-4），直接使用解析结果里的清单对象，不重读 `manifest.json`。`extensions.yaml` 有致命解析错误时只记警告并继续启动；批准记录读取失败按“全部未批准”处理；批准记录或 `extensions.yaml` 的改动都在下次启动生效（改批准要重启）。
+- **registry 可用性**：`ToolProvider.isAvailable()` 返回 `false` 或抛错时，该 provider 的工具从 `listTools` / `toLlmToolDefinitions` 中消失，`executeToolCall` 返回 `status: 'denied'`（“currently unavailable”）且不调用 provider；恢复返回 `true` 后工具重新出现。
+- **启动规则（`kind: node`）**：`runtime.command` 必须恰好是 `"node"`，实际执行的是宿主自己的 Node（`process.execPath`，可用 `nodeExecPath` 覆盖）；`runtime.args[0]` 必须是扩展目录内的入口脚本（按真实路径校验，软链接指向外部即拒绝），不得以 `-` 开头，其余参数原样跟在脚本之后（最多 32 项、每项 ≤ 512 字符）。`kind: process` 按扩展目录解析带分隔符的 `command` 与 `./` 开头的参数，裸命令和其他参数原样传给 `spawn`。
+- **权限参数**：`--permission`、`--allow-fs-read=<扩展目录真实路径>`、`--allow-fs-read=<work 真实路径>` 恒定传入；只有 `permissions.fsWrite: true` 才追加 `--allow-fs-write=<work 真实路径>`（禁写时一个 `--allow-fs-write` 都不给）；只有清单声明了联网域名且宿主 Node ≥ 26 才追加 `--allow-net`。
+- **软链接扫描**：启动前用栈式迭代遍历扩展目录与（若存在）work 目录，`readdir` 不进入软链接指向的目录，对每个软链接做 `realpath`；解析失败或目标不在扩展目录/work 目录真实路径之内即拒绝启动，条目总数上限 20000，某个目录读不了同样拒绝。失败原因只写链接的相对路径，不写目标。`ext show`/`ext approve`/`doctor` 的只读预检（`createWorkDir: false`）走同一套检查。
+- **目录关系**：扩展目录真实路径不能等于或包含 `dataDir`、`botDir`（但可以位于 `botDir` 之内）；`work` 固定为 `<dataDir>/extensions/<id>/work`，其真实路径必须位于 `dataDir` 内；任一参与路径含 `*` 一律拒绝（Node 权限模型会把 `*` 当通配符）。
+- **环境变量**：只传 `extensions.yaml` 该条目的 `env`，并剔除 `NODE_OPTIONS`、`NODE_PATH`、`LD_PRELOAD`、`LD_LIBRARY_PATH`、`DYLD_*`、`IR1S_*`、宿主密钥名（各 LLM provider 的 `apiKeyEnv` 与 `qqbot.secretEnv`）以及值里含已知密钥的项；随后 MCP SDK 还会合并自己的默认变量（POSIX：`HOME`、`LOGNAME`、`PATH`、`SHELL`、`TERM`、`USER`；Windows 另有一组 `APPDATA`、`SYSTEMROOT`、`TEMP` 等），因此子进程实际环境不等于 `env`。
+- **生命周期默认值**：启动超时 5000 ms（已覆盖 `prepareLaunch` 阶段，超时按启动失败记退避）；空闲 60000 ms 自动关闭；失败退避从 1000 ms 起每次翻倍，上限 60000 ms；关闭宽限 2000 ms（stdin EOF → SIGTERM → SIGKILL）；stdio 单行缓冲上限 1 MiB（超限按连接失败处理并回收子进程）；stderr 只保留尾部 4096 字节、日志单条截断到 512 字符。并发首次调用共享同一次启动，只起一个进程。
+- **超时与取消**：每次调用有独立超时；工具超时用带标记的 `ToolTimeoutAbortError` 中止（`isToolTimeoutAbortReason` 可判定）并强制回收子进程；回合取消用普通 reason 只中止本次调用，子进程继续存活且扩展仍可用。
+- **预检与展示**：`ext show` / `ext approve` / `doctor` 用 `prepareExtensionLaunch({createWorkDir: false})` 做只读预检（不建目录、不写文件），输出 `enforced.summary` 或“启动会被拒绝：<原因>”；`ext approve` 即使预检失败也允许继续写入确认记录，但会提示启动时该扩展会被跳过。
+- **已知限制**：`manifestHash` 只覆盖 `manifest.json`，不校验扩展目录中的代码或可执行文件；`chatContext` 尚未向扩展提供任何聊天内容（扩展只收到工具参数）；禁网只在 Node 26 及以上生效，Node 24 未实测；软链接扫描只覆盖启动前已存在的链接，运行期新建链接依赖 Node 权限模型拦截（实测 `fs.symlinkSync` 在 `--permission` 下返回 `ERR_ACCESS_DENIED`）；`kind: process` 扩展没有任何沙箱，`network` 与 `fsWrite` 只是作者声明。
