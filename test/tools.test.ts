@@ -206,17 +206,11 @@ describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit'
       { enabled: false, groups: 'all' },
     );
 
-    expect(
-      registry.listTools({ groupKey: 'qqbot:g-allowed', groupId: 'g-allowed' }).map((t) => t.name),
-    ).toEqual(['group_tool']);
-    expect(
-      registry
-        .listTools({ groupKey: 'onebot11:g-allowed', groupId: 'g-allowed' })
-        .map((t) => t.name),
-    ).toEqual([]);
-    expect(
-      registry.listTools({ groupKey: 'qqbot:g-other', groupId: 'g-other' }).map((t) => t.name),
-    ).toEqual([]);
+    expect(registry.listTools({ groupKey: 'qqbot:g-allowed' }).map((t) => t.name)).toEqual([
+      'group_tool',
+    ]);
+    expect(registry.listTools({ groupKey: 'onebot11:g-allowed' }).map((t) => t.name)).toEqual([]);
+    expect(registry.listTools({ groupKey: 'qqbot:g-other' }).map((t) => t.name)).toEqual([]);
 
     const deniedRes = await registry.executeToolCall({
       name: 'group_tool',
@@ -655,12 +649,10 @@ describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit'
       { enabled: true, groups: ['10001'] },
     );
 
-    expect(
-      registry.listTools({ groupKey: 'qqbot:10001', groupId: '10001' }).map((t) => t.name),
-    ).toEqual(['qqbot_scoped_tool']);
-    expect(
-      registry.listTools({ groupKey: 'onebot11:10001', groupId: '10001' }).map((t) => t.name),
-    ).toEqual([]);
+    expect(registry.listTools({ groupKey: 'qqbot:10001' }).map((t) => t.name)).toEqual([
+      'qqbot_scoped_tool',
+    ]);
+    expect(registry.listTools({ groupKey: 'onebot11:10001' }).map((t) => t.name)).toEqual([]);
 
     const deniedCrossPlatform = await registry.executeToolCall({
       name: 'qqbot_scoped_tool',
@@ -901,5 +893,219 @@ describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit'
     await closePromise;
     expect(closeDone).toBe(true);
     expect(clock2.pendingCount).toBe(0);
+  });
+
+  it('post-close record() counts a drop without warning or writing', async () => {
+    const clock = new ManualClock(NOW);
+    const errors: Error[] = [];
+    const writtenLines: string[] = [];
+    const writer: ToolAuditWriter = {
+      append: (_filePath, data) => {
+        writtenLines.push(data.toString('utf8').trim());
+        return Promise.resolve();
+      },
+    };
+    const logger = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-post-close.jsonl'),
+      clock,
+      writer,
+      onError: (err) => errors.push(err),
+    });
+
+    const makeRec = (id: string): ToolAuditRecord => ({
+      timestamp: clock.now(),
+      groupKey: 'sim:g1',
+      turnId: id,
+      toolName: 't1',
+      source: { kind: 'builtin', id: 'p1' },
+      argsSummary: {},
+      durationMs: 1,
+      resultBytes: 2,
+      status: 'ok',
+      round: 0,
+    });
+
+    expect(logger.record(makeRec('before-close'))).toBe(true);
+    await logger.flush();
+    await logger.close();
+    expect(logger.getStats().droppedCount).toBe(0);
+    expect(logger.getStats().writtenCount).toBe(1);
+
+    expect(logger.record(makeRec('after-close-1'))).toBe(false);
+    expect(logger.record(makeRec('after-close-2'))).toBe(false);
+    expect(logger.getStats().droppedCount).toBe(2);
+    expect(logger.getStats().writtenCount).toBe(1);
+    expect(errors).toHaveLength(0);
+    expect(writtenLines).toHaveLength(1);
+  });
+
+  it('overflow warns once per episode and again after a full drain', async () => {
+    const clock = new ManualClock(NOW);
+    const errors: Error[] = [];
+    const writtenLines: string[] = [];
+    const waiters: Array<() => void> = [];
+    let releaseAll = false;
+
+    const writer: ToolAuditWriter = {
+      append: async (_filePath, data) => {
+        if (!releaseAll) {
+          await new Promise<void>((resolve) => waiters.push(resolve));
+        }
+        writtenLines.push(data.toString('utf8').trim());
+      },
+    };
+    const logger = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-overflow-episode.jsonl'),
+      clock,
+      writer,
+      maxQueueSize: 2,
+      writeTimeoutMs: 60_000,
+      closeTimeoutMs: 300,
+      onError: (err) => errors.push(err),
+    });
+
+    const makeRec = (id: string): ToolAuditRecord => ({
+      timestamp: clock.now(),
+      groupKey: 'sim:g1',
+      turnId: id,
+      toolName: 't1',
+      source: { kind: 'builtin', id: 'p1' },
+      argsSummary: {},
+      durationMs: 1,
+      resultBytes: 2,
+      status: 'ok',
+      round: 0,
+    });
+
+    // a) t1 is taken from the queue and its write is gated
+    expect(logger.record(makeRec('t1'))).toBe(true);
+    await clock.flush();
+    expect(waiters).toHaveLength(1);
+
+    // b) queue fills to maxQueueSize=2, then two drops -> one overflow warning
+    expect(logger.record(makeRec('t2'))).toBe(true);
+    expect(logger.record(makeRec('t3'))).toBe(true);
+    expect(logger.record(makeRec('t4'))).toBe(false);
+    expect(logger.record(makeRec('t5'))).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(logger.getStats().droppedCount).toBe(2);
+
+    // c) freeing one slot must not start a new episode: the queue still holds t3
+    waiters.shift()?.();
+    await clock.flush();
+    expect(logger.getStats().queueLength).toBe(1);
+    expect(errors).toHaveLength(1);
+
+    // d) sustained overload inside the same episode still warns only once
+    expect(logger.record(makeRec('t6'))).toBe(true);
+    expect(logger.record(makeRec('t7'))).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(logger.getStats().droppedCount).toBe(3);
+
+    // e) drain everything -> episode over
+    releaseAll = true;
+    waiters.splice(0).forEach((resolve) => resolve());
+    await clock.flush();
+    await logger.flush();
+    expect(logger.getStats().queueLength).toBe(0);
+    expect(logger.getStats().writtenCount).toBe(4);
+    expect(logger.getStats().droppedCount).toBe(3);
+    expect(errors).toHaveLength(1);
+
+    // f) a fresh episode after the full drain warns again
+    releaseAll = false;
+    expect(logger.record(makeRec('u1'))).toBe(true);
+    await clock.flush();
+    expect(waiters).toHaveLength(1);
+    expect(logger.record(makeRec('u2'))).toBe(true);
+    expect(logger.record(makeRec('u3'))).toBe(true);
+    expect(logger.record(makeRec('u4'))).toBe(false);
+    expect(errors).toHaveLength(2);
+    expect(errors[1]?.message).toContain('queue full');
+    expect(logger.getStats().droppedCount).toBe(4);
+
+    // g) finish cleanly
+    releaseAll = true;
+    waiters.splice(0).forEach((resolve) => resolve());
+    await clock.flush();
+    await logger.flush();
+    await logger.close();
+    expect(logger.getStats().writtenCount).toBe(7);
+    expect(logger.getStats().queueLength).toBe(0);
+  });
+
+  it('provider returning a malformed result becomes an error result with an audit entry', async () => {
+    const clock = new ManualClock(NOW);
+    const seenAudits: ToolAuditRecord[] = [];
+    let bad: unknown = undefined;
+
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true, maxResultBytes: 64 },
+      clock,
+      onAudit: (rec) => seenAudits.push(rec),
+    });
+    registry.registerProvider(
+      makeFakeProvider(
+        'bad-output-prov',
+        [
+          {
+            name: 'bad_tool',
+            description: 'returns malformed output',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 1_000, maxResultBytes: 64, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'bad-output-prov' },
+          },
+        ],
+        () => bad as ToolOutput,
+      ),
+    );
+
+    const cases: Array<[string, unknown]> = [
+      ['undefined', undefined],
+      ['null', null],
+      ['plain string', 'plain string'],
+      ['object without ok', { text: 'no ok field' }],
+      ['ok true with non-string text', { ok: true, text: 42 }],
+      ['ok false with non-string error', { ok: false, error: { nested: true } }],
+    ];
+
+    for (let idx = 0; idx < cases.length; idx += 1) {
+      const [label, value] = cases[idx]!;
+      bad = value;
+      const res = await registry.executeToolCall({
+        name: 'bad_tool',
+        args: {},
+        groupKey: 'sim:g1',
+        turnId: `t-bad-${idx}`,
+        round: 0,
+      });
+      expect(res.ok, label).toBe(false);
+      expect(res.isError, label).toBe(true);
+      expect(res.status, label).toBe('error');
+      expect(res.cancelled, label).toBe(false);
+      expect(res.content, label).toContain('returned an invalid result');
+      expect(res.content, label).toContain('<untrusted_data>');
+      expect(res.content, label).not.toContain('plain string');
+      expect(res.content, label).not.toContain('no ok field');
+    }
+
+    expect(seenAudits).toHaveLength(6);
+    for (const rec of seenAudits) {
+      expect(rec.status).toBe('error');
+      expect(rec.toolName).toBe('bad_tool');
+    }
+
+    // A valid output still works once the per-minute window has moved on
+    await clock.advanceBy(61_000);
+    bad = { ok: true, text: 'fine' };
+    const validRes = await registry.executeToolCall({
+      name: 'bad_tool',
+      args: {},
+      groupKey: 'sim:g1',
+      turnId: 't-bad-valid',
+      round: 0,
+    });
+    expect(validRes.status).toBe('ok');
+    expect(validRes.content).toContain('fine');
   });
 });

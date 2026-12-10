@@ -2301,7 +2301,6 @@ export class Responder {
     const openInfoToolDefs = toolsOpenForTurn
       ? this.toolRegistry.toLlmToolDefinitions({
           groupKey,
-          groupId: input.groupId,
           protocolMode: this.protocolMode,
         })
       : [];

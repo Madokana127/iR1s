@@ -113,6 +113,20 @@ function validateAndClampToolLimits(
   };
 }
 
+function isToolOutput(value: unknown): value is ToolOutput {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const rec = value as { ok?: unknown; text?: unknown; error?: unknown };
+  if (rec.ok === true) {
+    return typeof rec.text === 'string';
+  }
+  if (rec.ok === false) {
+    return typeof rec.error === 'string';
+  }
+  return false;
+}
+
 function pruneMinuteWindow(timestamps: number[], nowMs: number): void {
   const cutoff = nowMs - 60_000;
   let removeCount = 0;
@@ -210,7 +224,6 @@ export class ToolRegistry {
   listTools(
     filter: {
       readonly groupKey?: string;
-      readonly groupId?: string;
       readonly protocolMode?: LlmProtocolMode;
       readonly includeDisabled?: boolean;
     } = {},
@@ -233,7 +246,6 @@ export class ToolRegistry {
   toLlmToolDefinitions(
     filter: {
       readonly groupKey?: string;
-      readonly groupId?: string;
       readonly protocolMode?: LlmProtocolMode;
     } = {},
   ): LlmToolDefinition[] {
@@ -566,7 +578,30 @@ export class ToolRegistry {
       });
     }
 
-    const output = raceOutcome.output;
+    const output: unknown = raceOutcome.output;
+    if (!isToolOutput(output)) {
+      const cleanErr = sanitizeToolOutputText(
+        `Tool "${entry.spec.name}" returned an invalid result`,
+        entry.spec.limits.maxResultBytes,
+        mergedSecrets,
+      );
+      const wrapped = wrapUntrustedToolOutput(cleanErr, {
+        isError: true,
+        secrets: mergedSecrets,
+      });
+      return recordAndReturn({
+        ok: false,
+        isError: true,
+        cancelled: false,
+        status: 'error',
+        source: entry.spec.source,
+        content: wrapped,
+        rawText: cleanErr,
+        resultBytes: Buffer.byteLength(cleanErr, 'utf8'),
+        durationMs,
+      });
+    }
+
     if (!output.ok) {
       const cleanErr = sanitizeToolOutputText(
         output.error,

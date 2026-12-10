@@ -214,6 +214,7 @@ export class ToolAuditLogger {
 
   record(entry: ToolAuditRecord, extraSecrets: readonly string[] = []): boolean {
     if (this.closed) {
+      this.droppedCount += 1;
       return false;
     }
 
@@ -380,7 +381,8 @@ export class ToolAuditLogger {
       if (buf === undefined) {
         break;
       }
-      if (this.queue.length < this.maxQueueSize) {
+      if (this.queue.length === 0) {
+        // an overflow episode ends only once the queue is fully drained
         this.overflowWarned = false;
       }
 
@@ -438,7 +440,10 @@ export class ToolAuditLogger {
         this.inFlight = false;
         this.degraded = false;
         this.degradedWarned = false;
-        this.overflowWarned = false;
+        if (this.queue.length === 0) {
+          // an overflow episode ends only once the queue is fully drained
+          this.overflowWarned = false;
+        }
         if (!lateOutcome.ok) {
           this.errorCount += 1;
           this.emitError(toError(lateOutcome.error));

@@ -4096,4 +4096,123 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
       await store.close();
     }
   });
+
+  it('ignored info tool calls warn even when the terminal is stay_silent', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const adapter = new SimAdapter({
+      groupId: 'g-n3-n5-silent',
+      botUserId: 'bot',
+      enableStdin: false,
+      output: () => undefined,
+      clock,
+    });
+    await adapter.start();
+
+    const toolsConfig = { ...createDefaultToolsConfig(), enabled: true, maxRounds: 2 };
+    const toolRegistry = new ToolRegistry({ config: toolsConfig, clock });
+    let toolCalled = 0;
+    toolRegistry.registerProvider({
+      id: 'n3n5-silent-prov',
+      listTools: () => [
+        {
+          name: 'silent_info_tool',
+          description: 'info tool dropped on terminal turns',
+          parameters: { type: 'object', properties: {} },
+          limits: { timeoutMs: 1_000, maxResultBytes: 256, maxCallsPerMinute: 6 },
+          source: { kind: 'builtin', id: 'n3n5-silent-prov' },
+        },
+      ],
+      call: () => {
+        toolCalled += 1;
+        return Promise.resolve({ ok: true, text: 'x' });
+      },
+      close: () => Promise.resolve(),
+    });
+
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      turnTimeoutMs: 5_000,
+    };
+    const logs: SessionLogEntry[] = [];
+    const responder = new Responder({
+      llmClient: new ControllableLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          { id: 'c_i', name: 'silent_info_tool', arguments: {} },
+          { id: 'c_s', name: 'stay_silent', arguments: { reason: '不用回' } },
+        ],
+        stopReason: 'tool_use',
+      })),
+      budgetLedger,
+      clock,
+      toolsConfig,
+      toolRegistry,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      config: createDefaultSendConfig(),
+      clock,
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId: 'g-n3-n5-silent',
+      selfUserId: 'bot',
+      store,
+      speakGate: new SpeakGate({
+        selfUserId: 'bot',
+        behavior,
+        allowedGroups: ['g-n3-n5-silent'],
+        store,
+        clock,
+      }),
+      responder,
+      sendScheduler: scheduler,
+      budgetLedger,
+      behavior,
+      humanize: {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      },
+      clock,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    try {
+      await session.handleEvent(
+        makeCreatedEvent('m-n3n5-silent', [atBot, txt('测试')], 'u', {
+          groupId: 'g-n3-n5-silent',
+          timestamp: BASE_TIME,
+        }),
+      );
+      await clock.advanceBy(50);
+      await session.waitForTurnIdle();
+
+      const responderLog = logs.find((l) => l.kind === 'responder_result');
+      expect(responderLog?.data?.['outcome']).toBe('stay_silent');
+      expect(responderLog?.data?.['ignoredInfoToolCalls']).toBe(1);
+      expect(toolCalled).toBe(0);
+
+      const ignoredWarnings = logs.filter(
+        (l) => l.kind === 'warning' && l.data?.['reason'] === 'tool_call_ignored_with_terminal',
+      );
+      expect(ignoredWarnings).toHaveLength(1);
+      expect(ignoredWarnings[0]?.data?.['ignoredInfoToolCalls']).toBe(1);
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await toolRegistry.close();
+      await adapter.stop();
+      await store.close();
+    }
+  });
 });

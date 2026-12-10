@@ -2671,14 +2671,6 @@ export class GroupSession {
       return;
     }
 
-    if (
-      result.outcome !== 'send_messages' ||
-      (result.messages.length === 0 && result.stickerEmotion === undefined)
-    ) {
-      await this.completeAndClearTurn(turn, result.outcome);
-      return;
-    }
-
     if (result.ignoredInfoToolCalls !== undefined && result.ignoredInfoToolCalls > 0) {
       this.emitLog({
         kind: 'warning',
@@ -2690,6 +2682,14 @@ export class GroupSession {
           ignoredInfoToolCalls: result.ignoredInfoToolCalls,
         },
       });
+    }
+
+    if (
+      result.outcome !== 'send_messages' ||
+      (result.messages.length === 0 && result.stickerEmotion === undefined)
+    ) {
+      await this.completeAndClearTurn(turn, result.outcome);
+      return;
     }
 
     if (result.diagnostic !== undefined) {
