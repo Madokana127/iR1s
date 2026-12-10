@@ -10,7 +10,9 @@ import {
   createDefaultBudgetConfig,
   createDefaultHumanizeConfig,
   createDefaultSendConfig,
+  createDefaultToolsConfig,
 } from '../../src/config/index.js';
+import { ToolRegistry, type ToolOutput } from '../../src/tools/index.js';
 import { BotRuntime } from '../../src/runtime/index.js';
 import {
   RejectedError,
@@ -3831,6 +3833,267 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
       ).toBe(true);
     } finally {
       await h.cleanup();
+    }
+  });
+
+  it('M4-1: turnTimeoutMs aborts in-flight tool execution inside GroupSession and returns cleanly to idle', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const adapter = new SimAdapter({
+      groupId: 'g-turn-tool-timeout',
+      botUserId: 'bot',
+      enableStdin: false,
+      output: () => undefined,
+      clock,
+    });
+    await adapter.start();
+
+    let toolSignal: AbortSignal | undefined;
+    const toolsConfig = {
+      ...createDefaultToolsConfig(),
+      enabled: true,
+      timeoutMs: 8_000,
+    };
+    const toolRegistry = new ToolRegistry({ config: toolsConfig, clock });
+    toolRegistry.registerProvider({
+      id: 'hang-prov',
+      listTools: () => [
+        {
+          name: 'slow_hang',
+          description: 'hangs',
+          parameters: { type: 'object', properties: {} },
+          limits: { timeoutMs: 8_000, maxResultBytes: 1024, maxCallsPerMinute: 6 },
+          source: { kind: 'extension', id: 'hang-prov' },
+        },
+      ],
+      call: (_name, _args, ctx) => {
+        toolSignal = ctx.signal;
+        return new Promise<ToolOutput>(() => {
+          // Intentionally never resolves
+        });
+      },
+      close: () => Promise.resolve(),
+    });
+
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      turnTimeoutMs: 1_500,
+    };
+    const logs: SessionLogEntry[] = [];
+    const responder = new Responder({
+      llmClient: new ControllableLlmClient(() => ({
+        text: '',
+        toolCalls: [{ id: 'c_hang', name: 'slow_hang', arguments: {} }],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+      })),
+      budgetLedger,
+      clock,
+      toolsConfig,
+      toolRegistry,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      config: createDefaultSendConfig(),
+      clock,
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId: 'g-turn-tool-timeout',
+      selfUserId: 'bot',
+      store,
+      speakGate: new SpeakGate({
+        selfUserId: 'bot',
+        behavior,
+        allowedGroups: ['g-turn-tool-timeout'],
+        store,
+        clock,
+      }),
+      responder,
+      sendScheduler: scheduler,
+      budgetLedger,
+      behavior,
+      clock,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    try {
+      await session.handleEvent(
+        makeCreatedEvent('m-hang-turn', [atBot, txt('帮我查一下')], 'u', {
+          groupId: 'g-turn-tool-timeout',
+          timestamp: BASE_TIME,
+        }),
+      );
+      await clock.flush();
+      expect(session.getState()).toBe('thinking');
+      expect(toolSignal).toBeDefined();
+      expect(toolSignal?.aborted).toBe(false);
+
+      // Advance past turnTimeoutMs (1500ms < tool timeoutMs 8000ms) -> turn timeout cancels tool & finishes turn
+      await clock.advanceBy(1_600);
+      await session.flushQueue();
+      expect(toolSignal?.aborted).toBe(true);
+      expect(session.getState()).toBe('idle');
+      expect(
+        logs.some((l) => l.kind === 'turn_finished' && l.data?.reason === 'turn_timeout'),
+      ).toBe(true);
+      expect((await budgetLedger.getDaySummary()).globalReservedTokens).toBe(0);
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await toolRegistry.close();
+      await adapter.stop();
+      await store.close();
+    }
+  });
+
+  it('N3 & N5: GroupSession tool_call log carries bounded argsSummary and logs ignoredInfoToolCalls without misreporting sanitized_at_user_id', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const adapter = new SimAdapter({
+      groupId: 'g-n3-n5',
+      botUserId: 'bot',
+      enableStdin: false,
+      output: () => undefined,
+      clock,
+    });
+    await adapter.start();
+
+    const toolsConfig = { ...createDefaultToolsConfig(), enabled: true, maxRounds: 2 };
+    const toolRegistry = new ToolRegistry({ config: toolsConfig, clock });
+    toolRegistry.registerProvider({
+      id: 'n3n5-prov',
+      listTools: () => [
+        {
+          name: 'big_args_tool',
+          description: 'accepts open object',
+          parameters: { type: 'object', additionalProperties: true },
+          limits: { timeoutMs: 2_000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+          source: { kind: 'builtin', id: 'n3n5-prov' },
+        },
+      ],
+      call: () => Promise.resolve({ ok: true, text: 'done' }),
+      close: () => Promise.resolve(),
+    });
+
+    const bigArgs: Record<string, string> = {};
+    for (let i = 0; i < 60; i += 1) {
+      bigArgs[`arg_${i}_${'z'.repeat(80)}`] = `val_${i}`;
+    }
+
+    let callSeq = 0;
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      turnTimeoutMs: 5_000,
+    };
+    const logs: SessionLogEntry[] = [];
+    const responder = new Responder({
+      llmClient: new ControllableLlmClient(() => {
+        callSeq += 1;
+        if (callSeq === 1) {
+          return {
+            text: '',
+            toolCalls: [{ id: 'c_big_args', name: 'big_args_tool', arguments: bigArgs }],
+            stopReason: 'tool_use',
+          };
+        }
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'c_ignored_info', name: 'big_args_tool', arguments: { q: 'ignored' } },
+            { id: 'c_send', name: 'send_messages', arguments: { messages: [{ text: '好了' }] } },
+          ],
+          stopReason: 'tool_use',
+        };
+      }),
+      budgetLedger,
+      clock,
+      toolsConfig,
+      toolRegistry,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      config: createDefaultSendConfig(),
+      clock,
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId: 'g-n3-n5',
+      selfUserId: 'bot',
+      store,
+      speakGate: new SpeakGate({
+        selfUserId: 'bot',
+        behavior,
+        allowedGroups: ['g-n3-n5'],
+        store,
+        clock,
+      }),
+      responder,
+      sendScheduler: scheduler,
+      budgetLedger,
+      behavior,
+      humanize: {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      },
+      clock,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    try {
+      await session.handleEvent(
+        makeCreatedEvent('m-n3n5', [atBot, txt('测试')], 'u', {
+          groupId: 'g-n3-n5',
+          timestamp: BASE_TIME,
+        }),
+      );
+      await clock.advanceBy(50);
+      await session.waitForTurnIdle();
+
+      const toolLog = logs.find((l) => l.kind === 'tool_call');
+      expect(toolLog).toBeDefined();
+      const argsSummary = toolLog?.data?.['argsSummary'] as Record<string, number>;
+      expect(Object.keys(argsSummary).length).toBeLessThanOrEqual(21);
+      expect(argsSummary['[totalKeys]']).toBe(60);
+      expect(Buffer.byteLength(JSON.stringify(argsSummary), 'utf8')).toBeLessThanOrEqual(2048);
+
+      const responderLog = logs.find((l) => l.kind === 'responder_result');
+      expect(responderLog?.data?.['ignoredInfoToolCalls']).toBe(1);
+      expect(responderLog?.data?.['diagnostic']).toBeUndefined();
+
+      expect(
+        logs.some((l) => l.kind === 'warning' && l.data?.['reason'] === 'sanitized_at_user_id'),
+      ).toBe(false);
+      expect(
+        logs.some(
+          (l) =>
+            l.kind === 'warning' &&
+            l.data?.['reason'] === 'tool_call_ignored_with_terminal' &&
+            l.data?.['ignoredInfoToolCalls'] === 1,
+        ),
+      ).toBe(true);
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await toolRegistry.close();
+      await adapter.stop();
+      await store.close();
     }
   });
 });

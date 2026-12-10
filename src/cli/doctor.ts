@@ -34,6 +34,7 @@ import {
   type ConfigSourceKind,
   type LlmProviderConfig,
   type LlmProviderKind,
+  type LlmProtocolMode,
   type QqbotSendMode,
   type SpeakerReplyLoopBreakerConfig,
 } from '../config/index.js';
@@ -43,10 +44,12 @@ import { RESPONDER_TOOLS } from '../core/responder.js';
 import {
   LlmError,
   createLlmClientForSlot,
+  resolveSlotProtocolMode,
   type LlmChatResponse,
   type LlmClient,
   type LlmStopReason,
 } from '../llm/index.js';
+import { ToolRegistry } from '../tools/index.js';
 import {
   buildVisionPrompt,
   parseVisionClassificationResponseDetailed,
@@ -216,6 +219,20 @@ export interface DoctorVisionCheckResult {
   readonly probes: readonly DoctorVisionProbeItem[];
 }
 
+export interface DoctorToolsCheckResult {
+  readonly enabled: boolean;
+  readonly protocolMode: LlmProtocolMode;
+  readonly registeredToolsCount: number;
+  readonly maxRounds: number;
+  readonly maxCallsPerRound: number;
+  readonly allowOnProactive: boolean;
+  readonly dailyMaxCalls: number;
+  readonly timeoutMs: number;
+  readonly maxResultBytes: number;
+  readonly maxCallsPerMinute: number;
+  readonly warnings: readonly string[];
+}
+
 export interface DoctorFullReport {
   environment: DoctorCheckResult;
   config: DoctorConfigCheckResult;
@@ -228,6 +245,7 @@ export interface DoctorFullReport {
   budget: DoctorBudgetCheckResult | null;
   behavior: DoctorBehaviorCheckResult | null;
   admin: DoctorAdminCheckResult | null;
+  tools: DoctorToolsCheckResult | null;
   providers: DoctorProviderCheckResult[];
   vision: DoctorVisionCheckResult | null;
   ok: boolean;
@@ -1059,6 +1077,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
   let budgetCheck: DoctorBudgetCheckResult | null = null;
   let behaviorCheck: DoctorBehaviorCheckResult | null = null;
   let adminCheck: DoctorAdminCheckResult | null = null;
+  let toolsCheck: DoctorToolsCheckResult | null = null;
 
   if (loadedConfig !== null) {
     const allowlist = [...loadedConfig.groups.allowlist];
@@ -1493,6 +1512,35 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
       accountPerMinute: loadedConfig.send.accountPerMinute,
       groupPerMinute: loadedConfig.send.groupPerMinute,
     };
+
+    const chatProtocolMode = resolveSlotProtocolMode(loadedConfig, 'chat');
+    const toolsCfg = loadedConfig.tools;
+    const toolsWarnings: string[] = [];
+    let registeredToolsCount = 0;
+    if (toolsCfg.enabled) {
+      const probeRegistry = new ToolRegistry({ config: toolsCfg });
+      registeredToolsCount = probeRegistry.listTools().length;
+      await probeRegistry.close();
+      if (registeredToolsCount === 0) {
+        toolsWarnings.push('尚无可用工具');
+      }
+      if (chatProtocolMode === 'json') {
+        toolsWarnings.push('chat 槽位当前为 json 协议模式，第一阶段不开放信息类工具');
+      }
+    }
+    toolsCheck = {
+      enabled: toolsCfg.enabled,
+      protocolMode: chatProtocolMode,
+      registeredToolsCount,
+      maxRounds: toolsCfg.maxRounds,
+      maxCallsPerRound: toolsCfg.maxCallsPerRound,
+      allowOnProactive: toolsCfg.allowOnProactive,
+      dailyMaxCalls: toolsCfg.dailyMaxCalls,
+      timeoutMs: toolsCfg.timeoutMs,
+      maxResultBytes: toolsCfg.maxResultBytes,
+      maxCallsPerMinute: toolsCfg.maxCallsPerMinute,
+      warnings: toolsWarnings,
+    };
   }
 
   const providers =
@@ -1555,6 +1603,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     budget: budgetCheck,
     behavior: behaviorCheck,
     admin: adminCheck,
+    tools: toolsCheck,
     providers,
     vision: visionCheck,
     ok,
@@ -1616,6 +1665,7 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
     lines.push('- 人设配置 (persona): 跳过（请先修复配置）');
     lines.push('- 每日预算 (budget): 跳过（请先修复配置）');
     lines.push('- 管理员配置 (admin): 跳过（请先修复配置）');
+    lines.push('- 工具调用 (tools): 跳过（请先修复配置）');
     lines.push('- LLM 提供方连通性: 跳过（请先修复配置）');
   } else {
     if (report.groups !== null) {
@@ -1735,6 +1785,18 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
         );
       } else {
         lines.push(`- 管理员配置 (admin): 失败 (${report.admin.error ?? '未知错误'})${warnSuffix}`);
+      }
+    }
+
+    if (report.tools !== null) {
+      const t = report.tools;
+      if (!t.enabled) {
+        lines.push('- 工具调用 (tools): 未启用 (tools.enabled=false)');
+      } else {
+        const warnSuffix = t.warnings.length > 0 ? ` [提示: ${t.warnings.join('; ')}]` : '';
+        lines.push(
+          `- 工具调用 (tools): 已启用 (已注册工具 ${t.registeredToolsCount} 个, 信息轮上限=${t.maxRounds}, 每轮上限=${t.maxCallsPerRound}, 主动插话开放=${t.allowOnProactive ? '是' : '否'}, 每日上限=${t.dailyMaxCalls}, 单工具限额=${t.timeoutMs}ms/${t.maxResultBytes}B/${t.maxCallsPerMinute}次/分)${warnSuffix}`,
+        );
       }
     }
 

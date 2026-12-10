@@ -1865,4 +1865,128 @@ ${badSection}
       temp.cleanup();
     }
   });
+
+  it('m4-1: loads conservative default tools config on minimal llm-only config, supports IR1S_TOOLS_ENABLED, and rejects loosening host ceilings', () => {
+    const temp = createTempDir();
+    try {
+      const minimalPath = path.join(temp.dir, 'minimal-tools.yaml');
+      writeFileSync(
+        minimalPath,
+        `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-min-tools-1234
+  slots:
+    chat:
+      provider: only
+      model: m1
+    vision:
+      provider: only
+      model: m1
+`,
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: minimalPath, env: {} });
+      expect((loaded.config as unknown as Record<string, unknown>)['tools']).toEqual({
+        enabled: false,
+        maxRounds: 2,
+        maxCallsPerRound: 2,
+        allowOnProactive: false,
+        dailyMaxCalls: 200,
+        timeoutMs: 8000,
+        maxResultBytes: 4096,
+        maxCallsPerMinute: 6,
+      });
+
+      const envEnabled = loadConfig({
+        configPath: minimalPath,
+        env: { [envVarName('TOOLS_ENABLED')]: 'true' },
+      });
+      expect(
+        ((envEnabled.config as unknown as Record<string, unknown>)['tools'] as { enabled: boolean })
+          .enabled,
+      ).toBe(true);
+
+      // Tightening single-tool limits works
+      const tightenedPath = path.join(temp.dir, 'tight-tools.yaml');
+      writeFileSync(
+        tightenedPath,
+        `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-tight-tools-1234
+  slots:
+    chat:
+      provider: only
+      model: m1
+    vision:
+      provider: only
+      model: m1
+tools:
+  enabled: true
+  maxRounds: 1
+  maxCallsPerRound: 1
+  allowOnProactive: true
+  dailyMaxCalls: 50
+  timeoutMs: 3000
+  maxResultBytes: 1024
+  maxCallsPerMinute: 2
+`,
+        'utf8',
+      );
+      const tightLoaded = loadConfig({ configPath: tightenedPath, env: {} });
+      expect((tightLoaded.config as unknown as Record<string, unknown>)['tools']).toEqual({
+        enabled: true,
+        maxRounds: 1,
+        maxCallsPerRound: 1,
+        allowOnProactive: true,
+        dailyMaxCalls: 50,
+        timeoutMs: 3000,
+        maxResultBytes: 1024,
+        maxCallsPerMinute: 2,
+      });
+
+      // Loosening single-tool defaults above ceiling (8000ms / 4096B / 6/min) must fail validation
+      for (const badToolYaml of [
+        'timeoutMs: 8001',
+        'maxResultBytes: 4097',
+        'maxCallsPerMinute: 7',
+        'maxRounds: 0',
+        'maxCallsPerRound: 0',
+        'dailyMaxCalls: 0',
+      ]) {
+        const badPath = path.join(temp.dir, 'bad-tools.yaml');
+        writeFileSync(
+          badPath,
+          `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-bad-tools-1234
+  slots:
+    chat:
+      provider: only
+      model: m1
+    vision:
+      provider: only
+      model: m1
+tools:
+  ${badToolYaml}
+`,
+          'utf8',
+        );
+        expect(() => loadConfig({ configPath: badPath, env: {} })).toThrow(ConfigValidationError);
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
 });

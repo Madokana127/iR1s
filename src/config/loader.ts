@@ -602,6 +602,13 @@ function applyEnvironmentOverrides(
       : envStickersSendCooldownMs.trim();
   }
 
+  // Tools overrides
+  const envToolsEnabled = env[envVarName('TOOLS_ENABLED')];
+  if (envToolsEnabled !== undefined && envToolsEnabled.trim().length > 0) {
+    const toolsSection = ensureNestedObject(root, 'tools');
+    toolsSection['enabled'] = parseBoolOverride(envToolsEnabled);
+  }
+
   // LLM slot overrides
   const slotNames = ['chat', 'vision', 'gate', 'embedding'] as const;
   for (const slotName of slotNames) {
@@ -950,6 +957,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfigResult 
       },
       media: parsed.media,
       stickers: parsed.stickers,
+      tools: parsed.tools,
     },
     configPath: resolvedPath,
     configSource: source,

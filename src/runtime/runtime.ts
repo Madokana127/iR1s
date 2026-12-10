@@ -46,7 +46,12 @@ import {
 } from '../core/responder.js';
 import { DailySendLedger, SendScheduler } from '../core/send.js';
 import { GroupSessionManager, type SessionLogEntry } from '../core/session.js';
-import { collectProviderSecrets, createLlmClientForSlot, type LlmClient } from '../llm/index.js';
+import {
+  collectProviderSecrets,
+  createLlmClientForSlot,
+  resolveSlotProtocolMode,
+  type LlmClient,
+} from '../llm/index.js';
 import {
   InboundMediaCache,
   MediaVisionService,
@@ -62,6 +67,7 @@ import {
   type DataDirLockHandle,
   type Store,
 } from '../store/index.js';
+import { ToolAuditLogger, ToolRegistry } from '../tools/index.js';
 
 export interface MediaRuntimeTestOptions {
   /** @internal Test-only loopback media download allowance. */
@@ -137,6 +143,8 @@ export interface CreateRuntimeOptions {
   readonly onAdapterFatalError?: (error: Error) => void;
   /** Optional injected media cache instance (primarily for tests). */
   readonly mediaCache?: InboundMediaCache;
+  /** Optional injected tool registry instance (primarily for tests). */
+  readonly toolRegistry?: ToolRegistry;
   /** @internal Test-only overrides for QqbotAdapter wiring in automated offline tests. */
   readonly qqbotTestOptions?: QqbotRuntimeTestOptions;
   /** @internal Test-only overrides for InboundMediaCache wiring in automated offline tests. */
@@ -325,6 +333,9 @@ function getSessionLogLevel(kind: SessionLogEntry['kind']): LoggingConfig['level
   if (kind === 'warning') {
     return 'warn';
   }
+  if (kind === 'tool_call') {
+    return 'info';
+  }
   return 'debug';
 }
 
@@ -434,6 +445,14 @@ export function formatVerboseSessionLog(
       }
       const extraText = extras.length > 0 ? ` (${extras.join(', ')})` : '';
       return `[verbose][gate][${gid}] ${action} | 原因=${formatGateReason(reason)}${extraText}`;
+    }
+    case 'tool_call': {
+      const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : 'unknown';
+      const status = typeof data['status'] === 'string' ? data['status'] : 'unknown';
+      const durationMs = typeof data['durationMs'] === 'number' ? data['durationMs'] : 0;
+      const resultBytes = typeof data['resultBytes'] === 'number' ? data['resultBytes'] : 0;
+      const round = typeof data['round'] === 'number' ? data['round'] : 0;
+      return `[tool_call][${gid}] r${round} ${toolName} status=${status} (${durationMs}ms, ${resultBytes}B)`;
     }
     case 'responder_result': {
       const outcome = typeof data['outcome'] === 'string' ? data['outcome'] : '';
@@ -731,6 +750,7 @@ export class BotRuntime {
   public readonly visionService: MediaVisionService;
   public readonly stickerLibrary: StickerLibraryService;
   public readonly stickerSelector: StickerSelector;
+  public readonly toolRegistry: ToolRegistry;
   public readonly allowedGroups: readonly string[];
   public readonly implicitlyAllowedSimGroup: string | null;
 
@@ -776,6 +796,7 @@ export class BotRuntime {
     mediaCache: InboundMediaCache;
     visionService: MediaVisionService;
     stickerLibrary: StickerLibraryService;
+    toolRegistry: ToolRegistry;
     allowedGroups: readonly string[];
     implicitlyAllowedSimGroup: string | null;
     secrets: readonly string[];
@@ -809,6 +830,7 @@ export class BotRuntime {
     this.visionService = params.visionService;
     this.stickerLibrary = params.stickerLibrary;
     this.stickerSelector = params.stickerLibrary.getSelector();
+    this.toolRegistry = params.toolRegistry;
     this.allowedGroups = params.allowedGroups;
     this.allowedGroupsSet = new Set(params.allowedGroups);
     this.implicitlyAllowedSimGroup = params.implicitlyAllowedSimGroup;
@@ -1187,6 +1209,43 @@ export class BotRuntime {
         ...(options.random !== undefined ? { random: options.random } : {}),
       });
 
+      const toolAuditLogger =
+        options.toolRegistry === undefined
+          ? new ToolAuditLogger({
+              filePath: path.join(config.store.dataDir, 'tool-audit.jsonl'),
+              secrets,
+              clock,
+              onError: (err) => {
+                emitStructuredLog({
+                  level: 'warn',
+                  component: 'tools',
+                  prettyLine: `[runtime][tools] 工具审计写入失败: ${err.message}`,
+                  jsonMessage: `工具审计写入失败: ${err.message}`,
+                });
+              },
+            })
+          : undefined;
+      const toolRegistry =
+        options.toolRegistry ??
+        new ToolRegistry({
+          config: config.tools,
+          clock,
+          dayResetOffsetMinutes: config.budget.dayResetOffsetMinutes,
+          secrets,
+          ...(toolAuditLogger !== undefined ? { auditLogger: toolAuditLogger } : {}),
+        });
+      if (config.tools.enabled && resolveSlotProtocolMode(config, 'chat') === 'json') {
+        emitStructuredLog({
+          level: 'warn',
+          component: 'tools',
+          prettyLine:
+            '[runtime][tools] tools.enabled=true，但 chat 槽位当前为 json 协议模式，第一阶段不开放信息类工具',
+          jsonMessage:
+            'tools.enabled=true，但 chat 槽位当前为 json 协议模式，第一阶段不开放信息类工具',
+          data: { protocolMode: 'json', toolsEnabled: true },
+        });
+      }
+
       const scrubbedResponderLog = options.onResponderLog;
       const responder = createResponderFromConfig({
         config,
@@ -1195,6 +1254,7 @@ export class BotRuntime {
         clock,
         persona,
         secrets,
+        toolRegistry,
         ...(scrubbedResponderLog !== undefined
           ? {
               onLog: (entry: ResponderTurnRecord) => {
@@ -1412,6 +1472,7 @@ export class BotRuntime {
         mediaCache,
         visionService,
         stickerLibrary,
+        toolRegistry,
         allowedGroups,
         implicitlyAllowedSimGroup,
         secrets,
@@ -1560,6 +1621,7 @@ export class BotRuntime {
         await this.sessionManager.stop();
         await this.adapter.stop();
         await this.eventQueueTail;
+        await this.toolRegistry.close();
         await mediaStopPromise;
         await visionStopPromise;
         await stickerStopPromise;

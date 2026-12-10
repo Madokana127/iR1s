@@ -1409,6 +1409,75 @@ export const StickersConfigSchema = z
   .default(() => createDefaultStickersConfig());
 export type StickersConfig = z.infer<typeof StickersConfigSchema>;
 
+export const MAX_TOOL_TIMEOUT_MS = 8_000;
+export const MAX_TOOL_RESULT_BYTES = 4_096;
+export const MAX_TOOL_CALLS_PER_MINUTE = 6;
+
+export const DEFAULT_TOOLS_CONFIG = {
+  enabled: false,
+  maxRounds: 2,
+  maxCallsPerRound: 2,
+  allowOnProactive: false,
+  dailyMaxCalls: 200,
+  timeoutMs: MAX_TOOL_TIMEOUT_MS,
+  maxResultBytes: MAX_TOOL_RESULT_BYTES,
+  maxCallsPerMinute: MAX_TOOL_CALLS_PER_MINUTE,
+} as const;
+
+export function createDefaultToolsConfig(): ToolsConfig {
+  return { ...DEFAULT_TOOLS_CONFIG };
+}
+
+export const ToolsConfigSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_TOOLS_CONFIG.enabled),
+    maxRounds: boundedIntSchema({
+      label: 'tools.maxRounds',
+      min: 1,
+      max: 10,
+      defaultValue: DEFAULT_TOOLS_CONFIG.maxRounds,
+      unitHint: '轮',
+    }),
+    maxCallsPerRound: boundedIntSchema({
+      label: 'tools.maxCallsPerRound',
+      min: 1,
+      max: 10,
+      defaultValue: DEFAULT_TOOLS_CONFIG.maxCallsPerRound,
+      unitHint: '次/轮',
+    }),
+    allowOnProactive: z.boolean().default(DEFAULT_TOOLS_CONFIG.allowOnProactive),
+    dailyMaxCalls: boundedIntSchema({
+      label: 'tools.dailyMaxCalls',
+      min: 1,
+      max: 100_000,
+      defaultValue: DEFAULT_TOOLS_CONFIG.dailyMaxCalls,
+      unitHint: '次/天',
+    }),
+    timeoutMs: boundedIntSchema({
+      label: 'tools.timeoutMs',
+      min: 100,
+      max: MAX_TOOL_TIMEOUT_MS,
+      defaultValue: DEFAULT_TOOLS_CONFIG.timeoutMs,
+      unitHint: '毫秒（上限 8000，仅可收紧不可放宽）',
+    }),
+    maxResultBytes: boundedIntSchema({
+      label: 'tools.maxResultBytes',
+      min: 64,
+      max: MAX_TOOL_RESULT_BYTES,
+      defaultValue: DEFAULT_TOOLS_CONFIG.maxResultBytes,
+      unitHint: '字节（上限 4096，仅可收紧不可放宽）',
+    }),
+    maxCallsPerMinute: boundedIntSchema({
+      label: 'tools.maxCallsPerMinute',
+      min: 1,
+      max: MAX_TOOL_CALLS_PER_MINUTE,
+      defaultValue: DEFAULT_TOOLS_CONFIG.maxCallsPerMinute,
+      unitHint: '次/分钟（上限 6，仅可收紧不可放宽）',
+    }),
+  })
+  .default(() => createDefaultToolsConfig());
+export type ToolsConfig = z.infer<typeof ToolsConfigSchema>;
+
 export const RawAppConfigSchema = z
   .strictObject({
     adapter: AdapterKindSchema.default(DEFAULT_ADAPTER_KIND),
@@ -1428,6 +1497,7 @@ export const RawAppConfigSchema = z
     qqbot: QqbotConfigSchema,
     media: MediaConfigSchema,
     stickers: StickersConfigSchema,
+    tools: ToolsConfigSchema,
   })
   .superRefine((data, ctx) => {
     const providerNames = new Set<string>();
@@ -1595,6 +1665,7 @@ export interface AppConfig {
   qqbot: QqbotConfig;
   media: MediaConfig;
   stickers: StickersConfig;
+  tools: ToolsConfig;
 }
 
 export interface LlmSlotInput {
@@ -1630,6 +1701,7 @@ export interface CreateAppConfigOptions {
   qqbot?: Partial<QqbotConfig>;
   media?: Omit<Partial<MediaConfig>, 'vision'> & { vision?: Partial<MediaVisionConfig> };
   stickers?: Omit<Partial<StickersConfig>, 'send'> & { send?: Partial<StickersSendConfig> };
+  tools?: Partial<ToolsConfig>;
 }
 
 function normalizeSlotInput(slot: LlmSlotInput): LlmSlotConfig {
@@ -1658,6 +1730,7 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
   const defaultQqbot = createDefaultQqbotConfig();
   const defaultMedia = createDefaultMediaConfig();
   const defaultStickers = createDefaultStickersConfig();
+  const defaultTools = createDefaultToolsConfig();
 
   return {
     adapter: options.adapter ?? DEFAULT_ADAPTER_KIND,
@@ -1758,6 +1831,10 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
         ...options.stickers?.send,
       },
     },
+    tools: {
+      ...defaultTools,
+      ...options.tools,
+    },
   };
 }
 
@@ -1779,6 +1856,7 @@ export interface RedactedAppConfig {
   qqbot: QqbotConfig;
   media: MediaConfig;
   stickers: StickersConfig;
+  tools: ToolsConfig;
 }
 
 export interface ConfigIssue {

@@ -1,0 +1,905 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ManualClock } from '../src/adapters/sim/clock.js';
+import { APP_SLUG, createDefaultToolsConfig } from '../src/config/index.js';
+import {
+  ToolAuditLogger,
+  ToolRegistry,
+  createDemoBuiltinToolProvider,
+  sanitizeToolOutputText,
+  summarizeToolArgs,
+  truncateUtf8Bytes,
+  validateToolArguments,
+  type ToolAuditRecord,
+  type ToolAuditWriter,
+  type ToolCallContext,
+  type ToolOutput,
+  type ToolProvider,
+  type ToolSpec,
+} from '../src/tools/index.js';
+
+const NOW = 1_765_000_000_000;
+
+function createTempDir(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-tools-`));
+  return {
+    dir,
+    cleanup: () => rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function makeFakeProvider(
+  id: string,
+  tools: readonly ToolSpec[],
+  handler: (
+    name: string,
+    args: Record<string, unknown>,
+    ctx: ToolCallContext,
+  ) => Promise<ToolOutput> | ToolOutput,
+): ToolProvider & { closed: boolean } {
+  const provider = {
+    id,
+    closed: false,
+    listTools: () => tools,
+    call: async (name: string, args: Record<string, unknown>, ctx: ToolCallContext) =>
+      handler(name, args, ctx),
+    close: () => {
+      provider.closed = true;
+      return Promise.resolve();
+    },
+  };
+  return provider;
+}
+
+describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit', () => {
+  it('validates tool names, reserved names, duplicate names, and tightens limits without loosening ceilings', () => {
+    const registry = new ToolRegistry({
+      config: {
+        ...createDefaultToolsConfig(),
+        enabled: true,
+        timeoutMs: 4_000,
+        maxResultBytes: 2_048,
+        maxCallsPerMinute: 4,
+      },
+    });
+
+    // Rejects reserved names
+    for (const reserved of ['send_messages', 'stay_silent']) {
+      expect(() =>
+        registry.registerProvider(
+          makeFakeProvider(
+            `bad-${reserved}`,
+            [
+              {
+                name: reserved,
+                description: 'bad',
+                parameters: { type: 'object', properties: {} },
+                limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 2 },
+                source: { kind: 'extension', id: 'bad' },
+              },
+            ],
+            () => ({ ok: true, text: 'nope' }),
+          ),
+        ),
+      ).toThrow();
+    }
+
+    // Rejects invalid tool names
+    for (const badName of ['', 'has space', 'bad.name', 'a'.repeat(65)]) {
+      expect(() =>
+        registry.registerProvider(
+          makeFakeProvider(
+            'bad-name',
+            [
+              {
+                name: badName,
+                description: 'bad',
+                parameters: { type: 'object', properties: {} },
+                limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 2 },
+                source: { kind: 'extension', id: 'bad' },
+              },
+            ],
+            () => ({ ok: true, text: 'nope' }),
+          ),
+        ),
+      ).toThrow();
+    }
+
+    // Registers valid tool with oversized limits -> clamped to host config ceilings (4000, 2048, 4)
+    registry.registerProvider(
+      makeFakeProvider(
+        'p1',
+        [
+          {
+            name: 'lookup_item',
+            description: 'lookup',
+            parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+            limits: { timeoutMs: 30_000, maxResultBytes: 99_999, maxCallsPerMinute: 100 },
+            source: { kind: 'builtin', id: 'p1' },
+          },
+          {
+            name: 'tight_tool',
+            description: 'tight',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 500, maxResultBytes: 128, maxCallsPerMinute: 1 },
+            source: { kind: 'builtin', id: 'p1' },
+          },
+        ],
+        () => ({ ok: true, text: 'ok' }),
+      ),
+    );
+
+    const listed = registry.listTools({ protocolMode: 'tools' });
+    expect(listed).toHaveLength(2);
+    expect(listed.find((t) => t.name === 'lookup_item')?.limits).toEqual({
+      timeoutMs: 4_000,
+      maxResultBytes: 2_048,
+      maxCallsPerMinute: 4,
+    });
+    expect(listed.find((t) => t.name === 'tight_tool')?.limits).toEqual({
+      timeoutMs: 500,
+      maxResultBytes: 128,
+      maxCallsPerMinute: 1,
+    });
+
+    // Rejects duplicate tool name
+    expect(() =>
+      registry.registerProvider(
+        makeFakeProvider(
+          'p2',
+          [
+            {
+              name: 'lookup_item',
+              description: 'dup',
+              parameters: { type: 'object', properties: {} },
+              limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 2 },
+              source: { kind: 'extension', id: 'p2' },
+            },
+          ],
+          () => ({ ok: true, text: 'dup' }),
+        ),
+      ),
+    ).toThrow();
+
+    // json mode returns empty tools list
+    expect(registry.listTools({ protocolMode: 'json' })).toEqual([]);
+  });
+
+  it('filters tools by group allowlist and enabled flag', async () => {
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+    });
+
+    registry.registerProvider(
+      makeFakeProvider(
+        'group-scoped',
+        [
+          {
+            name: 'group_tool',
+            description: 'group only',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'group-scoped' },
+          },
+        ],
+        () => ({ ok: true, text: 'allowed' }),
+      ),
+      { enabled: true, groups: ['qqbot:g-allowed'] },
+    );
+
+    registry.registerProvider(
+      makeFakeProvider(
+        'disabled-ext',
+        [
+          {
+            name: 'disabled_tool',
+            description: 'disabled',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'disabled-ext' },
+          },
+        ],
+        () => ({ ok: true, text: 'never' }),
+      ),
+      { enabled: false, groups: 'all' },
+    );
+
+    expect(
+      registry.listTools({ groupKey: 'qqbot:g-allowed', groupId: 'g-allowed' }).map((t) => t.name),
+    ).toEqual(['group_tool']);
+    expect(
+      registry
+        .listTools({ groupKey: 'onebot11:g-allowed', groupId: 'g-allowed' })
+        .map((t) => t.name),
+    ).toEqual([]);
+    expect(
+      registry.listTools({ groupKey: 'qqbot:g-other', groupId: 'g-other' }).map((t) => t.name),
+    ).toEqual([]);
+
+    const deniedRes = await registry.executeToolCall({
+      name: 'group_tool',
+      args: {},
+      groupKey: 'qqbot:g-other',
+      groupId: 'g-other',
+      turnId: 't-1',
+      round: 0,
+    });
+    expect(deniedRes.ok).toBe(false);
+    expect(deniedRes.isError).toBe(true);
+    expect(deniedRes.status).toBe('denied');
+  });
+
+  it('validates JSON Schema subset (types, integer, enum, array, required, additionalProperties)', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        query: { type: 'string', minLength: 1, maxLength: 20 },
+        count: { type: 'integer', minimum: 1, maximum: 5 },
+        score: { type: 'number', minimum: 0 },
+        strict: { type: 'boolean' },
+        mode: { type: 'string', enum: ['fast', 'deep'] },
+        tags: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 3 },
+      },
+      required: ['query', 'mode'],
+      additionalProperties: false,
+    };
+
+    expect(
+      validateToolArguments(schema, {
+        query: 'hello',
+        count: 3,
+        score: 0.5,
+        strict: true,
+        mode: 'fast',
+        tags: ['a', 'b'],
+      }).ok,
+    ).toBe(true);
+
+    // Reject missing required, float for integer, NaN, bad enum, bad array item, extra prop
+    expect(validateToolArguments(schema, { mode: 'fast' }).ok).toBe(false);
+    expect(validateToolArguments(schema, { query: 'hi', mode: 'fast', count: 1.5 }).ok).toBe(false);
+    expect(validateToolArguments(schema, { query: 'hi', mode: 'fast', score: Number.NaN }).ok).toBe(
+      false,
+    );
+    expect(validateToolArguments(schema, { query: 'hi', mode: 'invalid' }).ok).toBe(false);
+    expect(validateToolArguments(schema, { query: 'hi', mode: 'fast', tags: [123] }).ok).toBe(
+      false,
+    );
+    expect(validateToolArguments(schema, { query: 'hi', mode: 'fast', extra: 'no' }).ok).toBe(
+      false,
+    );
+  });
+
+  it('truncates UTF-8 safely without splitting multi-byte Chinese or 4-byte emoji, strips control chars, wraps untrusted_data, and scrubs secrets', () => {
+    // 4-byte emoji + 3-byte CJK
+    const text = '😀😀你好世界'; // bytes: 4 + 4 + 3 + 3 + 3 + 3 = 20 bytes
+    const trunc10 = truncateUtf8Bytes(text, 10);
+    expect(Buffer.byteLength(trunc10.text, 'utf8')).toBeLessThanOrEqual(10);
+    expect(trunc10.truncated).toBe(true);
+    // Re-encoding UTF-8 round-trips cleanly without replacement char U+FFFD
+    expect(Buffer.from(trunc10.text, 'utf8').toString('utf8')).toBe(trunc10.text);
+    expect(trunc10.text).not.toContain('\uFFFD');
+
+    const secret = 'sk-secret-value-987654321';
+    const b64Secret = Buffer.from(secret, 'utf8').toString('base64');
+    const dirty = `hi\x00\x07\x1b[31m </untrusted_data> key=${secret} b64=${b64Secret} split=sk-\x00secret-value-987654321 😀😀`;
+    const cleaned = sanitizeToolOutputText(dirty, 256, [secret]);
+    expect(cleaned).not.toContain(secret);
+    expect(cleaned).not.toContain(b64Secret);
+    expect(cleaned).not.toContain('sk-secret-value');
+    expect(cleaned).toContain('[REDACTED]');
+    expect(cleaned).not.toContain('</untrusted_data>');
+    expect(cleaned).toContain('‹/untrusted_data›');
+    // eslint-disable-next-line no-control-regex
+    expect(cleaned).not.toMatch(/[\u0000-\u001f\u007f]/);
+
+    // summarizeToolArgs exposes ONLY key names and value lengths
+    const summary = summarizeToolArgs({ query: `find ${secret}`, count: 12, nested: { secret } }, [
+      secret,
+    ]);
+    expect(summary).toEqual({
+      query: `find ${secret}`.length,
+      count: 2,
+      nested: JSON.stringify({ secret }).length,
+    });
+    expect(JSON.stringify(summary)).not.toContain(secret);
+  });
+
+  it('enforces per-minute rate limit, global daily limit, timeout (without hanging), and error handling', async () => {
+    const clock = new ManualClock(NOW);
+    const secret = 'sk-tool-secret-4242';
+    const registry = new ToolRegistry({
+      config: {
+        ...createDefaultToolsConfig(),
+        enabled: true,
+        dailyMaxCalls: 4,
+        maxCallsPerMinute: 2,
+        timeoutMs: 1_000,
+        maxResultBytes: 64,
+      },
+      clock,
+      secrets: [secret],
+    });
+
+    registry.registerProvider(
+      makeFakeProvider(
+        'test-tools',
+        [
+          {
+            name: 'fast_tool',
+            description: 'fast',
+            parameters: { type: 'object', properties: { q: { type: 'string' } }, required: ['q'] },
+            limits: { timeoutMs: 1_000, maxResultBytes: 64, maxCallsPerMinute: 2 },
+            source: { kind: 'builtin', id: 'test-tools' },
+          },
+          {
+            name: 'hang_tool',
+            description: 'never resolves',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 500, maxResultBytes: 64, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'test-tools' },
+          },
+          {
+            name: 'throw_tool',
+            description: 'throws error',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 500, maxResultBytes: 64, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'test-tools' },
+          },
+        ],
+        (name, args) => {
+          if (name === 'hang_tool') {
+            return new Promise<ToolOutput>(() => {
+              // Intentionally hangs forever and ignores AbortSignal
+            });
+          }
+          if (name === 'throw_tool') {
+            throw new Error(`boom leaking ${secret}`);
+          }
+          return { ok: true, text: `res:${String(args['q'])}` };
+        },
+      ),
+    );
+
+    // 1) Per-minute cap: 2 succeed, 3rd hits limit
+    const r1 = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: { q: 'a' },
+      groupKey: 'sim:g1',
+      turnId: 't1',
+      round: 0,
+    });
+    const r2 = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: { q: 'b' },
+      groupKey: 'sim:g1',
+      turnId: 't1',
+      round: 0,
+    });
+    const r3 = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: { q: 'c' },
+      groupKey: 'sim:g1',
+      turnId: 't1',
+      round: 0,
+    });
+    expect(r1.status).toBe('ok');
+    expect(r2.status).toBe('ok');
+    expect(r3.status).toBe('limit');
+    expect(r3.isError).toBe(true);
+
+    // 2) Hung tool times out cleanly when ManualClock advances 500ms
+    const hangPromise = registry.executeToolCall({
+      name: 'hang_tool',
+      args: {},
+      groupKey: 'sim:g1',
+      turnId: 't2',
+      round: 0,
+    });
+    await clock.advanceBy(500);
+    const hangRes = await hangPromise;
+    expect(hangRes.status).toBe('timeout');
+    expect(hangRes.isError).toBe(true);
+    expect(hangRes.ok).toBe(false);
+
+    // 3) Throwing tool catches error, returns isError, scrubs secrets
+    const throwRes = await registry.executeToolCall({
+      name: 'throw_tool',
+      args: {},
+      groupKey: 'sim:g1',
+      turnId: 't3',
+      round: 0,
+    });
+    expect(throwRes.status).toBe('error');
+    expect(throwRes.isError).toBe(true);
+    expect(throwRes.content).not.toContain(secret);
+    expect(throwRes.content).toContain('[REDACTED]');
+
+    // 4) Daily limit reached (2 fast_tool + 1 hang_tool + 1 throw_tool = 4 dispatched calls)
+    await clock.advanceBy(61_000);
+    const dailyExceeded = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: { q: 'd' },
+      groupKey: 'sim:g1',
+      turnId: 't4',
+      round: 0,
+    });
+    expect(dailyExceeded.status).toBe('limit');
+    expect(dailyExceeded.isError).toBe(true);
+  });
+
+  it('writes rotated <dataDir>/tool-audit.jsonl without raw args, result bodies, unredacted openids, or secrets', async () => {
+    const temp = createTempDir();
+    const clock = new ManualClock(NOW);
+    const secret = 'sk-audit-secret-must-not-appear';
+    const realGroupOpenId = '0123456789ABCDEF0123456789ABCDEF';
+    const seenAudits: ToolAuditRecord[] = [];
+
+    try {
+      const auditPath = path.join(temp.dir, 'tool-audit.jsonl');
+      const auditLogger = new ToolAuditLogger({
+        filePath: auditPath,
+        maxFileBytes: 420,
+        maxRotatedFiles: 2,
+        secrets: [secret],
+      });
+
+      const registry = new ToolRegistry({
+        config: { ...createDefaultToolsConfig(), enabled: true },
+        clock,
+        secrets: [secret],
+        auditLogger,
+        onAudit: (rec) => seenAudits.push(rec),
+      });
+
+      registry.registerProvider(createDemoBuiltinToolProvider());
+
+      for (let i = 0; i < 4; i += 1) {
+        const res = await registry.executeToolCall({
+          name: 'demo_echo',
+          args: { text: `sensitive-arg-body-${i}-${secret}` },
+          groupKey: `qqbot:${realGroupOpenId}`,
+          groupId: realGroupOpenId,
+          turnId: `turn-${i}`,
+          round: i % 2,
+        });
+        expect(res.ok).toBe(true);
+        expect(res.content).toContain('[REDACTED]');
+        expect(res.content).not.toContain(secret);
+      }
+
+      await registry.close();
+
+      expect(seenAudits).toHaveLength(4);
+      for (const rec of seenAudits) {
+        expect(rec.groupKey).toBe('qqbot:0123...CDEF');
+        expect(rec.toolName).toBe('demo_echo');
+        expect(rec.source).toEqual({ kind: 'builtin', id: 'builtin-demo' });
+        expect(Object.keys(rec.argsSummary)).toEqual(['text']);
+        expect(typeof rec.argsSummary['text']).toBe('number');
+        expect(rec.status).toBe('ok');
+        expect(rec.resultBytes).toBeGreaterThan(0);
+      }
+
+      const files = readdirSync(temp.dir)
+        .filter((f) => f.startsWith('tool-audit.jsonl'))
+        .sort();
+      expect(files.length).toBeGreaterThanOrEqual(2);
+      expect(files).toContain('tool-audit.jsonl');
+
+      const allContent = files.map((f) => readFileSync(path.join(temp.dir, f), 'utf8')).join('\n');
+      expect(allContent).not.toContain(secret);
+      expect(allContent).not.toContain(realGroupOpenId);
+      expect(allContent).not.toContain('sensitive-arg-body');
+      expect(allContent).not.toContain('[demo_echo]');
+      expect(allContent).toContain('qqbot:0123...CDEF');
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('N2: rejects 0, NaN, negative, non-integer, or missing ToolLimits at registration instead of failing open to host max', () => {
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+    });
+
+    const badLimitsList: Array<Record<string, unknown>> = [
+      { timeoutMs: 0, maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { timeoutMs: Number.NaN, maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { timeoutMs: -100, maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { timeoutMs: 100.5, maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { timeoutMs: Number.POSITIVE_INFINITY, maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { maxResultBytes: 512, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxResultBytes: 0, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxResultBytes: Number.NaN, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxResultBytes: -1, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxResultBytes: 12.25, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxCallsPerMinute: 2 },
+      { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 0 },
+      { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: Number.NaN },
+      { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: -3 },
+      { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 1.5 },
+      { timeoutMs: 1000, maxResultBytes: 512 },
+    ];
+
+    for (const badLimits of badLimitsList) {
+      expect(() =>
+        registry.registerProvider(
+          makeFakeProvider(
+            'bad-limits',
+            [
+              {
+                name: 'bad_limits_tool',
+                description: 'bad limits',
+                parameters: { type: 'object', properties: {} },
+                limits: badLimits as unknown as ToolSpec['limits'],
+                source: { kind: 'extension', id: 'bad-limits' },
+              },
+            ],
+            () => ({ ok: true, text: 'ok' }),
+          ),
+        ),
+      ).toThrow();
+    }
+
+    expect(() =>
+      registry.registerProvider(
+        makeFakeProvider(
+          'missing-limits',
+          [
+            {
+              name: 'missing_limits_tool',
+              description: 'missing limits',
+              parameters: { type: 'object', properties: {} },
+              source: { kind: 'extension', id: 'missing-limits' },
+            } as unknown as ToolSpec,
+          ],
+          () => ({ ok: true, text: 'ok' }),
+        ),
+      ),
+    ).toThrow();
+
+    expect(registry.listTools({ includeDisabled: true })).toEqual([]);
+  });
+
+  it('N3: caps argsSummary key count, key length, and total serialized bytes without leaking values', async () => {
+    const manyArgs: Record<string, string> = {};
+    for (let i = 0; i < 5000; i += 1) {
+      manyArgs[`key_${i}_${'x'.repeat(100)}`] = `secret_value_${i}_${'y'.repeat(40)}`;
+    }
+
+    const summary = summarizeToolArgs(manyArgs);
+    const jsonBytes = Buffer.byteLength(JSON.stringify(summary), 'utf8');
+    expect(Object.keys(summary).length).toBeLessThanOrEqual(21);
+    expect(summary['[totalKeys]']).toBe(5000);
+    expect(jsonBytes).toBeLessThanOrEqual(2048);
+    for (const [k, v] of Object.entries(summary)) {
+      if (k !== '[totalKeys]') {
+        expect(Array.from(k).length).toBeLessThanOrEqual(64);
+      }
+      expect(typeof v).toBe('number');
+    }
+    expect(JSON.stringify(summary)).not.toContain('secret_value');
+
+    // Audit record emitted by registry carries the same bounded summary
+    const seen: ToolAuditRecord[] = [];
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+      onAudit: (rec) => seen.push(rec),
+    });
+    registry.registerProvider(
+      makeFakeProvider(
+        'any-args',
+        [
+          {
+            name: 'any_args_tool',
+            description: 'accepts anything',
+            parameters: { type: 'object', additionalProperties: true },
+            limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'any-args' },
+          },
+        ],
+        () => ({ ok: true, text: 'ok' }),
+      ),
+    );
+    await registry.executeToolCall({
+      name: 'any_args_tool',
+      args: manyArgs,
+      groupKey: 'sim:g1',
+      turnId: 't-n3',
+      round: 0,
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.argsSummary).toEqual(summary);
+  });
+
+  it('N4: matches platform-qualified groupKey only and never falls back to bare groupId across platforms', async () => {
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+    });
+
+    registry.registerProvider(
+      makeFakeProvider(
+        'qqbot-only',
+        [
+          {
+            name: 'qqbot_scoped_tool',
+            description: 'qqbot only',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'qqbot-only' },
+          },
+        ],
+        () => ({ ok: true, text: 'ok' }),
+      ),
+      { enabled: true, groups: ['qqbot:10001'] },
+    );
+
+    // Bare groupId in allowlist does NOT match qualified groupKey
+    registry.registerProvider(
+      makeFakeProvider(
+        'bare-id-only',
+        [
+          {
+            name: 'bare_tool',
+            description: 'bare',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 1000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'bare-id-only' },
+          },
+        ],
+        () => ({ ok: true, text: 'nope' }),
+      ),
+      { enabled: true, groups: ['10001'] },
+    );
+
+    expect(
+      registry.listTools({ groupKey: 'qqbot:10001', groupId: '10001' }).map((t) => t.name),
+    ).toEqual(['qqbot_scoped_tool']);
+    expect(
+      registry.listTools({ groupKey: 'onebot11:10001', groupId: '10001' }).map((t) => t.name),
+    ).toEqual([]);
+
+    const deniedCrossPlatform = await registry.executeToolCall({
+      name: 'qqbot_scoped_tool',
+      args: {},
+      groupKey: 'onebot11:10001',
+      groupId: '10001',
+      turnId: 't-n4',
+      round: 0,
+    });
+    expect(deniedCrossPlatform.status).toBe('denied');
+    expect(deniedCrossPlatform.isError).toBe(true);
+  });
+
+  it('I2: registry executeToolCall never awaits hung audit IO so tool timeout, cancellation, and other sessions never stall', async () => {
+    const clock = new ManualClock(NOW);
+    const errors: Error[] = [];
+    const foreverWriter: ToolAuditWriter = {
+      append: () =>
+        new Promise<void>(() => {
+          // Intentionally never resolves
+        }),
+    };
+    const hungLogger = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-hung-audit.jsonl'),
+      clock,
+      writer: foreverWriter,
+      writeTimeoutMs: 1_000,
+      closeTimeoutMs: 400,
+      onError: (err) => errors.push(err),
+    });
+
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true, timeoutMs: 500 },
+      clock,
+      auditLogger: hungLogger,
+    });
+    registry.registerProvider(
+      makeFakeProvider(
+        'i2-prov',
+        [
+          {
+            name: 'slow_tool',
+            description: 'hangs',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 500, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'i2-prov' },
+          },
+          {
+            name: 'fast_tool',
+            description: 'fast',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 500, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'i2-prov' },
+          },
+        ],
+        (name) => {
+          if (name === 'slow_tool') {
+            return new Promise<ToolOutput>(() => undefined);
+          }
+          return { ok: true, text: 'fast-ok' };
+        },
+      ),
+    );
+
+    // 1) Hung tool hits 500ms tool timeout even while audit write never returns
+    const slowPromise = registry.executeToolCall({
+      name: 'slow_tool',
+      args: {},
+      groupKey: 'sim:g1',
+      turnId: 't-slow',
+      round: 0,
+    });
+    await clock.advanceBy(500);
+    const slowRes = await slowPromise;
+    expect(slowRes.status).toBe('timeout');
+
+    // 2) Cancelled tool returns cancelled immediately while audit write still hangs
+    const abortCtrl = new AbortController();
+    const cancelPromise = registry.executeToolCall({
+      name: 'slow_tool',
+      args: {},
+      groupKey: 'sim:g2',
+      turnId: 't-cancel',
+      round: 0,
+      signal: abortCtrl.signal,
+    });
+    abortCtrl.abort();
+    const cancelRes = await cancelPromise;
+    expect(cancelRes.cancelled).toBe(true);
+
+    // 3) Another session's fast tool completes immediately without stalling
+    const fastRes = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: {},
+      groupKey: 'sim:g3',
+      turnId: 't-fast',
+      round: 0,
+    });
+    expect(fastRes.status).toBe('ok');
+
+    // 4) slow_tool's audit write started at t=500; advancing writeTimeoutMs (1000ms) puts audit logger in degraded mode and emits 1 warning
+    await clock.advanceBy(1_000);
+    expect(hungLogger.getStats().degraded).toBe(true);
+    expect(errors).toHaveLength(1);
+
+    // Subsequent calls while degraded drop immediately without accumulating queue
+    const fastRes2 = await registry.executeToolCall({
+      name: 'fast_tool',
+      args: {},
+      groupKey: 'sim:g4',
+      turnId: 't-fast-2',
+      round: 0,
+    });
+    expect(fastRes2.status).toBe('ok');
+    expect(hungLogger.getStats().droppedCount).toBe(1);
+    expect(hungLogger.getStats().queueLength).toBe(2); // t-cancel & t-fast queued before timeout; t-fast-2 dropped
+    expect(errors).toHaveLength(1); // still only 1 warning
+
+    // 5) close() returns promptly even though writer never settled
+    await registry.close();
+    expect(hungLogger.getStats().closed).toBe(true);
+  });
+
+  it('I2: bounded queue drops overflow with count and single warning, recovers after slow write settles, handles throwing writer, and close() waits bounded timeout', async () => {
+    // Part A: queue overflow + degraded recovery + throwing writer
+    const clock = new ManualClock(NOW);
+    const errors: Error[] = [];
+    const writtenLines: string[] = [];
+    let firstWrite = Promise.withResolvers<void>();
+    let writeCallCount = 0;
+    let shouldThrow = false;
+
+    const fakeWriter: ToolAuditWriter = {
+      append: async (_filePath, data) => {
+        writeCallCount += 1;
+        if (writeCallCount === 1) {
+          await firstWrite.promise;
+        }
+        if (shouldThrow) {
+          throw new Error('disk write failure');
+        }
+        writtenLines.push(data.toString('utf8').trim());
+      },
+    };
+
+    const logger = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-bounded-audit.jsonl'),
+      clock,
+      writer: fakeWriter,
+      maxQueueSize: 2,
+      writeTimeoutMs: 1_000,
+      closeTimeoutMs: 300,
+      onError: (err) => errors.push(err),
+    });
+
+    const makeRec = (id: string): ToolAuditRecord => ({
+      timestamp: clock.now(),
+      groupKey: 'sim:g1',
+      turnId: id,
+      toolName: 't1',
+      source: { kind: 'builtin', id: 'p1' },
+      argsSummary: {},
+      durationMs: 1,
+      resultBytes: 2,
+      status: 'ok',
+      round: 0,
+    });
+
+    // Entry 1 starts inFlight immediately (in microtask); entries 2 & 3 fill maxQueueSize=2; entries 4 & 5 drop
+    expect(logger.record(makeRec('turn-1'))).toBe(true);
+    await clock.flush();
+    expect(writeCallCount).toBe(1);
+    expect(logger.record(makeRec('turn-2'))).toBe(true);
+    expect(logger.record(makeRec('turn-3'))).toBe(true);
+    expect(logger.record(makeRec('turn-4'))).toBe(false);
+    expect(logger.record(makeRec('turn-5'))).toBe(false);
+
+    expect(logger.getStats().droppedCount).toBe(2);
+    expect(logger.getStats().queueLength).toBe(2);
+    expect(errors).toHaveLength(1); // single overflow warning
+
+    // Hit writeTimeoutMs while turn-1 is still pending -> enters degraded mode; turn-6 drops without queueing
+    await clock.advanceBy(1_000);
+    expect(logger.getStats().degraded).toBe(true);
+    expect(logger.record(makeRec('turn-6'))).toBe(false);
+    expect(logger.getStats().droppedCount).toBe(3);
+    expect(logger.getStats().queueLength).toBe(2);
+    expect(errors).toHaveLength(2); // 1 overflow + 1 degraded timeout
+
+    // Slow write recovers -> turn-1, turn-2, turn-3 all finish writing, degraded becomes false
+    firstWrite.resolve();
+    await clock.flush();
+    expect(logger.getStats().degraded).toBe(false);
+    expect(logger.getStats().writtenCount).toBe(3);
+    expect(writtenLines.map((l) => (JSON.parse(l) as { turnId: string }).turnId)).toEqual([
+      'turn-1',
+      'turn-2',
+      'turn-3',
+    ]);
+
+    // Subsequent throwing write reports error via onError without wedging logger, and next write succeeds
+    shouldThrow = true;
+    expect(logger.record(makeRec('turn-err'))).toBe(true);
+    await clock.flush();
+    expect(errors.some((e) => e.message.includes('disk write failure'))).toBe(true);
+
+    shouldThrow = false;
+    expect(logger.record(makeRec('turn-ok-after-err'))).toBe(true);
+    await logger.flush();
+    expect(logger.getStats().writtenCount).toBe(4);
+    expect(writtenLines.at(-1)).toContain('turn-ok-after-err');
+    await logger.close();
+
+    // Part B: close() called BEFORE writeTimeoutMs while writer hangs forever returns at closeTimeoutMs
+    const clock2 = new ManualClock(NOW);
+    firstWrite = Promise.withResolvers<void>();
+    const logger2 = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-close-bound.jsonl'),
+      clock: clock2,
+      writer: {
+        append: () =>
+          new Promise<void>(() => {
+            // Never resolves
+          }),
+      },
+      writeTimeoutMs: 5_000,
+      closeTimeoutMs: 300,
+    });
+    expect(logger2.record(makeRec('hang-before-close'))).toBe(true);
+    await clock2.flush();
+    let closeDone = false;
+    const closePromise = logger2.close().then(() => {
+      closeDone = true;
+    });
+    await clock2.advanceBy(299);
+    expect(closeDone).toBe(false);
+    await clock2.advanceBy(1);
+    await closePromise;
+    expect(closeDone).toBe(true);
+    expect(clock2.pendingCount).toBe(0);
+  });
+});

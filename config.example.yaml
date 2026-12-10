@@ -360,6 +360,22 @@ stickers:
     # 是否允许发送 GIF 动图表情（默认 true；设为 false 则仅发 PNG/JPEG；WebP 一律不发）
     allowGif: true
 
+tools:
+  # 多轮工具调用总开关（默认 false 关闭；仅 tools 协议模式支持）
+  enabled: false
+  # 每回合最多允许的信息类工具轮次（默认 2，之后强制进入终端回复/沉默轮）
+  maxRounds: 2
+  # 每轮最多允许调用的信息类工具次数（默认 2）
+  maxCallsPerRound: 2
+  # 主动插话回合（未被 @ 或引用）是否开放信息类工具（默认 false；仅被点名/引用开放）
+  allowOnProactive: false
+  # 全局每日工具调用次数上限（默认 200）
+  dailyMaxCalls: 200
+  # 单工具执行限额（仅可收紧，不能超过默认上限：超时 8000ms、结果 4096 字节、每分钟 6 次）
+  timeoutMs: 8000
+  maxResultBytes: 4096
+  maxCallsPerMinute: 6
+
 # 可选环境变量覆盖（统一使用 IR1S_ 前缀）：
 #   IR1S_CONFIG                          指定配置文件路径
 #   IR1S_ADAPTER                         覆盖 adapter (sim | qqbot)
@@ -430,3 +446,4 @@ stickers:
 #   IR1S_STICKERS_SEND_ENABLED           覆盖 stickers.send.enabled (true | false)
 #   IR1S_STICKERS_SEND_COOLDOWN_MS       覆盖 stickers.send.cooldownMs
 #   IR1S_STICKERS_SEND_ALLOW_GIF         覆盖 stickers.send.allowGif (true | false)
+#   IR1S_TOOLS_ENABLED                   覆盖 tools.enabled (true | false)

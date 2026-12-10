@@ -14,6 +14,7 @@ import {
 import type { LlmClient } from '../llm/index.js';
 import type { SelectedSticker, StickerSelector, SupportedImageMime } from '../media/index.js';
 import { STICKER_EMOTION_VOCABULARY, type StickerEmotion, type Store } from '../store/index.js';
+import type { ToolRegistry } from '../tools/index.js';
 import type {
   AdapterCapabilities,
   AdapterEvent,
@@ -59,6 +60,7 @@ export type SessionLogKind =
   | 'state_changed'
   | 'gate_decision'
   | 'turn_started'
+  | 'tool_call'
   | 'responder_result'
   | 'replan_triggered'
   | 'plan_invalidated'
@@ -2513,6 +2515,7 @@ export class GroupSession {
           : {}),
         messages: recentMessages,
         triggerMessage: turn.triggerMessage,
+        turnId: `${turn.turnId}:v${turn.planVersion}`,
         isDirectMention: turn.isDirectMention,
         ...(atPermissions.allowedAtUserIds !== undefined
           ? { allowedAtUserIds: atPermissions.allowedAtUserIds }
@@ -2523,6 +2526,25 @@ export class GroupSession {
         ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
         ...(resolveMediaDescription !== undefined ? { resolveMediaDescription } : {}),
         signal: modelController.signal,
+        onToolCall: (record) => {
+          this.emitLog({
+            kind: 'tool_call',
+            detail: `${record.toolName} status=${record.status} (${record.durationMs}ms, ${record.resultBytes}B)`,
+            turnId: capturedTurnId,
+            planVersion: capturedVersion,
+            data: {
+              kind: 'tool_call',
+              toolName: record.toolName,
+              source: record.source,
+              argsSummary: record.argsSummary,
+              durationMs: record.durationMs,
+              resultBytes: record.resultBytes,
+              status: record.status,
+              round: record.round,
+              turnId: record.turnId,
+            },
+          });
+        },
       });
     })()
       .then((result) =>
@@ -2631,6 +2653,11 @@ export class GroupSession {
           ? { degradeAction: result.degradeDecision.type }
           : {}),
         ...(result.diagnostic !== undefined ? { diagnostic: result.diagnostic } : {}),
+        ...(result.ignoredInfoToolCalls !== undefined
+          ? { ignoredInfoToolCalls: result.ignoredInfoToolCalls }
+          : {}),
+        ...(result.toolRounds !== undefined ? { toolRounds: result.toolRounds } : {}),
+        ...(result.toolCalls !== undefined ? { toolCalls: result.toolCalls } : {}),
       },
     });
 
@@ -2650,6 +2677,19 @@ export class GroupSession {
     ) {
       await this.completeAndClearTurn(turn, result.outcome);
       return;
+    }
+
+    if (result.ignoredInfoToolCalls !== undefined && result.ignoredInfoToolCalls > 0) {
+      this.emitLog({
+        kind: 'warning',
+        detail: `Ignored ${result.ignoredInfoToolCalls} info tool call(s) alongside terminal action`,
+        turnId,
+        planVersion,
+        data: {
+          reason: 'tool_call_ignored_with_terminal',
+          ignoredInfoToolCalls: result.ignoredInfoToolCalls,
+        },
+      });
     }
 
     if (result.diagnostic !== undefined) {
@@ -4976,6 +5016,7 @@ export function createGroupSessionManagerFromConfig(params: {
   budgetLedger: BudgetLedger;
   persona?: Persona;
   stickerSelector?: StickerSelector;
+  toolRegistry?: ToolRegistry;
   clock?: SimClock;
   random?: GateRandomSource;
   onLog?: (entry: SessionLogEntry) => void;
@@ -4994,6 +5035,7 @@ export function createGroupSessionManagerFromConfig(params: {
     llmClient: params.llmClient,
     budgetLedger: params.budgetLedger,
     clock,
+    ...(params.toolRegistry !== undefined ? { toolRegistry: params.toolRegistry } : {}),
     ...(params.persona !== undefined ? { persona: params.persona } : {}),
   });
   const sendScheduler = new SendScheduler({

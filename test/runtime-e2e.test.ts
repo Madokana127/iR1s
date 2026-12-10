@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -15,6 +15,7 @@ import {
   createDefaultBehaviorConfig,
   createDefaultBudgetConfig,
   createDefaultHumanizeConfig,
+  createDefaultToolsConfig,
   loadConfig,
   type AppConfig,
 } from '../src/config/index.js';
@@ -32,6 +33,12 @@ import {
 } from '../src/llm/index.js';
 import { BotRuntime } from '../src/runtime/index.js';
 import { SqliteStore } from '../src/store/index.js';
+import {
+  ToolAuditLogger,
+  ToolRegistry,
+  createDemoBuiltinToolProvider,
+  type ToolOutput,
+} from '../src/tools/index.js';
 
 const BASE_TIME = 1_765_000_000_000;
 
@@ -1815,6 +1822,358 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
       expect(logs.some((l) => l.includes('warning detail leaking'))).toBe(true);
     } finally {
       temp.cleanup();
+    }
+  });
+});
+
+describe('M4-1 runtime & gate tool integration', () => {
+  it('gate rejection never triggers tools or LLM; active turn executes demo_echo, logs kind=tool_call, writes <dataDir>/tool-audit.jsonl, and enforces turnTimeoutMs', async () => {
+    const temp = createTempDir();
+    const clock = new ManualClock(BASE_TIME);
+    const sessionLogs: SessionLogEntry[] = [];
+    const runtimeLogs: string[] = [];
+    let resolveResponderDone: (() => void) | null = null;
+    const responderDonePromise = new Promise<void>((resolve) => {
+      resolveResponderDone = resolve;
+    });
+
+    try {
+      let llmCalls = 0;
+      const adapter = new SimAdapter({
+        groupId: 'g-tools-e2e',
+        botNickname: DEFAULT_PERSONA.name,
+        clock,
+        enableStdin: false,
+        output: () => undefined,
+      });
+
+      const demoToolsCfg = {
+        enabled: true,
+        maxRounds: 2,
+        maxCallsPerRound: 2,
+        allowOnProactive: false,
+        dailyMaxCalls: 200,
+        timeoutMs: 8000,
+        maxResultBytes: 4096,
+        maxCallsPerMinute: 6,
+      };
+      const cfg = buildTestConfig(temp.dir, {
+        groups: { allowlist: ['g-tools-e2e'] },
+        logging: { level: 'info', format: 'json', timestamp: 'time' },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          activity: 'quiet',
+          mentionDebounceMs: 0,
+          turnTimeoutMs: 5_000,
+          tiers: {
+            quiet: {
+              allowNonMention: false,
+              baseProbability: 0,
+              debounceMs: 500,
+              maxCoalesceMs: 1000,
+            },
+            normal: {
+              allowNonMention: true,
+              baseProbability: 1,
+              debounceMs: 500,
+              maxCoalesceMs: 1000,
+            },
+            lively: {
+              allowNonMention: true,
+              baseProbability: 1,
+              debounceMs: 500,
+              maxCoalesceMs: 1000,
+            },
+          },
+        },
+        tools: demoToolsCfg,
+      });
+
+      const demoAuditLogger = new ToolAuditLogger({
+        filePath: path.join(temp.dir, 'tool-audit.jsonl'),
+        clock,
+        secrets: [cfg.llm.providers[0]!.apiKey],
+      });
+      const demoToolRegistry = new ToolRegistry({
+        config: demoToolsCfg,
+        clock,
+        secrets: [cfg.llm.providers[0]!.apiKey],
+        auditLogger: demoAuditLogger,
+      });
+      demoToolRegistry.registerProvider(createDemoBuiltinToolProvider());
+
+      const rt = await BotRuntime.create({
+        config: cfg,
+        adapter,
+        toolRegistry: demoToolRegistry,
+        llmClient: new FakeLlmClient(() => {
+          llmCalls += 1;
+          if (llmCalls === 1) {
+            return {
+              text: '',
+              toolCalls: [
+                {
+                  id: 'tc-echo',
+                  name: 'demo_echo',
+                  arguments: { text: `秘钥不能漏 sk-runtime-secret-must-not-leak` },
+                },
+              ],
+              stopReason: 'tool_use',
+              usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+            };
+          }
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: 'tc-reply',
+                name: 'send_messages',
+                arguments: { messages: [{ text: '演示工具回显完成啦' }] },
+              },
+            ],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 120, outputTokens: 25, totalTokens: 145 },
+          };
+        }),
+        clock,
+        logWriter: (line) => runtimeLogs.push(line),
+        onSessionLog: (entry) => {
+          sessionLogs.push(entry);
+          if (entry.kind === 'responder_result') {
+            resolveResponderDone?.();
+          }
+        },
+      });
+
+      await rt.start();
+
+      // 1) Non-mention rejected by zero-cost gate (quiet tier allowNonMention=false) -> 0 LLM calls, 0 tool calls
+      await adapter.pushInputLine('[uid:u-1] Alice: 普通闲聊不点名');
+      await clock.advanceBy(2_000);
+      await rt.flushEvents();
+      expect(llmCalls).toBe(0);
+      expect(sessionLogs.some((e) => e.kind === 'tool_call')).toBe(false);
+
+      // 2) Direct mention runs multi-round tool loop -> demo_echo -> send_messages
+      await adapter.pushInputLine(`[uid:u-1] Alice: @${DEFAULT_PERSONA.name} 演示一下工具`);
+      await responderDonePromise;
+      await rt.flushEvents();
+      await clock.advanceBy(300);
+      await rt.flushEvents();
+      await rt.waitForSessionsIdle();
+      await rt.stop();
+
+      expect(llmCalls).toBe(2);
+      const toolCallLogs = sessionLogs.filter((e) => e.kind === 'tool_call');
+      expect(toolCallLogs).toHaveLength(1);
+      expect(toolCallLogs[0]?.data).toMatchObject({
+        kind: 'tool_call',
+        toolName: 'demo_echo',
+        status: 'ok',
+      });
+      expect(runtimeLogs.some((l) => l.includes('tool_call') && l.includes('demo_echo'))).toBe(
+        true,
+      );
+      for (const l of runtimeLogs) {
+        expect(l).not.toContain('sk-runtime-secret-must-not-leak');
+      }
+
+      const auditPath = path.join(temp.dir, 'tool-audit.jsonl');
+      const auditContent = readFileSync(auditPath, 'utf8');
+      const auditRow = JSON.parse(auditContent.trim()) as Record<string, unknown>;
+      expect(auditRow).toMatchObject({
+        toolName: 'demo_echo',
+        status: 'ok',
+        round: 0,
+        source: { kind: 'builtin', id: 'builtin-demo' },
+      });
+      expect(auditContent).not.toContain('sk-runtime-secret-must-not-leak');
+      expect(auditContent).not.toContain('秘钥不能漏');
+      expect(auditContent).not.toContain('[demo_echo]');
+    } finally {
+      temp.cleanup();
+    }
+
+    // 3) json mode startup warning & zero tool calls + turnTimeoutMs cancels hanging tool execution
+    const tempJson = createTempDir();
+    try {
+      const clockJson = new ManualClock(BASE_TIME);
+      const jsonLogs: string[] = [];
+      const jsonCfg = buildTestConfig(tempJson.dir, {
+        groups: { allowlist: ['g-json'] },
+        logging: { level: 'info', format: 'pretty', timestamp: 'time' },
+        llm: {
+          ...createAppConfigWithDefaults({
+            llm: {
+              providers: [
+                {
+                  name: 'fake-json',
+                  kind: 'openai',
+                  baseUrl: 'https://api.example.com/v1',
+                  apiKey: 'sk-json-mode-secret',
+                  apiKeySource: 'config',
+                  protocolMode: 'json',
+                },
+              ],
+              slots: {
+                chat: { provider: 'fake-json', model: 'm1', protocolMode: 'json' },
+                vision: { provider: 'fake-json', model: 'm1' },
+              },
+            },
+          }).llm,
+        },
+        tools: { ...createDefaultToolsConfig(), enabled: true },
+      });
+      const jsonRt = await BotRuntime.create({
+        config: jsonCfg,
+        simEnableStdin: false,
+        simOutput: () => undefined,
+        llmClient: new FakeLlmClient(() => ({
+          text: '{"action":"stay_silent","reason":"json"}',
+          toolCalls: [],
+          stopReason: 'stop',
+        })),
+        clock: clockJson,
+        logWriter: (l) => jsonLogs.push(l),
+      });
+      await jsonRt.start();
+      await jsonRt.stop();
+      expect(jsonLogs.some((l) => l.includes('json') && l.includes('不开放'))).toBe(true);
+      // 4) turnTimeoutMs cancels hanging tool execution end-to-end in BotRuntime
+    } finally {
+      tempJson.cleanup();
+    }
+
+    // 3b) Item B: BotRuntime with tools.enabled=true and NO injected toolRegistry exposes 0 tools (no demo_echo auto-registration)
+    const tempNoDemo = createTempDir();
+    try {
+      const clockNoDemo = new ManualClock(BASE_TIME);
+      const seenReqTools: Array<string[] | undefined> = [];
+      const noDemoAdapter = new SimAdapter({
+        groupId: 'g-no-demo',
+        botNickname: DEFAULT_PERSONA.name,
+        clock: clockNoDemo,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const noDemoCfg = buildTestConfig(tempNoDemo.dir, {
+        groups: { allowlist: ['g-no-demo'] },
+        behavior: { ...createDefaultBehaviorConfig(), mentionDebounceMs: 0, cooldownMs: 0 },
+        tools: { ...createDefaultToolsConfig(), enabled: true },
+      });
+      const noDemoRt = await BotRuntime.create({
+        config: noDemoCfg,
+        adapter: noDemoAdapter,
+        llmClient: new FakeLlmClient((req) => {
+          seenReqTools.push(req.tools?.map((t) => t.name));
+          return {
+            text: '',
+            toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
+            stopReason: 'tool_use',
+          };
+        }),
+        clock: clockNoDemo,
+        logWriter: () => undefined,
+      });
+      expect(noDemoRt.toolRegistry.listTools({ includeDisabled: true })).toEqual([]);
+      await noDemoRt.start();
+      try {
+        await noDemoAdapter.pushInputLine(`[uid:u-1] Alice: @${DEFAULT_PERSONA.name} 在吗`);
+        await noDemoRt.flushEvents();
+        await clockNoDemo.advanceBy(100);
+        await noDemoRt.flushEvents();
+        expect(seenReqTools).toHaveLength(1);
+        expect(seenReqTools[0]).toEqual(['send_messages', 'stay_silent']);
+      } finally {
+        await noDemoRt.stop();
+      }
+    } finally {
+      tempNoDemo.cleanup();
+    }
+
+    // 4) turnTimeoutMs cancels hanging tool execution end-to-end in BotRuntime
+    const tempTimeout = createTempDir();
+    try {
+      const clockTimeout = new ManualClock(BASE_TIME);
+      const timeoutSessionLogs: SessionLogEntry[] = [];
+      let toolAbortSignal: AbortSignal | undefined;
+      const timeoutToolsCfg = {
+        ...createDefaultToolsConfig(),
+        enabled: true,
+        timeoutMs: 8_000,
+      };
+      const hangRegistry = new ToolRegistry({ config: timeoutToolsCfg, clock: clockTimeout });
+      hangRegistry.registerProvider({
+        id: 'rt-hang-prov',
+        listTools: () => [
+          {
+            name: 'rt_hang_tool',
+            description: 'hangs forever',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 8_000, maxResultBytes: 512, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'rt-hang-prov' },
+          },
+        ],
+        call: (_name, _args, ctx) => {
+          toolAbortSignal = ctx.signal;
+          return new Promise<ToolOutput>(() => {
+            // Never resolves; must be cancelled by turnTimeoutMs
+          });
+        },
+        close: () => Promise.resolve(),
+      });
+      const timeoutAdapter = new SimAdapter({
+        groupId: 'g-tools-timeout',
+        botNickname: DEFAULT_PERSONA.name,
+        clock: clockTimeout,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const timeoutCfg = buildTestConfig(tempTimeout.dir, {
+        groups: { allowlist: ['g-tools-timeout'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+          turnTimeoutMs: 1_200,
+        },
+        tools: timeoutToolsCfg,
+      });
+      const timeoutRt = await BotRuntime.create({
+        config: timeoutCfg,
+        adapter: timeoutAdapter,
+        llmClient: new FakeLlmClient(() => ({
+          text: '',
+          toolCalls: [{ id: 'c_hang', name: 'rt_hang_tool', arguments: {} }],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 60, outputTokens: 15, totalTokens: 75 },
+        })),
+        toolRegistry: hangRegistry,
+        clock: clockTimeout,
+        logWriter: () => undefined,
+        onSessionLog: (entry) => timeoutSessionLogs.push(entry),
+      });
+      await timeoutRt.start();
+      try {
+        await timeoutAdapter.pushInputLine(`[uid:u-1] Alice: @${DEFAULT_PERSONA.name} 测试超时`);
+        await timeoutRt.flushEvents();
+        await clockTimeout.flush();
+        expect(toolAbortSignal?.aborted).toBe(false);
+
+        await clockTimeout.advanceBy(1_300);
+        await timeoutRt.flushEvents();
+        expect(toolAbortSignal?.aborted).toBe(true);
+        expect(
+          timeoutSessionLogs.some(
+            (l) => l.kind === 'turn_finished' && l.data?.['reason'] === 'turn_timeout',
+          ),
+        ).toBe(true);
+        expect((await timeoutRt.budgetLedger.getDaySummary()).globalReservedTokens).toBe(0);
+      } finally {
+        await timeoutRt.stop();
+      }
+    } finally {
+      tempTimeout.cleanup();
     }
   });
 });

@@ -1512,4 +1512,115 @@ qqbot:
       temp.cleanup();
     }
   });
+
+  it('m4-1: checks tools section in doctor (disabled one-liner, enabled count/limits, and json mode hint)', async () => {
+    const temp = createTempDir();
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('ok');
+    });
+
+    try {
+      const dataDir = path.join(temp.dir, 'data');
+
+      // 1) Disabled (default): concise one-liner
+      const offCfg = path.join(temp.dir, 'tools-off.yaml');
+      writeFileSync(
+        offCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-tools-off
+  slots:
+    chat: { provider: local-mock, model: m1 }
+    vision: { provider: local-mock, model: m1 }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+`,
+        'utf8',
+      );
+      const offReport = await runDoctor({ configPath: offCfg, probeTimeoutMs: 1000 });
+      const offText = formatFullDoctorReport(offReport);
+      expect(offReport.ok).toBe(true);
+      expect(offText).toContain('工具调用 (tools): 未启用');
+
+      // 2) Enabled in tools mode: shows registered tool count & limits
+      const onCfg = path.join(temp.dir, 'tools-on.yaml');
+      writeFileSync(
+        onCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-tools-on
+  slots:
+    chat: { provider: local-mock, model: m1, protocolMode: tools }
+    vision: { provider: local-mock, model: m1 }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+tools:
+  enabled: true
+  maxRounds: 2
+  maxCallsPerRound: 2
+  dailyMaxCalls: 100
+`,
+        'utf8',
+      );
+      const onReport = await runDoctor({ configPath: onCfg, probeTimeoutMs: 1000 });
+      const onText = formatFullDoctorReport(onReport);
+      expect(onReport.ok).toBe(true);
+      expect(onReport.tools?.registeredToolsCount).toBe(0);
+      expect(onReport.tools?.warnings).toContain('尚无可用工具');
+      expect(onText).toContain('工具调用 (tools): 已启用');
+      expect(onText).toContain('已注册工具 0 个');
+      expect(onText).toContain('尚无可用工具');
+      expect(onText).toContain('每日上限=100');
+      expect(onText).not.toContain('不开放信息类工具');
+
+      // 3) Enabled in json mode: warns that phase 1 does not expose info tools in json mode
+      const jsonCfg = path.join(temp.dir, 'tools-json.yaml');
+      writeFileSync(
+        jsonCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-tools-json
+  slots:
+    chat: { provider: local-mock, model: m1, protocolMode: json }
+    vision: { provider: local-mock, model: m1 }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+tools:
+  enabled: true
+`,
+        'utf8',
+      );
+      const jsonReport = await runDoctor({ configPath: jsonCfg, probeTimeoutMs: 1000 });
+      const jsonText = formatFullDoctorReport(jsonReport);
+      expect(jsonReport.ok).toBe(true);
+      expect(jsonText).toContain('工具调用 (tools): 已启用');
+      expect(jsonText).toContain('json');
+      expect(jsonText).toContain('不开放');
+    } finally {
+      await server.close();
+      temp.cleanup();
+    }
+  });
 });
