@@ -301,6 +301,20 @@ export interface RefundDailySendSlotParams {
   readonly count?: number;
 }
 
+export interface ExtensionApprovalRecord {
+  readonly extensionId: string;
+  readonly manifestHash: string;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly approvedAt: number;
+}
+
+export interface RecordExtensionApprovalParams {
+  readonly extensionId: string;
+  readonly manifestHash: string;
+  /** Unix epoch timestamp in milliseconds (defaults to current time). */
+  readonly approvedAt?: number;
+}
+
 export interface Store {
   /** Idempotently inserts a chat message keyed by (platform, groupId, messageId). */
   insertMessage(message: ChatMessage): Promise<InsertMessageResult>;
@@ -419,6 +433,21 @@ export interface Store {
 
   /** Decrements `sent_count` for `dayKey` (used only when an unreached local dry-run is refunded). */
   refundDailySendSlot?(params: RefundDailySendSlotParams): Promise<void>;
+
+  /** Idempotently records user approval for `(extensionId, manifestHash)`. */
+  recordExtensionApproval?(params: RecordExtensionApprovalParams): Promise<ExtensionApprovalRecord>;
+
+  /** Fetches a single extension approval record by `(extensionId, manifestHash)`, or null if absent. */
+  getExtensionApproval?(
+    extensionId: string,
+    manifestHash: string,
+  ): Promise<ExtensionApprovalRecord | null>;
+
+  /** Lists extension approval records, optionally filtered by `extensionId`. */
+  listExtensionApprovals?(extensionId?: string): Promise<readonly ExtensionApprovalRecord[]>;
+
+  /** Revokes all approval records for `extensionId` and returns the number of rows removed. */
+  revokeExtensionApprovals?(extensionId: string): Promise<number>;
 
   /** Closes underlying storage resources. */
   close(): Promise<void>;

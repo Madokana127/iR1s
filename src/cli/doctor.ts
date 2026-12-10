@@ -1,8 +1,7 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { deflateSync } from 'node:zlib';
-import { parse as parseYaml } from 'yaml';
 import {
   ALLOWED_QQBOT_READONLY_HTTP_CALLS,
   DEFAULT_QQBOT_API_BASE_URL,
@@ -42,6 +41,16 @@ import { trimContextHistory } from '../core/budget.js';
 import { buildSystemPrompt, loadPersona } from '../core/persona.js';
 import { RESPONDER_TOOLS } from '../core/responder.js';
 import {
+  formatExtensionStatusLabel,
+  loadExtensionManifest,
+  loadExtensionsYaml,
+  resolveAdapterPlatform,
+  resolveExtensions,
+  sanitizeExtensionOutputText,
+  type BuiltinExtensionsTable,
+  type ExtensionStatus,
+} from '../extensions/index.js';
+import {
   LlmError,
   createLlmClientForSlot,
   resolveSlotProtocolMode,
@@ -49,6 +58,7 @@ import {
   type LlmClient,
   type LlmStopReason,
 } from '../llm/index.js';
+import { readExtensionApprovalsReadOnly, toExtensionApprovalsListFn } from '../store/index.js';
 import { ToolRegistry } from '../tools/index.js';
 import {
   buildVisionPrompt,
@@ -87,10 +97,18 @@ export interface DoctorConfigCheckResult {
   issues: readonly ConfigIssue[];
 }
 
+export interface DoctorBotExtensionStatus {
+  readonly id: string;
+  readonly status: ExtensionStatus | 'approvals_unreadable';
+  readonly active: boolean;
+  readonly reason?: string;
+}
+
 export interface DoctorBotCheckResult {
   ok: boolean;
   botDir: string;
   extensionsPath: string | null;
+  extensions?: readonly DoctorBotExtensionStatus[];
   warnings: readonly string[];
   error: string | null;
 }
@@ -274,6 +292,8 @@ export interface RunDoctorOptions extends CheckEnvironmentOptions {
   qqbotUnsafeApiBaseUrlForTests?: string;
   /** @internal Test-only fetch implementation for qqbot --online token check. */
   qqbotFetchFn?: QqbotFetchFn;
+  /** @internal Test-only injectable built-in extension definitions for bot doctor checks. */
+  builtins?: BuiltinExtensionsTable;
 }
 
 const PNG_CRC32_TABLE: readonly number[] = (() => {
@@ -1037,6 +1057,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     const botDirPath = loadedBotDir ?? fallbackBotDir ?? options.botDir;
     const warnings: string[] = [];
     let botError: string | null = null;
+    let botExtensions: DoctorBotExtensionStatus[] | undefined;
     const extCandidate = loadedExtensionsPath ?? pathImpl.join(botDirPath, 'extensions.yaml');
     let extResolved: string | null = existsSync(extCandidate) ? extCandidate : null;
 
@@ -1046,18 +1067,113 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     } else if (extResolved === null) {
       warnings.push('缺少 extensions.yaml 占位文件');
     } else {
-      try {
-        const extRaw = await readFile(extResolved, 'utf8');
-        const extParsed: unknown = parseYaml(extRaw);
-        if (
-          extParsed !== null &&
-          extParsed !== undefined &&
-          (typeof extParsed !== 'object' || Array.isArray(extParsed))
-        ) {
-          botError = `extensions.yaml 根节点必须是对象或留空 (${extResolved})`;
+      const yamlRes = await loadExtensionsYaml(extResolved, {
+        botDir: botDirPath,
+        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        platform,
+        ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      });
+      if (yamlRes.fatal !== undefined) {
+        botError = `${sanitizeExtensionOutputText(yamlRes.fatal)} (${extResolved})`;
+      } else {
+        for (const entryErr of yamlRes.errors) {
+          const safeId =
+            entryErr.id !== undefined ? ` (${sanitizeExtensionOutputText(entryErr.id, 32)})` : '';
+          warnings.push(
+            `extensions.yaml 条目 [${entryErr.index}]${safeId} 无效: ${sanitizeExtensionOutputText(entryErr.message, 200)}`,
+          );
         }
-      } catch (error: unknown) {
-        botError = `extensions.yaml 解析失败: ${getErrorMessage(error)}`;
+
+        const dbPath = pathImpl.join(targetDataDir, `${APP_SLUG}.db`);
+        const approvalsRes = await readExtensionApprovalsReadOnly(dbPath);
+        const botPlatform = resolveAdapterPlatform(loadedConfig?.adapter);
+
+        if (!approvalsRes.ok) {
+          warnings.push(
+            `无法读取确认记录 (${sanitizeExtensionOutputText(approvalsRes.reason, 160)})`,
+          );
+          const builtinEntries = yamlRes.entries.filter((entry) => entry.source.kind === 'builtin');
+          const partialResolved = await resolveExtensions({
+            platform: botPlatform,
+            entries: builtinEntries,
+            listApprovals: () => Promise.resolve([]),
+            ...(options.builtins !== undefined ? { builtins: options.builtins } : {}),
+          });
+          const builtinById = new Map(partialResolved.extensions.map((ext) => [ext.id, ext]));
+
+          botExtensions = yamlRes.entries.map((entry) => {
+            const resolvedBuiltin = builtinById.get(entry.id);
+            if (resolvedBuiltin !== undefined) {
+              return {
+                id: sanitizeExtensionOutputText(resolvedBuiltin.id, 32),
+                status: resolvedBuiltin.status,
+                active: resolvedBuiltin.active,
+                ...(resolvedBuiltin.reason !== undefined
+                  ? { reason: sanitizeExtensionOutputText(resolvedBuiltin.reason, 200) }
+                  : {}),
+              };
+            }
+            if (!entry.enabled) {
+              return {
+                id: sanitizeExtensionOutputText(entry.id, 32),
+                status: 'disabled',
+                active: false,
+                reason: '扩展已在配置中禁用',
+              };
+            }
+            return {
+              id: sanitizeExtensionOutputText(entry.id, 32),
+              status: 'approvals_unreadable',
+              active: false,
+              reason: '无法读取确认记录',
+            };
+          });
+        } else {
+          const resolved = await resolveExtensions({
+            platform: botPlatform,
+            entries: yamlRes.entries,
+            listApprovals: toExtensionApprovalsListFn(approvalsRes.approvals),
+            readManifest: (dir, id) => loadExtensionManifest(dir, { expectedId: id, platform }),
+            ...(options.builtins !== undefined ? { builtins: options.builtins } : {}),
+          });
+
+          botExtensions = resolved.extensions.map((ext) => ({
+            id: sanitizeExtensionOutputText(ext.id, 32),
+            status: ext.status,
+            active: ext.active,
+            ...(ext.reason !== undefined
+              ? { reason: sanitizeExtensionOutputText(ext.reason, 200) }
+              : {}),
+          }));
+
+          for (const ext of resolved.extensions) {
+            const safeId = sanitizeExtensionOutputText(ext.id, 32);
+            switch (ext.status) {
+              case 'manifest_error':
+                warnings.push(
+                  `扩展 "${safeId}" 清单无效，将不会加载: ${sanitizeExtensionOutputText(ext.reason ?? '未知错误', 200)}`,
+                );
+                break;
+              case 'unknown_builtin':
+                warnings.push(`扩展 "${safeId}" 是未知的内置扩展，将不会加载`);
+                break;
+              case 'unapproved':
+                warnings.push(
+                  `扩展 "${safeId}" 已启用但尚未确认，在执行 ${APP_SLUG} ext approve ${safeId} 前将不会加载`,
+                );
+                break;
+              case 'hash_changed':
+                warnings.push(
+                  `扩展 "${safeId}" 清单已变更，在重新执行 ${APP_SLUG} ext approve ${safeId} 前将不会加载`,
+                );
+                break;
+              case 'builtin':
+              case 'approved':
+              case 'disabled':
+                break;
+            }
+          }
+        }
       }
     }
 
@@ -1065,6 +1181,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
       ok: botError === null,
       botDir: botDirPath,
       extensionsPath: extResolved,
+      ...(botExtensions !== undefined ? { extensions: botExtensions } : {}),
       warnings,
       error: botError,
     };
@@ -1651,6 +1768,18 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
       );
     } else {
       lines.push(`- Bot 目录 (bot): 失败 (${report.bot.error ?? '未知错误'})${warnSuffix}`);
+    }
+    if (report.bot.extensions !== undefined && report.bot.extensions.length > 0) {
+      for (const ext of report.bot.extensions) {
+        const statusText =
+          ext.status === 'approvals_unreadable'
+            ? '无法读取确认记录'
+            : formatExtensionStatusLabel(ext.status);
+        const reasonPart = ext.reason !== undefined ? ` (${ext.reason})` : '';
+        lines.push(
+          `  * 扩展 ${ext.id}: 状态=${statusText}, active=${ext.active ? '是' : '否'}${reasonPart}`,
+        );
+      }
     }
   }
 

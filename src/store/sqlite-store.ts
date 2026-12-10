@@ -22,6 +22,7 @@ import {
   type BudgetGroupSummary,
   type BudgetUsageSnapshot,
   type EnrichStickerMetadataInput,
+  type ExtensionApprovalRecord,
   type GetGroupStateParams,
   type GetMediaAppearanceStatsOptions,
   type GetMessageMediaParams,
@@ -41,6 +42,7 @@ import {
   type RecallMessageResult,
   type ReconcileStaleBudgetParams,
   type ReconcileStaleBudgetResult,
+  type RecordExtensionApprovalParams,
   type RefundDailySendSlotParams,
   type ReserveBudgetParams,
   type ReserveBudgetResult,
@@ -2224,6 +2226,151 @@ export class SqliteStore implements Store {
           `,
           )
           .run(count, params.timestamp, params.dayKey);
+      }),
+    );
+  }
+
+  recordExtensionApproval(params: RecordExtensionApprovalParams): Promise<ExtensionApprovalRecord> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        if (params.extensionId !== params.extensionId.trim()) {
+          throw new RangeError('extensionId must not have leading or trailing whitespace');
+        }
+        if (params.extensionId.length === 0) {
+          throw new RangeError('extensionId must not be empty');
+        }
+        if (params.manifestHash !== params.manifestHash.trim()) {
+          throw new RangeError('manifestHash must not have leading or trailing whitespace');
+        }
+        if (params.manifestHash.length === 0) {
+          throw new RangeError('manifestHash must not be empty');
+        }
+        const approvedAt = params.approvedAt ?? Date.now();
+        if (!Number.isSafeInteger(approvedAt) || approvedAt < 0) {
+          throw new RangeError(
+            `approvedAt must be a non-negative safe integer, got: ${approvedAt}`,
+          );
+        }
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO extension_approvals (extension_id, manifest_hash, approved_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(extension_id, manifest_hash) DO NOTHING
+          `,
+          )
+          .run(params.extensionId, params.manifestHash, approvedAt);
+
+        const row = this.db
+          .prepare(
+            `
+            SELECT extension_id, manifest_hash, approved_at
+            FROM extension_approvals
+            WHERE extension_id = ? AND manifest_hash = ?
+          `,
+          )
+          .get(params.extensionId, params.manifestHash);
+
+        if (row === undefined) {
+          throw new Error(`Failed to read back extension approval record: ${params.extensionId}`);
+        }
+
+        return {
+          extensionId: requireString(row, 'extension_id'),
+          manifestHash: requireString(row, 'manifest_hash'),
+          approvedAt: requireNumber(row, 'approved_at'),
+        };
+      }),
+    );
+  }
+
+  getExtensionApproval(
+    extensionId: string,
+    manifestHash: string,
+  ): Promise<ExtensionApprovalRecord | null> {
+    return asPromise(() => {
+      this.assertOpen();
+      if (extensionId !== extensionId.trim()) {
+        throw new RangeError('extensionId must not have leading or trailing whitespace');
+      }
+      if (manifestHash !== manifestHash.trim()) {
+        throw new RangeError('manifestHash must not have leading or trailing whitespace');
+      }
+      if (extensionId.length === 0 || manifestHash.length === 0) {
+        return null;
+      }
+      const row = this.db
+        .prepare(
+          `
+          SELECT extension_id, manifest_hash, approved_at
+          FROM extension_approvals
+          WHERE extension_id = ? AND manifest_hash = ?
+        `,
+        )
+        .get(extensionId, manifestHash);
+
+      if (row === undefined) {
+        return null;
+      }
+
+      return {
+        extensionId: requireString(row, 'extension_id'),
+        manifestHash: requireString(row, 'manifest_hash'),
+        approvedAt: requireNumber(row, 'approved_at'),
+      };
+    });
+  }
+
+  listExtensionApprovals(extensionId?: string): Promise<readonly ExtensionApprovalRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      if (extensionId !== undefined && extensionId !== extensionId.trim()) {
+        throw new RangeError('extensionId must not have leading or trailing whitespace');
+      }
+      const rows =
+        extensionId !== undefined
+          ? this.db
+              .prepare(
+                `
+                SELECT extension_id, manifest_hash, approved_at
+                FROM extension_approvals
+                WHERE extension_id = ?
+                ORDER BY approved_at DESC, extension_id ASC, manifest_hash ASC
+              `,
+              )
+              .all(extensionId)
+          : this.db
+              .prepare(
+                `
+                SELECT extension_id, manifest_hash, approved_at
+                FROM extension_approvals
+                ORDER BY approved_at DESC, extension_id ASC, manifest_hash ASC
+              `,
+              )
+              .all();
+
+      return rows.map((row) => ({
+        extensionId: requireString(row, 'extension_id'),
+        manifestHash: requireString(row, 'manifest_hash'),
+        approvedAt: requireNumber(row, 'approved_at'),
+      }));
+    });
+  }
+
+  revokeExtensionApprovals(extensionId: string): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        if (extensionId !== extensionId.trim()) {
+          throw new RangeError('extensionId must not have leading or trailing whitespace');
+        }
+        if (extensionId.length === 0) {
+          return 0;
+        }
+        const res = this.db
+          .prepare('DELETE FROM extension_approvals WHERE extension_id = ?')
+          .run(extensionId);
+        return Number(res.changes);
       }),
     );
   }

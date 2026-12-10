@@ -24,7 +24,22 @@ export {
   type SummarizeToolArgsOptions,
   type TruncateUtf8Result,
 } from './sanitize.js';
-export { validateToolArguments, type ToolSchemaValidationResult } from './schema.js';
+export {
+  MAX_TOOL_PARAMETER_SCHEMA_DEPTH,
+  METADATA_TOOL_SCHEMA_KEYWORDS,
+  STRICT_TOOL_PROPERTY_NAME_PATTERN,
+  SUPPORTED_SCHEMA_KEYWORD_SET,
+  SUPPORTED_SCHEMA_TYPE_SET,
+  SUPPORTED_TOOL_SCHEMA_KEYWORDS,
+  SUPPORTED_TOOL_SCHEMA_TYPES,
+  VALIDATED_TOOL_SCHEMA_KEYWORDS,
+  validateToolArguments,
+  validateToolParametersSchema,
+  type SupportedToolSchemaType,
+  type ToolSchemaValidationResult,
+  type ValidateToolParametersSchemaOptions,
+  type ValidatedToolSchemaKeyword,
+} from './schema.js';
 export {
   RESERVED_TOOL_NAMES,
   TOOL_NAME_PATTERN,

@@ -82,10 +82,10 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 0,
-        currentVersion: 12,
-        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        currentVersion: 13,
+        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
       });
-      expect(readUserVersion(db)).toBe(12);
+      expect(readUserVersion(db)).toBe(13);
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table') ORDER BY name")
@@ -102,6 +102,7 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       expect(tables).toContain('budget_reservations');
       expect(tables).toContain('group_states');
       expect(tables).toContain('daily_send_counts');
+      expect(tables).toContain('extension_approvals');
     } finally {
       db.close();
     }
@@ -122,8 +123,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 12,
-        currentVersion: 12,
+        previousVersion: 13,
+        currentVersion: 13,
         appliedVersions: [],
       });
 
@@ -156,12 +157,12 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       `,
       ).run();
 
-      // Now upgrade from v1 -> latest; versions 2..12 should run and rebuild FTS5 for existing rows
+      // Now upgrade from v1 -> latest; versions 2..13 should run and rebuild FTS5 for existing rows
       const upgradeResult = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgradeResult).toEqual({
         previousVersion: 1,
-        currentVersion: 12,
-        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        currentVersion: 13,
+        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
       });
 
       const ftsHit = db
@@ -208,8 +209,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const upgraded = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgraded).toEqual({
         previousVersion: 2,
-        currentVersion: 12,
-        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        currentVersion: 13,
+        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
       });
       const row = db
         .prepare(
@@ -238,8 +239,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const upgraded = runMigrations(v3Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 3,
-          currentVersion: 12,
-          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12],
+          currentVersion: 13,
+          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         });
 
         const tables = v3Db
@@ -380,13 +381,13 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const olderResult = runMigrations(older, DEFAULT_MIGRATIONS.slice(0, 1));
         expect(newerResult).toEqual({
           previousVersion: 0,
-          currentVersion: 12,
-          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+          currentVersion: 13,
+          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
         });
         expect(olderResult.appliedVersions).toEqual([]);
-        expect(olderResult.currentVersion).toBe(12);
-        expect(readUserVersion(newer)).toBe(12);
-        expect(readUserVersion(older)).toBe(12);
+        expect(olderResult.currentVersion).toBe(13);
+        expect(readUserVersion(newer)).toBe(13);
+        expect(readUserVersion(older)).toBe(13);
       } finally {
         older.close();
         newer.close();
@@ -1514,10 +1515,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res8 = runMigrations(dupDb, DEFAULT_MIGRATIONS);
         expect(res8).toEqual({
           previousVersion: 7,
-          currentVersion: 12,
-          appliedVersions: [8, 9, 10, 11, 12],
+          currentVersion: 13,
+          appliedVersions: [8, 9, 10, 11, 12, 13],
         });
-        expect(readUserVersion(dupDb)).toBe(12);
+        expect(readUserVersion(dupDb)).toBe(13);
         const preserved = dupDb
           .prepare('SELECT sender_is_bot FROM messages WHERE message_id = ?')
           .get('m-dup-1') as { sender_is_bot: number } | undefined;
@@ -1538,8 +1539,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res9 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res9).toEqual({
         previousVersion: 8,
-        currentVersion: 12,
-        appliedVersions: [9, 10, 11, 12],
+        currentVersion: 13,
+        appliedVersions: [9, 10, 11, 12, 13],
       });
       // Idempotent re-run
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
@@ -1625,8 +1626,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res10 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res10).toEqual({
         previousVersion: 9,
-        currentVersion: 12,
-        appliedVersions: [10, 11, 12],
+        currentVersion: 13,
+        appliedVersions: [10, 11, 12, 13],
       });
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
     } finally {
@@ -1836,6 +1837,154 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       });
     } finally {
       await store.close();
+    }
+  });
+
+  it('m4-2: migrates v12 -> v13 idempotently and supports extension_approvals CRUD', async () => {
+    const temp = createTempDbPath();
+    try {
+      mkdirSync(path.dirname(temp.dbPath), { recursive: true });
+      const v12Db = new DatabaseSync(temp.dbPath);
+      try {
+        const res12 = runMigrations(v12Db, DEFAULT_MIGRATIONS.slice(0, 12));
+        expect(res12.currentVersion).toBe(12);
+        v12Db
+          .prepare(
+            `
+          INSERT INTO messages (
+            platform, group_id, message_id, sender_id, sender_name, timestamp,
+            segments_json, text_plain, is_self
+          ) VALUES ('qqbot', 'g-v12', 'm-v12', 'u-v12', '十二号', 1765000003000, '[{"type":"text","text":"v12消息"}]', 'v12消息', 0)
+        `,
+          )
+          .run();
+
+        const res13 = runMigrations(v12Db, DEFAULT_MIGRATIONS);
+        expect(res13).toEqual({
+          previousVersion: 12,
+          currentVersion: 13,
+          appliedVersions: [13],
+        });
+        expect(readUserVersion(v12Db)).toBe(13);
+        expect(runMigrations(v12Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
+      } finally {
+        v12Db.close();
+      }
+
+      const store = await SqliteStore.open({ path: temp.dbPath });
+      try {
+        const existingMsg = await store.getMessage({
+          platform: 'qqbot',
+          groupId: 'g-v12',
+          messageId: 'm-v12',
+        });
+        expect(existingMsg?.sender.nickname).toBe('十二号');
+
+        const hash1 = '1'.repeat(64);
+        const hash2 = '2'.repeat(64);
+        const otherHash = '3'.repeat(64);
+
+        expect(await store.getExtensionApproval('weather', hash1)).toBeNull();
+        expect(await store.listExtensionApprovals()).toEqual([]);
+
+        // Record & idempotency on same (id, hash)
+        const rec1 = await store.recordExtensionApproval({
+          extensionId: 'weather',
+          manifestHash: hash1,
+          approvedAt: 1765000010000,
+        });
+        expect(rec1).toEqual({
+          extensionId: 'weather',
+          manifestHash: hash1,
+          approvedAt: 1765000010000,
+        });
+
+        const rec1Repeat = await store.recordExtensionApproval({
+          extensionId: 'weather',
+          manifestHash: hash1,
+          approvedAt: 1765000099999,
+        });
+        expect(rec1Repeat).toEqual(rec1);
+
+        const rec2 = await store.recordExtensionApproval({
+          extensionId: 'weather',
+          manifestHash: hash2,
+          approvedAt: 1765000020000,
+        });
+        const recOther = await store.recordExtensionApproval({
+          extensionId: 'github-ro',
+          manifestHash: otherHash,
+          approvedAt: 1765000030000,
+        });
+
+        expect(await store.getExtensionApproval('weather', hash1)).toEqual(rec1);
+        expect(await store.getExtensionApproval('weather', hash2)).toEqual(rec2);
+        expect(await store.getExtensionApproval('weather', otherHash)).toBeNull();
+
+        const weatherList = await store.listExtensionApprovals('weather');
+        expect(weatherList).toEqual([rec2, rec1]);
+
+        const allList = await store.listExtensionApprovals();
+        expect(allList).toEqual([recOther, rec2, rec1]);
+
+        // Revoke removes every hash for the extension id and returns removed count
+        expect(await store.revokeExtensionApprovals('weather')).toBe(2);
+        expect(await store.revokeExtensionApprovals('weather')).toBe(0);
+        expect(await store.listExtensionApprovals('weather')).toEqual([]);
+        expect(await store.getExtensionApproval('weather', hash1)).toBeNull();
+        expect(await store.listExtensionApprovals()).toEqual([recOther]);
+
+        // Validation guards
+        await expect(
+          store.recordExtensionApproval({ extensionId: '', manifestHash: hash1, approvedAt: 1 }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          store.recordExtensionApproval({ extensionId: 'a', manifestHash: '', approvedAt: 1 }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          store.recordExtensionApproval({
+            extensionId: 'a',
+            manifestHash: hash1,
+            approvedAt: -1,
+          }),
+        ).rejects.toThrow(RangeError);
+
+        // Untrimmed extensionId / manifestHash must be rejected rather than stored/queried inconsistently
+        await expect(
+          store.recordExtensionApproval({
+            extensionId: ' weather ',
+            manifestHash: hash1,
+            approvedAt: 1,
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          store.recordExtensionApproval({
+            extensionId: 'weather',
+            manifestHash: `${hash1} `,
+            approvedAt: 1,
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(store.getExtensionApproval(' github-ro', otherHash)).rejects.toThrow(
+          RangeError,
+        );
+        await expect(store.getExtensionApproval('github-ro', `${otherHash}\n`)).rejects.toThrow(
+          RangeError,
+        );
+        await expect(store.revokeExtensionApprovals('github-ro ')).rejects.toThrow(RangeError);
+        await expect(store.listExtensionApprovals(' github-ro')).rejects.toThrow(RangeError);
+      } finally {
+        await store.close();
+      }
+
+      await expect(store.getExtensionApproval('github-ro', '3'.repeat(64))).rejects.toThrow(
+        'SqliteStore is already closed',
+      );
+      await expect(store.listExtensionApprovals()).rejects.toThrow('SqliteStore is already closed');
+      await expect(store.revokeExtensionApprovals('github-ro')).rejects.toThrow(
+        'SqliteStore is already closed',
+      );
+    } finally {
+      temp.cleanup();
     }
   });
 });

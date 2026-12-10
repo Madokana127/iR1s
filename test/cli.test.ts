@@ -32,6 +32,8 @@ describe('CLI', () => {
     expect(helpRun.stdout.join('\n')).toContain('用法:');
     expect(helpRun.stdout.join('\n')).toContain('doctor');
     expect(helpRun.stdout.join('\n')).toContain('run');
+    expect(helpRun.stdout.join('\n')).toContain('ext');
+    expect(helpRun.stdout.join('\n')).toContain('--yes');
     expect(helpRun.stdout.join('\n')).toContain('capture');
     expect(helpRun.stdout.join('\n')).toContain('--ws');
     expect(helpRun.stdout.join('\n')).toContain('--llm');
@@ -157,6 +159,14 @@ describe('CLI', () => {
     const badSimFlagOnDoctor = createMemoryIo();
     expect(await runCli(['doctor', '--script', 'a.jsonl'], badSimFlagOnDoctor.io)).toBe(1);
     expect(badSimFlagOnDoctor.stderr.join('\n')).toContain('不支持');
+
+    const yesOnDoctor = createMemoryIo();
+    expect(await runCli(['doctor', '--yes'], yesOnDoctor.io)).toBe(1);
+    expect(yesOnDoctor.stderr.join('\n')).toContain('--yes');
+
+    const yesOnStickers = createMemoryIo();
+    expect(await runCli(['stickers', 'list', '--yes'], yesOnStickers.io)).toBe(1);
+    expect(yesOnStickers.stderr.join('\n')).toContain('仅支持');
 
     const negativeInterval = createMemoryIo();
     expect(await runCli(['sim', '--interval=-5'], negativeInterval.io)).toBe(1);

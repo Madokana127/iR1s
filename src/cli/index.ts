@@ -3,6 +3,7 @@ import { APP_NAME, APP_SLUG } from '../config/index.js';
 import { runCaptureAnonCommand } from './capture-anon.js';
 import { runCaptureCommand } from './capture.js';
 import { formatFullDoctorReport, runDoctor } from './doctor.js';
+import { runExtCommand } from './ext.js';
 import { runInitBotCommand } from './init-bot.js';
 import { readPackageVersion } from './package-meta.js';
 import { runQqbotProbeCommand } from './qqbot-probe.js';
@@ -46,13 +47,15 @@ export function formatHelpText(): string {
     '  capture-anon  对原始抓取 JSONL 文件进行匿名化与泄露自检，输出可入库测试夹具',
     '  qqbot-probe   只读连接官方 QQ Bot 网关，记录全量原始帧并输出事件与字段统计摘要',
     '  stickers      管理本地表情包库：stickers list | stickers remove <哈希前缀>',
+    '  ext           管理独立 bot 扩展配置与确认记录：ext list | show <id> | approve <id> [--yes] | revoke <id>（均需 --bot）',
     '',
     '选项:',
     '  -h, --help            显示帮助信息',
     '  -v, --version         显示版本号',
     '  -c, --config <path>   [doctor | run | sim --llm | stickers] 指定配置文件路径（不能与 --bot 同用）',
-    '      --bot <dir>       [doctor | run | stickers | set-secret] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
+    '      --bot <dir>       [doctor | run | stickers | set-secret | ext] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
     '      --force           [set-secret] 覆盖已存在的密钥文件（非交互管道模式必须显式指定）',
+    '      --yes             [ext approve] 非交互模式下跳过二次确认直接写入扩展确认记录',
     '      --online          [doctor] 允许对 qqbot 执行一次只读 getAppAccessToken 连通性检查（默认不联网）',
     '      --vision          [doctor] 使用程序生成的合成图按分类关/开各调用一次视觉槽位，输出截断与解析诊断',
     '      --show-output     [doctor --vision] 额外打印合成图视觉探测的模型原始输出',
@@ -137,6 +140,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     duration?: string;
     'list-groups'?: boolean;
     force?: boolean;
+    yes?: boolean;
   };
   let positionals: string[];
 
@@ -177,6 +181,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         duration: { type: 'string' },
         'list-groups': { type: 'boolean' },
         force: { type: 'boolean' },
+        yes: { type: 'boolean' },
       },
       allowPositionals: true,
       strict: true,
@@ -265,11 +270,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.verbose === true ||
       values['show-content'] === true ||
       values.force === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
       io.stderr(
-        'doctor 子命令不支持 --script / --interval / --group / --bot-name / --adapter / --llm / --verbose / --show-content / --force / capture / qqbot-probe 相关选项',
+        'doctor 子命令不支持 --script / --interval / --group / --bot-name / --adapter / --llm / --verbose / --show-content / --force / --yes / capture / qqbot-probe 相关选项',
       );
       return 1;
     }
@@ -305,11 +311,12 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values['bot-name'] !== undefined ||
       values.llm === true ||
       values.force === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
       io.stderr(
-        'run 子命令不支持 --online / --script / --interval / --bot-name / --llm / --force / capture / qqbot-probe 相关选项',
+        'run 子命令不支持 --online / --script / --interval / --bot-name / --llm / --force / --yes / capture / qqbot-probe 相关选项',
       );
       return 1;
     }
@@ -352,6 +359,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.verbose === true ||
       values['show-content'] === true ||
       values.force === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
@@ -384,6 +392,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.llm === true ||
       values.verbose === true ||
       values['show-content'] === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
@@ -418,10 +427,13 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.vision === true ||
       values['show-output'] === true ||
       values.force === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
-      io.stderr('sim 子命令不支持 --adapter / --bot / capture / qqbot-probe 相关选项');
+      io.stderr(
+        'sim 子命令不支持 --adapter / --bot / --force / --yes / capture / qqbot-probe 相关选项',
+      );
       return 1;
     }
 
@@ -495,6 +507,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.verbose === true ||
       values['show-content'] === true ||
       values.force === true ||
+      values.yes === true ||
       values['keep-map'] !== undefined ||
       values['skip-bad-lines'] === true ||
       (values['allow-numeric-key'] !== undefined && values['allow-numeric-key'].length > 0) ||
@@ -579,6 +592,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values['max-total-bytes'] !== undefined ||
       values['max-frame-bytes'] !== undefined ||
       values.force === true ||
+      values.yes === true ||
       hasProbeFlags
     ) {
       io.stderr(
@@ -635,6 +649,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values['keep-map'] !== undefined ||
       values['skip-bad-lines'] === true ||
       values.force === true ||
+      values.yes === true ||
       (values['allow-numeric-key'] !== undefined && values['allow-numeric-key'].length > 0)
     ) {
       io.stderr(
@@ -683,6 +698,7 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       values.verbose === true ||
       values['show-content'] === true ||
       values.force === true ||
+      values.yes === true ||
       hasCaptureFlags ||
       hasProbeFlags
     ) {
@@ -721,6 +737,109 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     }
 
     io.stderr('用法: ir1s stickers <list | remove <哈希前缀>>');
+    return 1;
+  }
+
+  if (command === 'ext') {
+    if (
+      values.config !== undefined ||
+      values.online === true ||
+      values.vision === true ||
+      values['show-output'] === true ||
+      values.adapter !== undefined ||
+      values.script !== undefined ||
+      values.interval !== undefined ||
+      values.group !== undefined ||
+      values['bot-name'] !== undefined ||
+      values.llm === true ||
+      values.verbose === true ||
+      values['show-content'] === true ||
+      values.force === true ||
+      hasCaptureFlags ||
+      hasProbeFlags
+    ) {
+      io.stderr('ext 子命令仅支持 --bot（以及 approve 时的 --yes）选项');
+      return 1;
+    }
+
+    const [subcommand, ...subRest] = rest;
+    if (subcommand === 'list') {
+      if (values.yes === true) {
+        io.stderr('ext list 不支持 --yes 选项');
+        return 1;
+      }
+      if (subRest.length > 0) {
+        io.stderr(`ext list 不接受多余参数: ${subRest.join(' ')}`);
+        return 1;
+      }
+      return await runExtCommand({
+        action: 'list',
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    if (subcommand === 'show') {
+      if (values.yes === true) {
+        io.stderr('ext show 不支持 --yes 选项');
+        return 1;
+      }
+      if (subRest.length !== 1 || subRest[0] === undefined || subRest[0].trim().length === 0) {
+        io.stderr(`用法: ${APP_SLUG} ext show <id> --bot <目录>`);
+        return 1;
+      }
+      return await runExtCommand({
+        action: 'show',
+        id: subRest[0],
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    if (subcommand === 'approve') {
+      if (subRest.length !== 1 || subRest[0] === undefined || subRest[0].trim().length === 0) {
+        io.stderr(`用法: ${APP_SLUG} ext approve <id> --bot <目录> [--yes]`);
+        return 1;
+      }
+      return await runExtCommand({
+        action: 'approve',
+        id: subRest[0],
+        ...(values.yes === true ? { yes: true } : {}),
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        ...(io.stdin !== undefined ? { input: io.stdin } : {}),
+        ...(io.promptWrite !== undefined
+          ? { promptWrite: io.promptWrite }
+          : io === DEFAULT_IO
+            ? { promptWrite: (chunk: string) => process.stdout.write(chunk) }
+            : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    if (subcommand === 'revoke') {
+      if (values.yes === true) {
+        io.stderr('ext revoke 不支持 --yes 选项');
+        return 1;
+      }
+      if (subRest.length !== 1 || subRest[0] === undefined || subRest[0].trim().length === 0) {
+        io.stderr(`用法: ${APP_SLUG} ext revoke <id> --bot <目录>`);
+        return 1;
+      }
+      return await runExtCommand({
+        action: 'revoke',
+        id: subRest[0],
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    io.stderr(
+      `用法: ${APP_SLUG} ext <list | show <id> | approve <id> [--yes] | revoke <id>> --bot <目录>`,
+    );
     return 1;
   }
 

@@ -280,6 +280,23 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 13,
+    name: 'create_extension_approvals',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS extension_approvals (
+          extension_id TEXT NOT NULL,
+          manifest_hash TEXT NOT NULL,
+          approved_at INTEGER NOT NULL,
+          PRIMARY KEY (extension_id, manifest_hash)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_extension_approvals_id_time
+          ON extension_approvals(extension_id, approved_at DESC, manifest_hash ASC);
+      `);
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

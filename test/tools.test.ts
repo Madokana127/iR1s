@@ -5,13 +5,19 @@ import { describe, expect, it } from 'vitest';
 import { ManualClock } from '../src/adapters/sim/clock.js';
 import { APP_SLUG, createDefaultToolsConfig } from '../src/config/index.js';
 import {
+  METADATA_TOOL_SCHEMA_KEYWORDS,
+  SUPPORTED_TOOL_SCHEMA_KEYWORDS,
+  SUPPORTED_TOOL_SCHEMA_TYPES,
   ToolAuditLogger,
   ToolRegistry,
+  VALIDATED_TOOL_SCHEMA_KEYWORDS,
   createDemoBuiltinToolProvider,
   sanitizeToolOutputText,
   summarizeToolArgs,
   truncateUtf8Bytes,
   validateToolArguments,
+  validateToolParametersSchema,
+  type SupportedToolSchemaType,
   type ToolAuditRecord,
   type ToolAuditWriter,
   type ToolCallContext,
@@ -1107,5 +1113,395 @@ describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit'
     });
     expect(validRes.status).toBe('ok');
     expect(validRes.content).toContain('fine');
+  });
+
+  it('keeps validateToolParametersSchema and validateToolArguments consistent across all supported types and keywords', () => {
+    const typeCases: Array<{
+      readonly typeName: SupportedToolSchemaType;
+      readonly schema: Record<string, unknown>;
+      readonly validArgs: Record<string, unknown>;
+      readonly invalidArgs: Record<string, unknown>;
+    }> = [
+      {
+        typeName: 'object',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'object', properties: { a: { type: 'string' } } } },
+          required: ['v'],
+        },
+        validArgs: { v: { a: 'ok' } },
+        invalidArgs: { v: 'not-object' },
+      },
+      {
+        typeName: 'array',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'array', items: { type: 'string' } } },
+          required: ['v'],
+        },
+        validArgs: { v: ['a'] },
+        invalidArgs: { v: 'not-array' },
+      },
+      {
+        typeName: 'string',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string' } },
+          required: ['v'],
+        },
+        validArgs: { v: 'hello' },
+        invalidArgs: { v: 123 },
+      },
+      {
+        typeName: 'number',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'number' } },
+          required: ['v'],
+        },
+        validArgs: { v: 1.5 },
+        invalidArgs: { v: '1.5' },
+      },
+      {
+        typeName: 'integer',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'integer' } },
+          required: ['v'],
+        },
+        validArgs: { v: 7 },
+        invalidArgs: { v: 1.5 },
+      },
+      {
+        typeName: 'boolean',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'boolean' } },
+          required: ['v'],
+        },
+        validArgs: { v: false },
+        invalidArgs: { v: 'false' },
+      },
+      {
+        typeName: 'null',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'null' } },
+          required: ['v'],
+        },
+        validArgs: { v: null },
+        invalidArgs: { v: '' },
+      },
+    ];
+
+    expect(new Set(typeCases.map((tc) => tc.typeName))).toEqual(
+      new Set(SUPPORTED_TOOL_SCHEMA_TYPES),
+    );
+
+    for (const tc of typeCases) {
+      expect(
+        validateToolParametersSchema(tc.schema).ok,
+        `validateToolParametersSchema should accept type "${tc.typeName}"`,
+      ).toBe(true);
+      expect(
+        validateToolArguments(tc.schema, tc.validArgs).ok,
+        `validateToolArguments should accept valid "${tc.typeName}"`,
+      ).toBe(true);
+      expect(
+        validateToolArguments(tc.schema, tc.invalidArgs).ok,
+        `validateToolArguments should reject invalid "${tc.typeName}"`,
+      ).toBe(false);
+    }
+
+    const keywordCases: Array<{
+      readonly keyword: (typeof SUPPORTED_TOOL_SCHEMA_KEYWORDS)[number];
+      readonly schema: Record<string, unknown>;
+      readonly validArgs: Record<string, unknown>;
+      readonly invalidArgs?: Record<string, unknown>;
+    }> = [
+      {
+        keyword: 'type',
+        schema: {
+          type: 'object',
+          properties: { v: { type: ['string', 'null'] } },
+          required: ['v'],
+        },
+        validArgs: { v: null },
+        invalidArgs: { v: 42 },
+      },
+      {
+        keyword: 'properties',
+        schema: { type: 'object', properties: { v: { type: 'string' } } },
+        validArgs: { v: 'ok' },
+        invalidArgs: { unexpected: 'no' },
+      },
+      {
+        keyword: 'required',
+        schema: { type: 'object', properties: { v: { type: 'string' } }, required: ['v'] },
+        validArgs: { v: 'ok' },
+        invalidArgs: {},
+      },
+      {
+        keyword: 'additionalProperties',
+        schema: { type: 'object', additionalProperties: { type: 'integer' } },
+        validArgs: { dynamicKey: 1 },
+        invalidArgs: { dynamicKey: 'not-int' },
+      },
+      {
+        keyword: 'items',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'array', items: { type: 'integer' } } },
+          required: ['v'],
+        },
+        validArgs: { v: [1, 2] },
+        invalidArgs: { v: ['bad'] },
+      },
+      {
+        keyword: 'minItems',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'array', items: { type: 'string' }, minItems: 1 } },
+          required: ['v'],
+        },
+        validArgs: { v: ['a'] },
+        invalidArgs: { v: [] },
+      },
+      {
+        keyword: 'maxItems',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'array', items: { type: 'string' }, maxItems: 2 } },
+          required: ['v'],
+        },
+        validArgs: { v: ['a', 'b'] },
+        invalidArgs: { v: ['a', 'b', 'c'] },
+      },
+      {
+        keyword: 'enum',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string', enum: ['fast', 'deep'] } },
+          required: ['v'],
+        },
+        validArgs: { v: 'fast' },
+        invalidArgs: { v: 'other' },
+      },
+      {
+        keyword: 'const',
+        schema: {
+          type: 'object',
+          properties: { v: { const: 'v1' } },
+          required: ['v'],
+        },
+        validArgs: { v: 'v1' },
+        invalidArgs: { v: 'v2' },
+      },
+      {
+        keyword: 'minLength',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string', minLength: 2 } },
+          required: ['v'],
+        },
+        validArgs: { v: 'ab' },
+        invalidArgs: { v: 'a' },
+      },
+      {
+        keyword: 'maxLength',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string', maxLength: 3 } },
+          required: ['v'],
+        },
+        validArgs: { v: 'abc' },
+        invalidArgs: { v: 'abcd' },
+      },
+      {
+        keyword: 'pattern',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string', pattern: '^[a-z]+$' } },
+          required: ['v'],
+        },
+        validArgs: { v: 'abc' },
+        invalidArgs: { v: 'ABC' },
+      },
+      {
+        keyword: 'minimum',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'number', minimum: 1 } },
+          required: ['v'],
+        },
+        validArgs: { v: 1 },
+        invalidArgs: { v: 0.9 },
+      },
+      {
+        keyword: 'maximum',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'number', maximum: 5 } },
+          required: ['v'],
+        },
+        validArgs: { v: 5 },
+        invalidArgs: { v: 5.1 },
+      },
+      {
+        keyword: 'exclusiveMinimum',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'number', exclusiveMinimum: 0 } },
+          required: ['v'],
+        },
+        validArgs: { v: 0.1 },
+        invalidArgs: { v: 0 },
+      },
+      {
+        keyword: 'exclusiveMaximum',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'number', exclusiveMaximum: 10 } },
+          required: ['v'],
+        },
+        validArgs: { v: 9.9 },
+        invalidArgs: { v: 10 },
+      },
+      {
+        keyword: 'description',
+        schema: {
+          type: 'object',
+          description: 'root description',
+          properties: { v: { type: 'string', description: 'field description' } },
+        },
+        validArgs: { v: 'ok' },
+      },
+      {
+        keyword: 'title',
+        schema: {
+          type: 'object',
+          title: 'RootSchema',
+          properties: { v: { type: 'string', title: 'FieldTitle' } },
+        },
+        validArgs: { v: 'ok' },
+      },
+      {
+        keyword: 'default',
+        schema: {
+          type: 'object',
+          properties: { v: { type: 'string', default: 'fallback' } },
+        },
+        validArgs: { v: 'ok' },
+      },
+    ];
+
+    expect(new Set(keywordCases.map((kc) => kc.keyword))).toEqual(
+      new Set(SUPPORTED_TOOL_SCHEMA_KEYWORDS),
+    );
+    expect(new Set([...VALIDATED_TOOL_SCHEMA_KEYWORDS, ...METADATA_TOOL_SCHEMA_KEYWORDS])).toEqual(
+      new Set(SUPPORTED_TOOL_SCHEMA_KEYWORDS),
+    );
+
+    for (const kc of keywordCases) {
+      expect(
+        validateToolParametersSchema(kc.schema).ok,
+        `validateToolParametersSchema should accept keyword "${kc.keyword}"`,
+      ).toBe(true);
+      expect(
+        validateToolArguments(kc.schema, kc.validArgs).ok,
+        `validateToolArguments should accept valid value for keyword "${kc.keyword}"`,
+      ).toBe(true);
+      if (kc.invalidArgs !== undefined) {
+        expect(
+          validateToolArguments(kc.schema, kc.invalidArgs).ok,
+          `validateToolArguments should reject invalid value for keyword "${kc.keyword}"`,
+        ).toBe(false);
+      }
+    }
+
+    // Unknown keywords, unknown types, and nested unknown keywords must be rejected
+    const rejectedSchemas: Array<{ readonly label: string; readonly schema: unknown }> = [
+      {
+        label: 'unknown root keyword $ref',
+        schema: { type: 'object', $ref: '#/defs/Other' },
+      },
+      {
+        label: 'unknown root keyword oneOf',
+        schema: { type: 'object', oneOf: [{ required: ['a'] }] },
+      },
+      {
+        label: 'unknown root keyword $schema',
+        schema: { $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object' },
+      },
+      {
+        label: 'unknown root type',
+        schema: { type: 'bigint' },
+      },
+      {
+        label: 'non-object root type',
+        schema: { type: 'string' },
+      },
+      {
+        label: 'unknown property type',
+        schema: { type: 'object', properties: { q: { type: 'custom_type' } } },
+      },
+      {
+        label: 'unknown type inside type array',
+        schema: { type: 'object', properties: { q: { type: ['string', 'date'] } } },
+      },
+      {
+        label: 'nested unknown keyword inside properties',
+        schema: { type: 'object', properties: { q: { type: 'string', format: 'email' } } },
+      },
+      {
+        label: 'nested unknown keyword inside items',
+        schema: {
+          type: 'object',
+          properties: { tags: { type: 'array', items: { type: 'string', format: 'uuid' } } },
+        },
+      },
+      {
+        label: 'nested unknown keyword inside additionalProperties',
+        schema: { type: 'object', additionalProperties: { type: 'string', format: 'uri' } },
+      },
+    ];
+
+    for (const tc of rejectedSchemas) {
+      expect(
+        validateToolParametersSchema(tc.schema).ok,
+        `validateToolParametersSchema should reject: ${tc.label}`,
+      ).toBe(false);
+    }
+
+    // Default allows pattern (rejecting only invalid regex), while allowPattern: false forbids all patterns
+    expect(
+      validateToolParametersSchema({
+        type: 'object',
+        properties: { q: { type: 'string', pattern: '[' } },
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateToolParametersSchema(
+        {
+          type: 'object',
+          properties: { q: { type: 'string', pattern: '^[a-z]+$' } },
+        },
+        { allowPattern: false },
+      ).ok,
+    ).toBe(false);
+
+    // Strips format / Default_Ignorable code points (e.g. U+202E, U+200B) from embedded untrusted names
+    const bidiErrRes = validateToolParametersSchema(
+      {
+        type: 'object',
+        properties: { 'bad\u202Ename\u200Bprop': { type: 'string' } },
+      },
+      { strictPropertyNames: true },
+    );
+    expect(bidiErrRes.ok).toBe(false);
+    if (!bidiErrRes.ok) {
+      expect(bidiErrRes.error).not.toContain('\u202E');
+      expect(bidiErrRes.error).not.toContain('\u200B');
+    }
   });
 });

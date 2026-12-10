@@ -9,6 +9,7 @@ import {
   ConservativeTokenEstimator,
   MAX_ABANDONED_RESERVATIONS,
   MAX_RESERVATION_FALLBACK_ATTEMPTS,
+  buildGroupKey,
   computeBudgetDayKey,
   estimateChatRequestTokens,
   estimateTextTokens,
@@ -1392,5 +1393,13 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
       await realStore.close();
       tempBackoff.cleanup();
     }
+  });
+
+  it('buildGroupKey matches BudgetLedger.resolveGroupKey with and without platform', () => {
+    const ledger = new BudgetLedger({ config: makeBudgetConfig() });
+    expect(buildGroupKey('g1', 'qqbot')).toBe('qqbot:g1');
+    expect(buildGroupKey('g1')).toBe('g1');
+    expect(ledger.resolveGroupKey('g1', 'qqbot')).toBe(buildGroupKey('g1', 'qqbot'));
+    expect(ledger.resolveGroupKey('g1')).toBe(buildGroupKey('g1'));
   });
 });

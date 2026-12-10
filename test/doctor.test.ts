@@ -1,4 +1,13 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -7,7 +16,12 @@ import { afterAll, describe, expect, it } from 'vitest';
 import { formatFullDoctorReport, runDoctor } from '../src/cli/doctor.js';
 import { runCli, type CliIo } from '../src/cli/index.js';
 import { APP_SLUG } from '../src/config/index.js';
+import {
+  parseExtensionManifestJson,
+  type BuiltinExtensionsTable,
+} from '../src/extensions/index.js';
 import { LlmError, type LlmClient } from '../src/llm/index.js';
+import { SqliteStore, acquireDataDirLock } from '../src/store/index.js';
 import { startRefusedPort, type RefusedPortHandle } from './helpers/refused-port.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
@@ -1623,4 +1637,274 @@ tools:
       temp.cleanup();
     }
   });
+
+  it('m4-2: checks bot extensions.yaml and read-only approval statuses in doctor without mutating files or taking lock', async () => {
+    const temp = createTempDir();
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('ok');
+    });
+
+    const writeExtManifest = (dir: string, name: string, desc = 'doctor 测试扩展'): string => {
+      mkdirSync(dir, { recursive: true });
+      const json = JSON.stringify({
+        name,
+        version: '1.0.0',
+        description: desc,
+        tools: [
+          {
+            name: 'ping',
+            description: 'ping tool',
+            parameters: { type: 'object', properties: {} },
+            timeoutMs: 2000,
+            maxResultBytes: 1024,
+            maxCallsPerMinute: 4,
+          },
+        ],
+        permissions: { network: 'none', chatContext: { maxMessages: 0 }, fsWrite: false },
+        runtime: { kind: 'node', command: 'node', args: ['index.js'] },
+      });
+      writeFileSync(path.join(dir, 'manifest.json'), json, 'utf8');
+      const parsed = parseExtensionManifestJson(json);
+      if (!parsed.ok) {
+        throw new Error(parsed.error);
+      }
+      return parsed.manifestHash;
+    };
+
+    const writeBotCfg = (botDir: string): void => {
+      mkdirSync(path.join(botDir, 'data'), { recursive: true });
+      writeFileSync(
+        path.join(botDir, 'config.yaml'),
+        `
+adapter: qqbot
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-ext-test
+  slots:
+    chat: { provider: local-mock, model: m1 }
+    vision: { provider: local-mock, model: m1 }
+groups:
+  allowlist:
+    - "GROUP_1"
+qqbot:
+  enabled: true
+  appId: "APP_DOC_EXT"
+  secretEnv: "DOC_TEST_SECRET"
+`,
+        'utf8',
+      );
+    };
+
+    try {
+      const baseEnv = { DOC_TEST_SECRET: 'doc-secret-value' };
+
+      // 1) Fatal YAML error -> bot.ok === false
+      const fatalBot = path.join(temp.dir, 'bot-fatal');
+      writeBotCfg(fatalBot);
+      writeFileSync(path.join(fatalBot, 'extensions.yaml'), '- not-an-object\n', 'utf8');
+      const fatalReport = await runDoctor({ botDir: fatalBot, env: baseEnv, probeTimeoutMs: 1000 });
+      expect(fatalReport.bot?.ok).toBe(false);
+      expect(fatalReport.ok).toBe(false);
+      expect(fatalReport.bot?.error).toContain('extensions.yaml');
+
+      // 2) No DB file yet + unapproved path extension -> does not crash, warns to approve
+      const noDbBot = path.join(temp.dir, 'bot-no-db');
+      writeBotCfg(noDbBot);
+      writeExtManifest(path.join(noDbBot, 'exts', 'ext-a'), 'ext-a');
+      writeFileSync(
+        path.join(noDbBot, 'extensions.yaml'),
+        `extensions:\n  - id: ext-a\n    source: path:./exts/ext-a\n    groups: all\n`,
+        'utf8',
+      );
+      const noDbReport = await runDoctor({ botDir: noDbBot, env: baseEnv, probeTimeoutMs: 1000 });
+      expect(noDbReport.bot?.ok).toBe(true);
+      expect(noDbReport.ok).toBe(true);
+      expect(existsSync(path.join(noDbBot, 'data', `${APP_SLUG}.db`))).toBe(false);
+      expect(readdirSync(path.join(noDbBot, 'data'))).toEqual([]);
+      expect(noDbReport.bot?.extensions).toEqual([
+        expect.objectContaining({ id: 'ext-a', status: 'unapproved', active: false }),
+      ]);
+      expect(noDbReport.bot?.warnings).toHaveLength(1);
+      expect(noDbReport.bot?.warnings[0]).toContain('ext-a');
+      expect(noDbReport.bot?.warnings[0]).toContain(`${APP_SLUG} ext approve ext-a`);
+      expect(noDbReport.bot?.warnings[0]).toContain('不会加载');
+
+      // 3) Per-entry error, hash_changed, manifest_error, unknown_builtin warnings (without leaking env)
+      const mixedBot = path.join(temp.dir, 'bot-mixed');
+      writeBotCfg(mixedBot);
+      const oldHash = writeExtManifest(path.join(mixedBot, 'exts', 'ext-chg'), 'ext-chg', 'v1');
+      const mixedDb = path.join(mixedBot, 'data', `${APP_SLUG}.db`);
+      const storeMixed = await SqliteStore.open({ path: mixedDb });
+      await storeMixed.recordExtensionApproval({
+        extensionId: 'ext-chg',
+        manifestHash: oldHash,
+        approvedAt: 1_765_000_000_000,
+      });
+      await storeMixed.close();
+      writeExtManifest(path.join(mixedBot, 'exts', 'ext-chg'), 'ext-chg', 'v2');
+      mkdirSync(path.join(mixedBot, 'exts', 'ext-bad'), { recursive: true });
+
+      const envSecretVal = 'DOCTOR_MUST_NOT_ECHO_ENV_SECRET';
+      writeFileSync(
+        path.join(mixedBot, 'extensions.yaml'),
+        `
+extensions:
+  - id: bad-entry
+    source: builtin
+    env:
+      bad_key: "${envSecretVal}"
+  - id: ext-chg
+    source: path:./exts/ext-chg
+    groups: all
+  - id: ext-bad
+    source: path:./exts/ext-bad
+    groups: all
+  - id: nope-builtin
+    source: builtin
+    groups: all
+`,
+        'utf8',
+      );
+      const mixedReport = await runDoctor({ botDir: mixedBot, env: baseEnv, probeTimeoutMs: 1000 });
+      expect(mixedReport.bot?.ok).toBe(true);
+      expect(mixedReport.bot?.warnings).toHaveLength(4);
+      const mixedWarnText = mixedReport.bot?.warnings.join('\n') ?? '';
+      expect(mixedWarnText).toContain('bad-entry');
+      expect(mixedWarnText).toContain('ext-chg');
+      expect(mixedWarnText).toContain(`${APP_SLUG} ext approve ext-chg`);
+      expect(mixedWarnText).toContain('ext-bad');
+      expect(mixedWarnText).toContain('nope-builtin');
+      expect(mixedWarnText).not.toContain(envSecretVal);
+      expect(mixedReport.bot?.extensions).toEqual([
+        expect.objectContaining({ id: 'ext-chg', status: 'hash_changed', active: false }),
+        expect.objectContaining({ id: 'ext-bad', status: 'manifest_error', active: false }),
+        expect.objectContaining({ id: 'nope-builtin', status: 'unknown_builtin', active: false }),
+      ]);
+
+      // 4) Healthy extensions (approved + builtin + disabled) -> ZERO warnings, works while data-dir lock held
+      const healthyBot = path.join(temp.dir, 'bot-healthy');
+      writeBotCfg(healthyBot);
+      const healthyHash = writeExtManifest(path.join(healthyBot, 'exts', 'ext-ok'), 'ext-ok');
+      writeExtManifest(path.join(healthyBot, 'exts', 'ext-off'), 'ext-off');
+      const healthyDb = path.join(healthyBot, 'data', `${APP_SLUG}.db`);
+      const storeHealthy = await SqliteStore.open({ path: healthyDb });
+      await storeHealthy.recordExtensionApproval({
+        extensionId: 'ext-ok',
+        manifestHash: healthyHash,
+        approvedAt: 1_765_000_000_000,
+      });
+      await storeHealthy.close();
+      writeFileSync(
+        path.join(healthyBot, 'extensions.yaml'),
+        `
+extensions:
+  - id: translate
+    source: builtin
+    groups: all
+  - id: ext-ok
+    source: path:./exts/ext-ok
+    groups:
+      - "GROUP_1"
+  - id: ext-off
+    source: path:./exts/ext-off
+    enabled: false
+    groups: all
+`,
+        'utf8',
+      );
+      const fakeBuiltins: BuiltinExtensionsTable = {
+        translate: { description: '内置翻译' },
+      };
+      const lock = await acquireDataDirLock(path.join(healthyBot, 'data'), {
+        heartbeatIntervalMs: 0,
+      });
+      try {
+        const healthyReport = await runDoctor({
+          botDir: healthyBot,
+          env: baseEnv,
+          probeTimeoutMs: 1000,
+          builtins: fakeBuiltins,
+        });
+        expect(healthyReport.ok).toBe(true);
+        expect(healthyReport.bot?.ok).toBe(true);
+        expect(healthyReport.bot?.warnings).toEqual([]);
+        expect(healthyReport.bot?.extensions).toEqual([
+          { id: 'translate', status: 'builtin', active: true },
+          { id: 'ext-ok', status: 'approved', active: true },
+          expect.objectContaining({ id: 'ext-off', status: 'disabled', active: false }),
+        ]);
+        const healthyText = formatFullDoctorReport(healthyReport);
+        expect(healthyText).toContain('扩展 translate: 状态=内置, active=是');
+        expect(healthyText).toContain('扩展 ext-ok: 状态=已确认, active=是');
+      } finally {
+        await lock.release();
+      }
+
+      // 5) Unreadable / corrupt DB -> exactly ONE warning 无法读取确认记录
+      writeFileSync(healthyDb, 'corrupt-sqlite-content', 'utf8');
+      const corruptReport = await runDoctor({
+        botDir: healthyBot,
+        env: baseEnv,
+        probeTimeoutMs: 1000,
+        builtins: fakeBuiltins,
+      });
+      expect(corruptReport.bot?.warnings).toHaveLength(1);
+      expect(corruptReport.bot?.warnings[0]).toContain('无法读取确认记录');
+      expect(corruptReport.bot?.extensions?.find((e) => e.id === 'ext-ok')?.status).toBe(
+        'approvals_unreadable',
+      );
+    } finally {
+      await server.close();
+      temp.cleanup();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'm4-2: runDoctor finishes quickly and reports bot error when extensions.yaml is a FIFO',
+    { timeout: 1_500 },
+    async () => {
+      const temp = createTempDir();
+      const server = await startLocalServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('ok');
+      });
+
+      try {
+        const botDir = path.join(temp.dir, 'bot-doctor-fifo');
+        mkdirSync(path.join(botDir, 'data'), { recursive: true });
+        writeFileSync(
+          path.join(botDir, 'config.yaml'),
+          `
+adapter: sim
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-fifo
+  slots:
+    chat: { provider: local-mock, model: m1 }
+    vision: { provider: local-mock, model: m1 }
+groups:
+  allowlist:
+    - "10001"
+`,
+          'utf8',
+        );
+        execFileSync('mkfifo', [path.join(botDir, 'extensions.yaml')]);
+
+        const report = await runDoctor({ botDir, probeTimeoutMs: 1000 });
+        expect(report.ok).toBe(false);
+        expect(report.bot?.ok).toBe(false);
+        expect(report.bot?.error).toContain('extensions.yaml 不是普通文件');
+      } finally {
+        await server.close();
+        temp.cleanup();
+      }
+    },
+  );
 });

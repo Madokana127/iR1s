@@ -956,6 +956,10 @@ export interface GroupBudgetStatus {
 export const MAX_RESERVATION_FALLBACK_ATTEMPTS = 2;
 export const MAX_ABANDONED_RESERVATIONS = 512;
 
+export function buildGroupKey(groupId: string, platform?: Platform): string {
+  return platform !== undefined ? `${platform}:${groupId}` : groupId;
+}
+
 /**
  * Persistent daily token budget ledger supporting atomic global + per-group reservations,
  * pessimistic input reserve multiplier, reserved mention share, conservative missing-usage /
@@ -1130,7 +1134,7 @@ export class BudgetLedger {
   }
 
   resolveGroupKey(groupId: string, platform?: Platform): string {
-    return platform !== undefined ? `${platform}:${groupId}` : groupId;
+    return buildGroupKey(groupId, platform);
   }
 
   getDayKey(timestampMs: number = this.clock.now()): string {

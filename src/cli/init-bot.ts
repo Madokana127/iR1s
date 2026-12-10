@@ -251,8 +251,40 @@ export function renderBotPersonaTemplate(): string {
 }
 
 export function renderBotExtensionsTemplate(): string {
-  return `# ${APP_NAME} bot 扩展配置占位文件（M4 阶段启用，当前版本留空即可）
-# 每个 bot 进程拥有独立的扩展启用列表与权限限制，切勿与其它 bot 共享敏感环境变量
+  return `# ${APP_NAME} bot 扩展配置文件（默认留空，不启用任何第三方扩展）
+# 每个 bot 目录独立配置扩展集合与权限范围；相对 path:<目录> 均以当前 bot 目录为基准（支持 ~）
+#
+# 字段说明:
+#   id       扩展 ID（必填，匹配 ^[a-z][a-z0-9-]{0,23}$，不含下划线）
+#   source   来源（必填）："builtin"（内置扩展）或 "path:<目录>"（本地/社区 MCP 扩展）
+#   enabled  是否启用（可选，默认 true）
+#   groups   【必填】开放的群范围：填 all 表示对当前 bot 所有群开放，
+#            或填写不含 "<platform>:" 前缀的裸群号列表（例如 qqbot 填 group_openid；禁止留空或写 ["all"]）
+#   env      可选环境变量键值表（最多 16 项，键须匹配 ^[A-Z_][A-Z0-9_]*$）。
+#            注意：仅会传递给该扩展子进程，切勿在此写入 API 密钥、QQ 凭证等敏感信息！
+#
+# 管理命令（均需配合 --bot <目录>）:
+#   ${APP_SLUG} ext list --bot <目录>              查看配置与确认状态
+#   ${APP_SLUG} ext show <id> --bot <目录>         查看清单工具、权限声明与确认记录
+#   ${APP_SLUG} ext approve <id> --bot <目录>      确认启用第三方扩展（非交互需 --yes）
+#   ${APP_SLUG} ext revoke <id> --bot <目录>       撤销指定扩展的确认记录
+#
+# 取消下方注释即可按需配置:
+# extensions:
+#   # 示例 1：内置扩展（无需确认，待后续版本内置工具就绪后启用）
+#   - id: translate
+#     source: builtin
+#     enabled: true
+#     groups: all
+#
+#   # 示例 2：本地/社区扩展（启用前必须执行 ${APP_SLUG} ext approve 确认清单哈希）
+#   - id: my-ext
+#     source: path:./extensions/my-ext
+#     enabled: true
+#     groups:
+#       - "123456789"
+#     env:
+#       LOG_LEVEL: "info"
 `;
 }
 
@@ -356,7 +388,7 @@ export async function runInitBotCommand(options: InitBotCommandOptions = {}): Pr
       `[init-bot] 已生成 bot 目录骨架: ${resolvedBotDir}`,
       '  - config.yaml       （主配置示例，含中文注释；groups.allowlist 当前为空）',
       '  - persona.md        （人设文件模板）',
-      '  - extensions.yaml   （扩展配置占位文件，M4 启用）',
+      `  - extensions.yaml   （扩展配置文件，默认留空；可用 ${APP_SLUG} ext list/show/approve 管理）`,
       '  - data/             （进程专属数据目录，启动时自动加独占锁）',
       '  - secrets/          （密钥文件目录，建议通过 set-secret 写入）',
       '',

@@ -19,6 +19,7 @@ import { formatFullDoctorReport, runDoctor } from '../src/cli/doctor.js';
 import { runCli, type CliIo } from '../src/cli/index.js';
 import { runBotCommand } from '../src/cli/run.js';
 import { APP_SLUG, ConfigError, ENV_PREFIX, loadConfig } from '../src/config/index.js';
+import { parseExtensionsYaml } from '../src/extensions/index.js';
 import type { LlmChatRequest, LlmChatResponse, LlmClient } from '../src/llm/index.js';
 import { SqliteStore } from '../src/store/index.js';
 
@@ -403,6 +404,15 @@ persona:
       expect(configYaml).toContain('config.local.yaml');
       expect(configYaml).toContain('# secretFile: ./secrets/qqbot.secret');
       expect(initIo.stdout.join('\n')).toContain('set-secret');
+      expect(initIo.stdout.join('\n')).toContain(`${APP_SLUG} ext list/show/approve`);
+      expect(initIo.stdout.join('\n')).not.toContain('占位文件');
+
+      const extensionsYamlText = readFileSync(path.join(skeletonDir, 'extensions.yaml'), 'utf8');
+      expect(parseExtensionsYaml(extensionsYamlText)).toEqual({ entries: [], errors: [] });
+      expect(extensionsYamlText).toContain('source: builtin');
+      expect(extensionsYamlText).toContain('source: path:./extensions/my-ext');
+      expect(extensionsYamlText).toContain('groups');
+      expect(extensionsYamlText).toContain(`${APP_SLUG} ext approve`);
 
       // Refuses to overwrite existing bot skeleton
       const secondInitIo = createMemoryIo();

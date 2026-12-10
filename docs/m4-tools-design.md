@@ -183,3 +183,15 @@ M4-2 与 M4-3 另外覆盖：清单校验、哈希变化使确认失效、用 No
 3. 内置工具不需要清单确认；第三方 MCP 扩展必须确认，确认记录存数据库、绑定清单哈希。
 4. 联网搜索的服务商（M4-4 开工前再定即可，不阻塞 M4-1 到 M4-3）。
 5. 记忆（M4-5）作为单独的设计与确认流程，不并入本阶段。
+
+## 14. M4-2 实现约定
+
+- **扩展 ID 与限定工具名**：扩展 `id` 必须匹配 `^[a-z][a-z0-9-]{0,23}$`（不含下划线，保证 `__` 分隔无歧义）。清单 `name` 必须等于配置 `id`；暴露给注册表的限定工具名为 `<id>__<tool>`，须在解析期满足 `TOOL_NAME_PATTERN`（总长不超过 64 字符）且不得为保留名。
+- **清单格式（`manifest.json`）**：位于 `<扩展目录>/manifest.json`，UTF-8 JSON，大小上限 64 KiB（读取前先检查文件类型与大小，不加载超限文件）。Schema 全层级严格禁止未知字段：`version` 须为合法 semver；`description` 1..200 字符；`tools` 1..16 个（名不重复、描述 1..500 字符、`parameters` 须通过工具参数 JSON Schema 子集校验、限额字段均为正整数且不超过宿主上限 `8000ms` / `4096B` / `6次/分`）；`permissions.network` 为 `'none'` 或 `{ domains: string[] }`（1..20 个小写主机名，不含协议、端口、路径或纯通配符，仅用于展示与审计，Node 无法按域名强制限网）；`chatContext.maxMessages` 为 0..50 整数；`fsWrite` 为布尔值；`runtime` 为 `{ kind: 'node' | 'process', command, args }`（`args` 最多 32 项、每项最多 512 字符）。
+- **扩展参数 Schema 安全约束**：扩展清单中 `parameters` 禁止在任何层级使用 `pattern` 关键字（正则回溯可能卡死宿主事件循环，请改用 `enum` 或 `minLength`/`maxLength` 约束；内置工具不受此限）；属性名与 `required` 条目须匹配 `^[A-Za-z_][A-Za-z0-9_-]{0,63}$`。
+- **清单哈希（`manifestHash`）**：对严格解析后的清单对象做递归键名排序、数组保序、无空白的规范 JSON 序列化，取小写十六进制 SHA-256。排版空白与键序调整不失效，任何语义改动都会改变哈希。**已知限制**：`manifestHash` 仅覆盖 `manifest.json`，不覆盖扩展目录中的代码或可执行文件。
+- **`extensions.yaml` 规则**：根节点为空或仅含可选 `extensions:` 数组（其他类型或 YAML 语法错为致命解析错误，返回结果对象不抛异常）。条目严格校验：`id`、`source`（`'builtin'` 或 `'path:<dir>'`，相对路径以 bot 目录为基准，支持 `~` 家目录展开）、`enabled`（默认 `true`）、**必填 `groups`**（`'all'` 或非空裸群号数组，条目不得含 `:`，供加载时按平台归一化为 `<platform>:<groupId>`）、可选 `env`（最多 16 项，键匹配 `^[A-Z_][A-Z0-9_]*$`，值最长 1024 字符，仅解析不注入也不输出日志）。单个坏条目不影响其余条目解析；重复 `id` 保留首次有效条目并报错其余。
+- **数据库授权（Migration 13）**：新增 `extension_approvals(extension_id TEXT NOT NULL, manifest_hash TEXT NOT NULL, approved_at INTEGER NOT NULL, PRIMARY KEY (extension_id, manifest_hash))`；授权记录只存数据库，绝不写入 YAML。`Store` 提供 `recordExtensionApproval`、`getExtensionApproval`、`listExtensionApprovals`、`revokeExtensionApprovals`。
+- **内置扩展表与解析状态**：`BUILTIN_EXTENSIONS` 当前为空表（M4-4 填充）。解析器输出每项状态为 `builtin`、`approved`、`unapproved`、`hash_changed`、`manifest_error`、`unknown_builtin`、`disabled`（`enabled: false` 时仍尽可能附带清单与授权状态）；`active = enabled && (status === 'builtin' || status === 'approved')`。
+- **`ext` 命令与只读/锁约定**：`ir1s ext`（`list` / `show <id>` / `approve <id> [--yes]` / `revoke <id>`）强制要求 `--bot <目录>`（与 `-c/--config` 互斥）；`config.adapter` 复用运行时规则映射平台（`qqbot` -> `'qqbot'`，其余 -> `'sim'`）。只读路径（`ext list`、`ext show`、`doctor --bot`）不加 `dataDir` 独占锁且不运行迁移或新建文件，通过 `src/store/readonly-approvals.ts` 只读打开数据库读取确认表（库文件或表缺失返回空列表，损坏或独占锁定返回错误原因并报告“无法读取确认记录”，绝不伪装为未确认）；`doctor` 将 YAML 致命错记为 `bot` 错误，将坏条目/无效清单/未知内置/未确认/清单变更记为单条中文告警。写路径（`ext approve`、`ext revoke`）必须获取 `dataDir` 独占锁（持锁失败提示先停 bot 且变更下次启动生效），`approve` 仅解析一次清单并在打印工具/限额/权限声明与哈希后才确认写入（Node < 26 且声明 `network: "none"` 时附加无法禁网警告，非交互必须传 `--yes`），`revoke` 可撤销任意 id 的全部确认行（0 行亦退出 0）。所有来自清单与 YAML 的输出字段均经单行清洗且绝不输出 `env` 值。
+

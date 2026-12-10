@@ -387,7 +387,7 @@ npx tsx src/cli/bin.ts init-bot ./bots/bot-b
 
 - `config.yaml`（或仅本机保留的 `config.local.yaml`，优先加载后者）
 - `persona.md`（该 bot 的独立人设）
-- `extensions.yaml`（M4 扩展配置占位文件，当前版本留空）
+- `extensions.yaml`（该 bot 专属扩展配置，默认留空；可通过 `ir1s ext list/show/approve/revoke --bot <目录>` 管理）
 - `data/`（该 bot 专属 SQLite 数据库、预算账本与媒体缓存目录）
 - `secrets/`（该 bot 专属密钥目录，通过 `ir1s set-secret <名字> --bot <目录>` 安全写入）
 
@@ -436,6 +436,20 @@ npx tsx src/cli/bin.ts stickers list -c config.local.yaml
 npx tsx src/cli/bin.ts stickers remove <哈希前缀> -c config.local.yaml
 # 也可配合独立 bot 目录使用：
 npx tsx src/cli/bin.ts stickers list --bot ./bots/my-qqbot
+```
+
+## 扩展配置与确认（`ir1s ext`）
+
+每个 bot 目录通过 `extensions.yaml` 管理扩展清单并在本地 SQLite 中记录用户确认（均需传入 `--bot <目录>`）：
+
+```bash
+# 只读查看当前 bot 的扩展列表、状态与清单哈希（bot 运行中也可执行）
+npx tsx src/cli/bin.ts ext list --bot ./bots/my-qqbot
+npx tsx src/cli/bin.ts ext show <扩展id> --bot ./bots/my-qqbot
+
+# 确认启用或撤销扩展授权（需先停止该 bot，确认记录写入 dataDir/ir1s.db，下次启动生效）
+npx tsx src/cli/bin.ts ext approve <扩展id> --bot ./bots/my-qqbot        # 非交互管道需加 --yes
+npx tsx src/cli/bin.ts ext revoke <扩展id> --bot ./bots/my-qqbot
 ```
 
 ## 配置与环境变量

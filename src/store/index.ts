@@ -16,6 +16,12 @@ export {
   type Migration,
   type MigrationRunResult,
 } from './migrations.js';
+export {
+  readExtensionApprovalsReadOnly,
+  toExtensionApprovalsListFn,
+  type ReadExtensionApprovalsOptions,
+  type ReadOnlyExtensionApprovalsResult,
+} from './readonly-approvals.js';
 export { SqliteStore, type SqliteStoreOptions } from './sqlite-store.js';
 export type {
   BlockAndRemoveStickerResult,
@@ -23,6 +29,7 @@ export type {
   BudgetGroupSummary,
   BudgetUsageSnapshot,
   EnrichStickerMetadataInput,
+  ExtensionApprovalRecord,
   GetGroupStateParams,
   GetMessageMediaParams,
   GetMessageParams,
@@ -42,6 +49,7 @@ export type {
   RecallMessageResult,
   ReconcileStaleBudgetParams,
   ReconcileStaleBudgetResult,
+  RecordExtensionApprovalParams,
   ReserveBudgetParams,
   ReserveBudgetResult,
   SearchTextOptions,
