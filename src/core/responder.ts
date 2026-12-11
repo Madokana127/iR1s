@@ -356,6 +356,19 @@ export interface ResponderClock {
   now(): number;
 }
 
+/** Participants worth injecting memory for (trigger speaker first, then most recent). */
+export interface ResponderMemoryRequest {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly participants: readonly { readonly userId: string; readonly displayName: string }[];
+}
+
+/** Hard cap on participants handed to the memory provider (mirrors the injection design). */
+export const RESPONDER_MEMORY_MAX_PARTICIPANTS = 20;
+
+/** A stalled memory provider must never hold a turn back: give up after this long. */
+export const RESPONDER_MEMORY_PROVIDER_TIMEOUT_MS = 1_500;
+
 const SYSTEM_RESPONDER_CLOCK: ResponderClock = { now: () => Date.now() };
 
 export interface ResponderOptions {
@@ -373,6 +386,18 @@ export interface ResponderOptions {
   readonly persona?: Persona;
   readonly groupRules?: string;
   readonly memory?: string;
+  /**
+   * Optional chat-memory provider (M4-5). Its result is injected as untrusted data after the
+   * turn metadata block; `memory` above stays the operator's static system-prompt section.
+   *
+   * Contract: the returned string must be a complete, already-sanitized block that carries its
+   * own `<untrusted_data>` wrapper (e.g. `renderMemoryBlock()` output). The responder appends it
+   * verbatim and never re-sanitizes it. `undefined` or a blank string means "no memory".
+   * A throw, a rejection, a non-string, or a timeout is treated as "no memory" as well.
+   */
+  readonly memoryProvider?: (request: ResponderMemoryRequest) => Promise<string | undefined>;
+  /** Timeout for one provider call (responder-internal only; default 1500ms). */
+  readonly memoryProviderTimeoutMs?: number;
   readonly botLabel?: string;
   readonly selfDisplayName?: string;
   readonly knownBotIds?: readonly string[];
@@ -1751,6 +1776,8 @@ export interface BuildResponderPromptsOptions {
   readonly allowedAtParticipants: ReadonlyArray<{ userId: string; displayName: string }>;
   readonly allowedStickerEmotions?: readonly string[];
   readonly memory?: string;
+  /** Rendered memory block (untrusted data) appended after the metadata block. */
+  readonly chatMemory?: string;
   readonly selfDisplayName?: string;
   readonly infoToolsGuide?: {
     readonly maxRounds: number;
@@ -1817,6 +1844,7 @@ function buildTurnMetadataBlock(options: {
   allowedStickerEmotions?: readonly string[];
   maxMessages: number;
   maxMessageChars: number;
+  chatMemory?: string;
 }): string {
   const triggerDisplayName = sanitizeUserText(
     formatSenderDisplayName(options.triggerMessage.sender),
@@ -1858,7 +1886,7 @@ function buildTurnMetadataBlock(options: {
   untrustedLines.push(`触发消息发送者昵称: ${triggerDisplayName} (userId=${safeTriggerUserId})`);
   untrustedLines.push(`可 @ 成员昵称参考: ${allowedAtDisplayLine}`);
 
-  return [
+  const lines = [
     '[当前轮次信息]',
     `你的身份: 人设「${options.personaName}」`,
     `触发消息: ${triggerSeq} | 发送者 userId=${safeTriggerUserId}`,
@@ -1875,7 +1903,14 @@ function buildTurnMetadataBlock(options: {
     '<untrusted_data>',
     ...untrustedLines,
     '</untrusted_data>',
-  ].join('\n');
+  ];
+
+  const chatMemory = options.chatMemory;
+  // The memory block is its own untrusted-data section, appended outside the block above.
+  if (chatMemory !== undefined && chatMemory.trim().length > 0) {
+    return `${lines.join('\n')}\n\n${chatMemory}`;
+  }
+  return lines.join('\n');
 }
 
 export function buildResponderPrompts(options: BuildResponderPromptsOptions): {
@@ -1911,6 +1946,7 @@ export function buildResponderPrompts(options: BuildResponderPromptsOptions): {
       : {}),
     maxMessages: options.maxMessages,
     maxMessageChars: options.maxMessageChars,
+    ...(options.chatMemory !== undefined ? { chatMemory: options.chatMemory } : {}),
   });
 
   return { systemPrompt, metadataBlock };
@@ -1939,6 +1975,53 @@ function collectAllowedAtParticipants(
   }
 
   return [...seen.entries()].map(([userId, displayName]) => ({ userId, displayName }));
+}
+
+/** Participants that may deserve a memory line: trigger speaker first, then most recent. */
+export function collectMemoryParticipants(params: {
+  readonly messages: readonly ChatMessage[];
+  readonly triggerMessage: ChatMessage;
+  readonly selfUserId: string;
+  readonly knownBotIds?: readonly string[];
+}): Array<{ userId: string; displayName: string }> {
+  const knownBots = new Set(params.knownBotIds ?? []);
+  const isExcluded = (message: ChatMessage): boolean =>
+    message.isSelf ||
+    message.recalled === true ||
+    message.sender.isBot === true ||
+    message.sender.userId.length === 0 ||
+    message.sender.userId === params.selfUserId ||
+    knownBots.has(message.sender.userId);
+
+  const participants: Array<{ userId: string; displayName: string }> = [];
+  const seen = new Set<string>();
+  const push = (message: ChatMessage): void => {
+    const userId = message.sender.userId;
+    if (seen.has(userId) || participants.length >= RESPONDER_MEMORY_MAX_PARTICIPANTS) {
+      return;
+    }
+    seen.add(userId);
+    participants.push({
+      userId,
+      displayName: sanitizeUserText(formatSenderDisplayName(message.sender), 32),
+    });
+  };
+
+  if (!isExcluded(params.triggerMessage)) {
+    push(params.triggerMessage);
+  }
+  for (let index = params.messages.length - 1; index >= 0; index -= 1) {
+    if (participants.length >= RESPONDER_MEMORY_MAX_PARTICIPANTS) {
+      break;
+    }
+    const message = params.messages[index];
+    if (message === undefined || isExcluded(message)) {
+      continue;
+    }
+    push(message);
+  }
+
+  return participants;
 }
 
 const RETRYABLE_MENTION_OUTCOMES = new Set<ResponderOutcome>([
@@ -2119,6 +2202,9 @@ export class Responder {
   private readonly defaultPersona: Persona;
   private readonly defaultGroupRules: string;
   private readonly defaultMemory: string | undefined;
+  private readonly memoryProvider:
+    ((request: ResponderMemoryRequest) => Promise<string | undefined>) | undefined;
+  private readonly memoryProviderTimeoutMs: number;
   private readonly defaultBotLabel: string | undefined;
   private readonly defaultSelfDisplayName: string | undefined;
   private readonly defaultKnownBotIds: readonly string[] | undefined;
@@ -2148,6 +2234,15 @@ export class Responder {
     this.defaultPersona = options.persona ?? DEFAULT_PERSONA;
     this.defaultGroupRules = options.groupRules ?? DEFAULT_GROUP_RULES;
     this.defaultMemory = options.memory;
+    this.memoryProvider = options.memoryProvider;
+    this.memoryProviderTimeoutMs = Math.max(
+      1,
+      options.memoryProviderTimeoutMs ?? RESPONDER_MEMORY_PROVIDER_TIMEOUT_MS,
+    );
+    this.memoryProviderTimeoutMs = Math.max(
+      1,
+      options.memoryProviderTimeoutMs ?? RESPONDER_MEMORY_PROVIDER_TIMEOUT_MS,
+    );
     this.defaultBotLabel = options.botLabel;
     this.defaultSelfDisplayName = options.selfDisplayName;
     this.defaultKnownBotIds = options.knownBotIds;
@@ -2156,6 +2251,69 @@ export class Responder {
     this.toolsConfig = options.toolsConfig ?? { ...DEFAULT_TOOLS_CONFIG };
     this.toolRegistry = options.toolRegistry;
     this.onLog = options.onLog;
+  }
+
+  /**
+   * Asks the memory provider for this turn's block, racing it against a timeout and the turn's
+   * abort signal. A missing provider, a throw, a rejection, a non-string, a blank result, a
+   * timeout or an abort all degrade to `undefined`: memory must never disturb a reply.
+   */
+  private async requestChatMemory(
+    participants: ReadonlyArray<{ userId: string; displayName: string }>,
+    platform: Platform,
+    groupId: string,
+    signal: AbortSignal | undefined,
+  ): Promise<string | undefined> {
+    const provider = this.memoryProvider;
+    if (provider === undefined) {
+      return undefined;
+    }
+    if (signal?.aborted === true) {
+      return undefined;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+
+    const pending = (async (): Promise<string | undefined> => {
+      try {
+        return await provider({ platform, groupId, participants });
+      } catch {
+        // The only rejection site: a late provider rejection is swallowed here, so it can
+        // never surface as an unhandled rejection after the timeout/abort path has won.
+        return undefined;
+      }
+    })();
+
+    const timeoutPromise = new Promise<string | undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), this.memoryProviderTimeoutMs);
+    });
+    const abortPromise =
+      signal !== undefined
+        ? new Promise<string | undefined>((resolve) => {
+            onAbort = () => resolve(undefined);
+            signal.addEventListener('abort', onAbort, { once: true });
+          })
+        : undefined;
+
+    try {
+      const value = await Promise.race(
+        abortPromise !== undefined
+          ? [pending, timeoutPromise, abortPromise]
+          : [pending, timeoutPromise],
+      );
+      if (typeof value !== 'string') {
+        return undefined;
+      }
+      return value.trim().length > 0 ? value : undefined;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      if (signal !== undefined && onAbort !== undefined) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
   }
 
   async respond(input: RespondTurnInput): Promise<ResponderTurnResult> {
@@ -2287,6 +2445,24 @@ export class Responder {
     );
     const allowedAtParticipants = collectAllowedAtParticipants(groupMessages, allowedAtSet);
 
+    const knownBotIdsForMemory = input.knownBotIds ?? this.defaultKnownBotIds;
+    const collectParticipants = (
+      contextMessages: readonly ChatMessage[],
+    ): Array<{ userId: string; displayName: string }> =>
+      collectMemoryParticipants({
+        messages: contextMessages,
+        triggerMessage: input.triggerMessage,
+        selfUserId: input.selfUserId,
+        ...(knownBotIdsForMemory !== undefined ? { knownBotIds: knownBotIdsForMemory } : {}),
+      });
+    const initialMemoryParticipants = collectParticipants(groupMessages);
+    const firstChatMemory = await this.requestChatMemory(
+      initialMemoryParticipants,
+      input.platform,
+      input.groupId,
+      input.signal,
+    );
+
     const allowedStickerEmotions = normalizeAllowedStickerEmotions(
       input.allowedStickerEmotions !== undefined ? [...input.allowedStickerEmotions] : undefined,
     );
@@ -2328,6 +2504,7 @@ export class Responder {
       allowedAtParticipants,
       ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
       ...(memory !== undefined ? { memory } : {}),
+      ...(firstChatMemory !== undefined ? { chatMemory: firstChatMemory } : {}),
       ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
       ...(infoToolsGuide !== undefined ? { infoToolsGuide } : {}),
     });
@@ -2385,6 +2562,7 @@ export class Responder {
         allowedAtParticipants,
         ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
         ...(memory !== undefined ? { memory } : {}),
+        ...(firstChatMemory !== undefined ? { chatMemory: firstChatMemory } : {}),
         ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
         infoToolsGuide: {
           maxRounds: this.toolsConfig.maxRounds,
@@ -2425,6 +2603,34 @@ export class Responder {
       });
     }
 
+    // Trimming may have dropped some speakers: recompute against what actually stayed.
+    let chatMemory = firstChatMemory;
+    const keptMemoryParticipants = collectParticipants(trimmed.keptMessages);
+    const sameParticipants =
+      keptMemoryParticipants.length === initialMemoryParticipants.length &&
+      keptMemoryParticipants.every(
+        (participant, index) => participant.userId === initialMemoryParticipants[index]?.userId,
+      );
+    if (!sameParticipants) {
+      // The abort guard lives inside `requestChatMemory`, so an aborted turn never calls the
+      // provider twice.
+      const secondChatMemory = await this.requestChatMemory(
+        keptMemoryParticipants,
+        input.platform,
+        input.groupId,
+        input.signal,
+      );
+      // Only adopt it when it cannot push the prompt past the reserved overhead.
+      const firstTokens =
+        firstChatMemory !== undefined ? estimateTextTokens(firstChatMemory, this.estimator) : 0;
+      const secondTokens =
+        secondChatMemory !== undefined ? estimateTextTokens(secondChatMemory, this.estimator) : 0;
+      chatMemory =
+        secondChatMemory !== undefined && secondTokens <= firstTokens
+          ? secondChatMemory
+          : undefined;
+    }
+
     const triggerShortId = trimmed.rendered.messageIdToShortId.get(input.triggerMessage.messageId);
     const finalPrompts = buildResponderPrompts({
       persona,
@@ -2438,6 +2644,7 @@ export class Responder {
       allowedAtParticipants,
       ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
       ...(memory !== undefined ? { memory } : {}),
+      ...(chatMemory !== undefined ? { chatMemory } : {}),
       ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
       ...(infoToolsGuide !== undefined
         ? {
@@ -3092,6 +3299,7 @@ export class Responder {
         allowedAtParticipants,
         ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
         ...(memory !== undefined ? { memory } : {}),
+        ...(chatMemory !== undefined ? { chatMemory } : {}),
         ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
         infoToolsGuide: {
           maxRounds,
@@ -3453,6 +3661,7 @@ export class Responder {
                 allowedAtParticipants,
                 ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
                 ...(memory !== undefined ? { memory } : {}),
+                ...(chatMemory !== undefined ? { chatMemory } : {}),
                 ...(effectiveDisplayName !== undefined
                   ? { selfDisplayName: effectiveDisplayName }
                   : {}),
@@ -3803,6 +4012,7 @@ export class Responder {
             allowedAtParticipants,
             ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
             ...(memory !== undefined ? { memory } : {}),
+            ...(chatMemory !== undefined ? { chatMemory } : {}),
             ...(effectiveDisplayName !== undefined
               ? { selfDisplayName: effectiveDisplayName }
               : {}),
@@ -3986,6 +4196,7 @@ export function createResponderFromConfig(params: {
   persona?: Persona;
   groupRules?: string;
   memory?: string;
+  memoryProvider?: (request: ResponderMemoryRequest) => Promise<string | undefined>;
   botLabel?: string;
   selfDisplayName?: string;
   stripInvalidAtUserId?: boolean;
@@ -4029,6 +4240,7 @@ export function createResponderFromConfig(params: {
     ...(params.persona !== undefined ? { persona: params.persona } : {}),
     ...(params.groupRules !== undefined ? { groupRules: params.groupRules } : {}),
     ...(params.memory !== undefined ? { memory: params.memory } : {}),
+    ...(params.memoryProvider !== undefined ? { memoryProvider: params.memoryProvider } : {}),
     ...(params.botLabel !== undefined ? { botLabel: params.botLabel } : {}),
     ...(params.selfDisplayName !== undefined ? { selfDisplayName: params.selfDisplayName } : {}),
     ...(params.onLog !== undefined ? { onLog: params.onLog } : {}),

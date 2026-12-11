@@ -15,21 +15,30 @@ import {
 } from '../core/events.js';
 import { DEFAULT_MIGRATIONS, runMigrations, type Migration } from './migrations.js';
 import {
+  GROUP_SUMMARY_MAX_CHARS,
   MEDIA_IMAGE_CATEGORIES,
+  MEMBER_NOTE_MAX_CHARS,
+  MEMORY_USAGE_RETENTION_HOURS,
   STICKER_EMOTION_VOCABULARY,
   type BlockAndRemoveStickerResult,
   type BudgetDaySummary,
   type BudgetGroupSummary,
   type BudgetUsageSnapshot,
+  type ClearGroupMemoryParams,
+  type ClearGroupMemoryResult,
+  type CountMessagesAfterOptions,
   type EnrichStickerMetadataInput,
   type ExtensionApprovalRecord,
+  type ForgetMemberMemoryResult,
   type GetGroupStateParams,
+  type GetGroupSummaryParams,
   type GetMediaAppearanceStatsOptions,
   type GetMessageMediaParams,
   type GetMessageParams,
   type GroupStateActivityOverride,
   type GroupStateRecord,
   type GroupStateSendabilityStatus,
+  type GroupSummaryRecord,
   type InsertMessageResult,
   type LinkMessageMediaParams,
   type ListMessageMediaParams,
@@ -37,7 +46,12 @@ import {
   type MediaAppearanceStats,
   type MediaImageCategory,
   type MediaRecord,
+  type MemberNoteRecord,
+  type MemoryGroupQueryParams,
+  type MemoryMemberParams,
+  type MemoryOptOutRecord,
   type MessageMediaRecord,
+  type MessageWithId,
   type RecallMessageParams,
   type RecallMessageResult,
   type ReconcileStaleBudgetParams,
@@ -55,7 +69,9 @@ import {
   type TryConsumeDailySendSlotResult,
   type UpdateMessageParams,
   type UpdateMessageResult,
+  type UpsertGroupSummaryParams,
   type UpsertMediaInput,
+  type UpsertMemberNoteParams,
   type UpsertStickerInput,
 } from './types.js';
 
@@ -95,12 +111,87 @@ function asPromise<T>(fn: () => T): Promise<T> {
   }
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+
+function requireMemoryKey(value: string, field: string): string {
+  if (typeof value !== 'string') {
+    throw new TypeError(`${field} must be a string`);
+  }
+  if (value.length === 0) {
+    throw new RangeError(`${field} must not be empty`);
+  }
+  return value;
+}
+
+function requireBoundedText(value: string, field: string, maxChars: number): string {
+  if (typeof value !== 'string') {
+    throw new TypeError(`${field} must be a string`);
+  }
+  const length = Array.from(value).length;
+  if (length > maxChars) {
+    throw new RangeError(`${field} must be at most ${maxChars} characters, got ${length}`);
+  }
+  return value;
+}
+
+function requireSafeNonNegativeInteger(value: number, field: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${field} must be a non-negative safe integer, got ${value}`);
+  }
+  return value;
+}
+
+function userFilterSql(userIds: readonly string[] | undefined): string {
+  if (userIds === undefined) {
+    return '';
+  }
+  const placeholders = userIds.map(() => '?').join(', ');
+  return ` AND user_id IN (${placeholders})`;
+}
+
+function rowToGroupSummary(row: Record<string, SQLOutputValue>): GroupSummaryRecord {
+  return {
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    summary: requireString(row, 'summary'),
+    coveredUntilId: requireNumber(row, 'covered_until_id'),
+    updatedAt: requireNumber(row, 'updated_at'),
+  };
+}
+
+function rowToMemberNote(row: Record<string, SQLOutputValue>): MemberNoteRecord {
+  return {
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    userId: requireString(row, 'user_id'),
+    note: requireString(row, 'note'),
+    updatedAt: requireNumber(row, 'updated_at'),
+  };
+}
+
+function rowToMemoryOptOut(row: Record<string, SQLOutputValue>): MemoryOptOutRecord {
+  return {
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    userId: requireString(row, 'user_id'),
+    createdAt: requireNumber(row, 'created_at'),
+  };
+}
+
 function requireString(row: Record<string, SQLOutputValue>, field: string): string {
   const value = row[field];
   if (typeof value !== 'string') {
     throw new Error(`Expected string column "${field}", got ${typeof value}`);
   }
   return value;
+}
+
+function requirePlatformColumn(row: Record<string, SQLOutputValue>): Platform {
+  const raw = requireString(row, 'platform');
+  if (!isPlatform(raw)) {
+    throw new Error(`Invalid platform stored in database: ${raw}`);
+  }
+  return raw;
 }
 
 function optionalString(row: Record<string, SQLOutputValue>, field: string): string | null {
@@ -2375,6 +2466,387 @@ export class SqliteStore implements Store {
     );
   }
 
+  getGroupSummary(params: GetGroupSummaryParams): Promise<GroupSummaryRecord | null> {
+    return asPromise(() => {
+      this.assertOpen();
+      const row = this.db
+        .prepare(
+          `
+          SELECT platform, group_id, summary, covered_until_id, updated_at
+          FROM group_summaries
+          WHERE platform = ? AND group_id = ?
+        `,
+        )
+        .get(params.platform, params.groupId);
+
+      return row === undefined ? null : rowToGroupSummary(row);
+    });
+  }
+
+  upsertGroupSummary(params: UpsertGroupSummaryParams): Promise<GroupSummaryRecord> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = params.platform;
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const summary = requireBoundedText(params.summary, 'summary', GROUP_SUMMARY_MAX_CHARS);
+        const coveredUntilId = requireSafeNonNegativeInteger(
+          params.coveredUntilId,
+          'coveredUntilId',
+        );
+        const updatedAt = requireSafeNonNegativeInteger(
+          params.updatedAt ?? Date.now(),
+          'updatedAt',
+        );
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO group_summaries (platform, group_id, summary, covered_until_id, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(platform, group_id) DO UPDATE SET
+              summary = excluded.summary,
+              covered_until_id = excluded.covered_until_id,
+              updated_at = excluded.updated_at
+          `,
+          )
+          .run(platform, groupId, summary, coveredUntilId, updatedAt);
+
+        return { platform, groupId, summary, coveredUntilId, updatedAt };
+      }),
+    );
+  }
+
+  listMemberNotes(params: MemoryGroupQueryParams): Promise<readonly MemberNoteRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      const userIds = params.userIds;
+      if (userIds !== undefined && userIds.length === 0) {
+        return [];
+      }
+      const rows = this.db
+        .prepare(
+          `
+          SELECT platform, group_id, user_id, note, updated_at
+          FROM member_notes
+          WHERE platform = ? AND group_id = ?${userFilterSql(userIds)}
+          ORDER BY user_id ASC
+        `,
+        )
+        .all(params.platform, params.groupId, ...(userIds ?? []));
+
+      return rows.map((row) => rowToMemberNote(row));
+    });
+  }
+
+  upsertMemberNote(params: UpsertMemberNoteParams): Promise<MemberNoteRecord | null> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = params.platform;
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const userId = requireMemoryKey(params.userId, 'userId');
+        const note = requireBoundedText(params.note, 'note', MEMBER_NOTE_MAX_CHARS);
+        const updatedAt = requireSafeNonNegativeInteger(
+          params.updatedAt ?? Date.now(),
+          'updatedAt',
+        );
+
+        // The opt-out check lives in the same statement: a member who ran /forget me while the
+        // job was running must never get a note written back by that job.
+        const result = this.db
+          .prepare(
+            `
+            INSERT INTO member_notes (platform, group_id, user_id, note, updated_at)
+            SELECT ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (
+              SELECT 1 FROM memory_optout
+              WHERE platform = ? AND group_id = ? AND user_id = ?
+            )
+            ON CONFLICT(platform, group_id, user_id) DO UPDATE SET
+              note = excluded.note,
+              updated_at = excluded.updated_at
+          `,
+          )
+          .run(platform, groupId, userId, note, updatedAt, platform, groupId, userId);
+
+        if (Number(result.changes) === 0) {
+          return null;
+        }
+
+        return { platform, groupId, userId, note, updatedAt };
+      }),
+    );
+  }
+
+  isMemoryOptedOut(params: MemoryMemberParams): Promise<boolean> {
+    return asPromise(() => {
+      this.assertOpen();
+      const row = this.db
+        .prepare(
+          `
+          SELECT 1 AS opted_out
+          FROM memory_optout
+          WHERE platform = ? AND group_id = ? AND user_id = ?
+        `,
+        )
+        .get(params.platform, params.groupId, params.userId);
+
+      return row !== undefined;
+    });
+  }
+
+  listMemoryOptOuts(params: MemoryGroupQueryParams): Promise<readonly MemoryOptOutRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      const userIds = params.userIds;
+      if (userIds !== undefined && userIds.length === 0) {
+        return [];
+      }
+      const rows = this.db
+        .prepare(
+          `
+          SELECT platform, group_id, user_id, created_at
+          FROM memory_optout
+          WHERE platform = ? AND group_id = ?${userFilterSql(userIds)}
+          ORDER BY user_id ASC
+        `,
+        )
+        .all(params.platform, params.groupId, ...(userIds ?? []));
+
+      return rows.map((row) => rowToMemoryOptOut(row));
+    });
+  }
+
+  forgetMemberMemory(params: MemoryMemberParams): Promise<ForgetMemberMemoryResult> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = params.platform;
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const userId = requireMemoryKey(params.userId, 'userId');
+
+        const deleted = this.db
+          .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ? AND user_id = ?')
+          .run(platform, groupId, userId);
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO memory_optout (platform, group_id, user_id, created_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(platform, group_id, user_id) DO NOTHING
+          `,
+          )
+          .run(platform, groupId, userId, Date.now());
+
+        return { deletedNotes: Number(deleted.changes) };
+      }),
+    );
+  }
+
+  rememberMember(params: MemoryMemberParams): Promise<boolean> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = params.platform;
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const userId = requireMemoryKey(params.userId, 'userId');
+
+        const res = this.db
+          .prepare('DELETE FROM memory_optout WHERE platform = ? AND group_id = ? AND user_id = ?')
+          .run(platform, groupId, userId);
+
+        return Number(res.changes) > 0;
+      }),
+    );
+  }
+
+  clearGroupMemory(params: ClearGroupMemoryParams): Promise<ClearGroupMemoryResult> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = params.platform;
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const clearedAt = requireSafeNonNegativeInteger(
+          params.clearedAt ?? Date.now(),
+          'clearedAt',
+        );
+
+        const existingRow = this.db
+          .prepare(
+            'SELECT summary, covered_until_id FROM group_summaries WHERE platform = ? AND group_id = ?',
+          )
+          .get(platform, groupId);
+        const existingSummary =
+          existingRow === undefined ? undefined : requireString(existingRow, 'summary');
+        const existingCoveredUntilId =
+          existingRow === undefined ? 0 : requireNumber(existingRow, 'covered_until_id');
+        const deletedSummary =
+          existingSummary !== undefined && existingSummary.trim().length > 0 ? 1 : 0;
+
+        const notes = this.db
+          .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ?')
+          .run(platform, groupId);
+
+        const maxRow = this.db
+          .prepare(
+            'SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE platform = ? AND group_id = ?',
+          )
+          .get(platform, groupId);
+        const maxId = maxRow === undefined ? 0 : requireNumber(maxRow, 'max_id');
+
+        if (maxId > 0) {
+          // Keep a tombstone so the next job starts after the newest message instead of
+          // re-summarizing history that was just forgotten.
+          const watermark = Math.max(maxId, existingCoveredUntilId);
+          this.db
+            .prepare(
+              `
+              INSERT INTO group_summaries (platform, group_id, summary, covered_until_id, updated_at)
+              VALUES (?, ?, '', ?, ?)
+              ON CONFLICT(platform, group_id) DO UPDATE SET
+                summary = excluded.summary,
+                covered_until_id = excluded.covered_until_id,
+                updated_at = excluded.updated_at
+            `,
+            )
+            .run(platform, groupId, watermark, clearedAt);
+        } else {
+          // No stored messages: nothing could be resurrected, so drop the row entirely.
+          this.db
+            .prepare('DELETE FROM group_summaries WHERE platform = ? AND group_id = ?')
+            .run(platform, groupId);
+        }
+
+        return {
+          deletedSummary,
+          deletedNotes: Number(notes.changes),
+        };
+      }),
+    );
+  }
+
+  pruneExpiredMemberNotes(cutoffMs: number): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const cutoff = requireSafeNonNegativeInteger(cutoffMs, 'cutoffMs');
+        const res = this.db
+          .prepare(
+            `
+            DELETE FROM member_notes
+            WHERE COALESCE(
+              (
+                SELECT MAX(m.timestamp)
+                FROM messages m
+                WHERE m.platform = member_notes.platform
+                  AND m.group_id = member_notes.group_id
+                  AND m.sender_id = member_notes.user_id
+              ),
+              member_notes.updated_at
+            ) < ?
+          `,
+          )
+          .run(cutoff);
+
+        return Number(res.changes);
+      }),
+    );
+  }
+
+  addMemoryUsage(hourStart: number, tokens: number): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const hour = requireSafeNonNegativeInteger(hourStart, 'hourStart');
+        const increment = requireSafeNonNegativeInteger(tokens, 'tokens');
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO memory_usage (hour_start, tokens)
+            VALUES (?, ?)
+            ON CONFLICT(hour_start) DO UPDATE SET tokens = memory_usage.tokens + excluded.tokens
+          `,
+          )
+          .run(hour, increment);
+
+        this.db
+          .prepare('DELETE FROM memory_usage WHERE hour_start < ?')
+          .run(hour - MEMORY_USAGE_RETENTION_HOURS * HOUR_MS);
+
+        const row = this.db
+          .prepare('SELECT tokens FROM memory_usage WHERE hour_start = ?')
+          .get(hour);
+
+        return requireNumber(row ?? {}, 'tokens');
+      }),
+    );
+  }
+
+  getMemoryUsage(hourStart: number): Promise<number> {
+    return asPromise(() => {
+      this.assertOpen();
+      const hour = requireSafeNonNegativeInteger(hourStart, 'hourStart');
+      const row = this.db.prepare('SELECT tokens FROM memory_usage WHERE hour_start = ?').get(hour);
+
+      return row === undefined ? 0 : requireNumber(row, 'tokens');
+    });
+  }
+
+  countMessagesAfter(
+    platform: Platform,
+    groupId: string,
+    afterId: number,
+    options: CountMessagesAfterOptions = {},
+  ): Promise<number> {
+    return asPromise(() => {
+      this.assertOpen();
+      const after = requireSafeNonNegativeInteger(afterId, 'afterId');
+      const excludeSelfSql = options.excludeSelf === true ? ' AND is_self = 0' : '';
+      const row = this.db
+        .prepare(
+          `
+          SELECT COUNT(*) AS cnt
+          FROM messages
+          WHERE platform = ? AND group_id = ? AND id > ?${excludeSelfSql}
+        `,
+        )
+        .get(platform, groupId, after);
+
+      return row === undefined ? 0 : requireNumber(row, 'cnt');
+    });
+  }
+
+  listMessagesAfter(
+    platform: Platform,
+    groupId: string,
+    afterId: number,
+    limit: number,
+  ): Promise<readonly MessageWithId[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      const after = requireSafeNonNegativeInteger(afterId, 'afterId');
+      if (!Number.isInteger(limit) || limit < 0) {
+        throw new RangeError(`limit must be a non-negative integer, got: ${limit}`);
+      }
+      if (limit === 0) {
+        return [];
+      }
+
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            id, platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
+            timestamp, segments_json, reply_to, is_self,
+            revision, recalled, recalled_at, recalled_by
+          FROM messages
+          WHERE platform = ? AND group_id = ? AND id > ?
+          ORDER BY id ASC
+          LIMIT ?
+        `,
+        )
+        .all(platform, groupId, after, limit);
+
+      return rows.map((row) => ({ id: requireNumber(row, 'id'), ...rowToChatMessage(row) }));
+    });
+  }
+
   close(): Promise<void> {
     return asPromise(() => {
       if (this.closed) {
@@ -2384,7 +2856,6 @@ export class SqliteStore implements Store {
       this.db.close();
     });
   }
-
   /** Helper intended for diagnostics and tests (e.g. checking PRAGMA settings). */
   getJournalMode(): string {
     this.assertOpen();

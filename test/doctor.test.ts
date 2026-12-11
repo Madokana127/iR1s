@@ -1638,6 +1638,183 @@ tools:
     }
   });
 
+  it('m4-5: checks memory section and llm.slots.memory in doctor (disabled, chat fallback, dedicated slot, missing/unreachable provider)', async () => {
+    const temp = createTempDir();
+    const server = await startLocalServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('ok');
+    });
+    const refused = await getSharedRefusedPort();
+
+    try {
+      const dataDir = path.join(temp.dir, 'data');
+      const baseYaml = `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-memory
+  slots:
+    chat: { provider: local-mock, model: chat-model }
+    vision: { provider: local-mock, model: vision-model }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+`;
+
+      // 1) Disabled by default: one-liner, still ok.
+      const offCfg = path.join(temp.dir, 'memory-off.yaml');
+      writeFileSync(offCfg, baseYaml, 'utf8');
+      const offReport = await runDoctor({ configPath: offCfg, probeTimeoutMs: 1000 });
+      const offText = formatFullDoctorReport(offReport);
+      expect(offReport.memory).not.toBeNull();
+      expect(offReport.memory?.enabled).toBe(false);
+      expect(offReport.memory?.ok).toBe(true);
+      expect(offReport.memory?.usesDedicatedSlot).toBe(false);
+      expect(offText).toContain('群聊记忆 (memory): 未启用 (memory.enabled=false)');
+
+      // 2) Enabled without llm.slots.memory: falls back to the chat slot.
+      const fallbackCfg = path.join(temp.dir, 'memory-fallback.yaml');
+      writeFileSync(fallbackCfg, `${baseYaml}memory:\n  enabled: true\n`, 'utf8');
+      const fallbackReport = await runDoctor({ configPath: fallbackCfg, probeTimeoutMs: 1000 });
+      const fallbackText = formatFullDoctorReport(fallbackReport);
+      expect(fallbackReport.memory?.usesDedicatedSlot).toBe(false);
+      expect(fallbackReport.memory?.slotProvider).toBe('local-mock');
+      expect(fallbackReport.memory?.slotModel).toBe('chat-model');
+      expect(fallbackReport.memory?.providerReachable).toBe(true);
+      expect(fallbackReport.memory?.ok).toBe(true);
+      expect(fallbackText).toContain('槽位=chat(回退)');
+      expect(fallbackText).toContain('未单独配置 llm.slots.memory，将复用 chat 槽位');
+      expect(fallbackText).toContain('触发阈值=60条/30分钟');
+      expect(fallbackText).toContain('每小时上限=20000');
+      expect(fallbackText).toContain('备注过期=60天');
+
+      // 3) Dedicated slot, profiles on, privacy filter off.
+      const dedicatedCfg = path.join(temp.dir, 'memory-dedicated.yaml');
+      writeFileSync(
+        dedicatedCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-memory-dedicated
+  slots:
+    chat: { provider: local-mock, model: chat-model }
+    vision: { provider: local-mock, model: vision-model }
+    memory: { provider: local-mock, model: memory-model }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+memory:
+  enabled: true
+  privacyFilter: false
+  profiles:
+    enabled: true
+`,
+        'utf8',
+      );
+      const dedicatedReport = await runDoctor({
+        configPath: dedicatedCfg,
+        probeTimeoutMs: 1000,
+      });
+      const dedicatedText = formatFullDoctorReport(dedicatedReport);
+      expect(dedicatedReport.memory?.usesDedicatedSlot).toBe(true);
+      expect(dedicatedReport.memory?.slotProvider).toBe('local-mock');
+      expect(dedicatedReport.memory?.slotModel).toBe('memory-model');
+      expect(dedicatedReport.memory?.profilesEnabled).toBe(true);
+      expect(dedicatedReport.memory?.privacyFilter).toBe(false);
+      expect(dedicatedReport.memory?.ok).toBe(true);
+      expect(dedicatedText).toContain('槽位=memory');
+      expect(dedicatedText).toContain('provider=local-mock, model=memory-model');
+      expect(dedicatedText).toContain('成员备注=开启');
+      expect(dedicatedText).toContain('隐私过滤=关闭');
+      expect(dedicatedText).toContain('已关闭 memory.privacyFilter（宿主隐私过滤）');
+      expect(dedicatedText).toContain('已开启成员备注（profiles.enabled=true）');
+
+      // 4) Memory slot references a provider that does not exist: config itself is invalid.
+      const missingCfg = path.join(temp.dir, 'memory-missing-provider.yaml');
+      writeFileSync(
+        missingCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-memory-missing
+  slots:
+    chat: { provider: local-mock, model: chat-model }
+    vision: { provider: local-mock, model: vision-model }
+    memory: { provider: missing-provider, model: memory-model }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+memory:
+  enabled: true
+`,
+        'utf8',
+      );
+      const missingReport = await runDoctor({ configPath: missingCfg, probeTimeoutMs: 1000 });
+      expect(missingReport.ok).toBe(false);
+      expect(missingReport.config.ok).toBe(false);
+      expect(missingReport.memory).toBeNull();
+      expect(formatFullDoctorReport(missingReport)).toContain(
+        '群聊记忆 (memory): 跳过（请先修复配置）',
+      );
+
+      // 5) Dedicated memory provider is unreachable.
+      const unreachableCfg = path.join(temp.dir, 'memory-unreachable.yaml');
+      writeFileSync(
+        unreachableCfg,
+        `
+llm:
+  providers:
+    - name: local-mock
+      kind: openai
+      baseUrl: ${server.baseUrl}/v1
+      apiKey: sk-doc-memory-ok
+    - name: refused-mock
+      kind: openai
+      baseUrl: ${refused.baseUrl}/v1
+      apiKey: sk-doc-memory-refused
+  slots:
+    chat: { provider: local-mock, model: chat-model }
+    vision: { provider: local-mock, model: vision-model }
+    memory: { provider: refused-mock, model: memory-model }
+store:
+  dataDir: ${dataDir}
+groups:
+  allowlist:
+    - "10001"
+memory:
+  enabled: true
+`,
+        'utf8',
+      );
+      const unreachableReport = await runDoctor({
+        configPath: unreachableCfg,
+        probeTimeoutMs: 1000,
+      });
+      const unreachableText = formatFullDoctorReport(unreachableReport);
+      expect(unreachableReport.memory?.providerReachable).toBe(false);
+      expect(unreachableReport.memory?.ok).toBe(false);
+      expect(unreachableReport.ok).toBe(false);
+      expect(unreachableText).toContain('provider=refused-mock');
+    } finally {
+      await server.close();
+      temp.cleanup();
+    }
+  });
+
   it('m4-2: checks bot extensions.yaml and read-only approval statuses in doctor without mutating files or taking lock', async () => {
     const temp = createTempDir();
     const server = await startLocalServer((_req, res) => {

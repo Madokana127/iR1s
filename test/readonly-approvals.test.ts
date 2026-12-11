@@ -142,10 +142,10 @@ describe('readExtensionApprovalsReadOnly', () => {
         await liveStore.close();
       }
 
-      // 3) Verify user_version remained 13 and plugs directly into stage A resolveExtensions
+      // 3) Verify user_version remained 14 and plugs directly into stage A resolveExtensions
       const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        expect(readUserVersion(verifyDb)).toBe(13);
+        expect(readUserVersion(verifyDb)).toBe(14);
       } finally {
         verifyDb.close();
       }

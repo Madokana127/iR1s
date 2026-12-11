@@ -1,0 +1,45 @@
+export {
+  DEFAULT_PER_MESSAGE_MAX_CHARS,
+  ROBOT_SPEAKER_LABEL,
+  ANONYMOUS_MEMBER_LABEL,
+  buildMemoryJobInput,
+  type BuildMemoryJobInputOptions,
+  type MemoryJobInput,
+} from './job-input.js';
+export {
+  containsSensitiveMemoryContent,
+  parseMemoryJobOutput,
+  type MemoryJobOutputFailureReason,
+  type ParseMemoryJobOutputOptions,
+  type ParseMemoryJobOutputResult,
+  type ParsedMemoryNote,
+} from './job-output.js';
+export {
+  MEMORY_BASE_BACKOFF_MS,
+  MEMORY_BUDGET_BACKOFF_MS,
+  MEMORY_BUDGET_GROUP_KEY,
+  MEMORY_DEFAULT_MAX_OUTPUT_TOKENS,
+  MEMORY_DEFAULT_SCAN_INTERVAL_MS,
+  MEMORY_PRUNE_INTERVAL_MS,
+  MEMORY_JOB_TEMPERATURE,
+  MEMORY_JOB_TIMEOUT_MS,
+  MEMORY_MAX_BACKOFF_MS,
+  MEMORY_MAX_BATCH_FAILURES,
+  MEMORY_MAX_MESSAGES_PER_JOB,
+  MemoryService,
+  type MemoryGroupRef,
+  type MemoryLogEntry,
+  type MemoryRunOutcome,
+  type MemoryRunResult,
+  type MemoryServiceEvent,
+  type MemoryServiceOptions,
+} from './service.js';
+export {
+  MEMORY_INJECTION_HEADER,
+  MEMORY_INJECTION_MAX_PARTICIPANTS,
+  MEMORY_INJECTION_NICKNAME_MAX_CHARS,
+  MEMORY_INJECTION_USER_ID_MAX_CHARS,
+  renderMemoryBlock,
+  type MemoryInjectionNote,
+  type RenderMemoryBlockOptions,
+} from './inject.js';

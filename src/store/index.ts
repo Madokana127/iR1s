@@ -22,6 +22,12 @@ export {
   type ReadExtensionApprovalsOptions,
   type ReadOnlyExtensionApprovalsResult,
 } from './readonly-approvals.js';
+export {
+  readMemorySnapshotReadOnly,
+  type MemoryGroupSnapshot,
+  type ReadMemorySnapshotOptions,
+  type ReadOnlyMemorySnapshotResult,
+} from './readonly-memory.js';
 export { SqliteStore, type SqliteStoreOptions } from './sqlite-store.js';
 export type {
   BlockAndRemoveStickerResult,

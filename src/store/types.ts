@@ -315,6 +315,112 @@ export interface RecordExtensionApprovalParams {
   readonly approvedAt?: number;
 }
 
+/** Storage-layer hard cap for a group summary (product limit is lower). */
+export const GROUP_SUMMARY_MAX_CHARS = 2000;
+
+/** Storage-layer hard cap for a member note (product limit is lower). */
+export const MEMBER_NOTE_MAX_CHARS = 1000;
+
+/** Hours of hourly memory token usage kept on disk; older rows are pruned on write. */
+export const MEMORY_USAGE_RETENTION_HOURS = 48;
+
+export interface GetGroupSummaryParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+}
+
+export interface GroupSummaryRecord {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly summary: string;
+  /** `messages.id` of the newest message already covered by `summary`. */
+  readonly coveredUntilId: number;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly updatedAt: number;
+}
+
+export interface UpsertGroupSummaryParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly summary: string;
+  readonly coveredUntilId: number;
+  /** Unix epoch timestamp in milliseconds (defaults to current time). */
+  readonly updatedAt?: number;
+}
+
+export interface MemberNoteRecord {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+  readonly note: string;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly updatedAt: number;
+}
+
+export interface UpsertMemberNoteParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+  readonly note: string;
+  /** Unix epoch timestamp in milliseconds (defaults to current time). */
+  readonly updatedAt?: number;
+}
+
+/** Group-scoped memory read/list parameters, optionally narrowed to given user IDs. */
+export interface MemoryGroupQueryParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  /** When provided (including an empty list), only these user IDs are considered. */
+  readonly userIds?: readonly string[];
+}
+
+export interface MemoryMemberParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+}
+
+export interface MemoryOptOutRecord {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly createdAt: number;
+}
+
+export interface ForgetMemberMemoryResult {
+  /** Number of member notes deleted. */
+  readonly deletedNotes: number;
+}
+
+export interface ClearGroupMemoryResult {
+  /** Number of group summary rows deleted (0 or 1). */
+  readonly deletedSummary: number;
+  /** Number of member notes deleted for the group. */
+  readonly deletedNotes: number;
+}
+
+/**
+ * Clears one group's memory. When the group still has messages the store keeps an empty
+ * tombstone summary whose `coveredUntilId` is the highest stored message ID, so a later
+ * background job can never re-summarize history that was just forgotten.
+ */
+export interface ClearGroupMemoryParams extends GetGroupSummaryParams {
+  /** Timestamp written to the tombstone row (defaults to `Date.now()`). */
+  readonly clearedAt?: number;
+}
+
+export interface CountMessagesAfterOptions {
+  /** When true, messages sent by the bot itself (`is_self = 1`) are not counted. */
+  readonly excludeSelf?: boolean;
+}
+
+/** A stored chat message with its internal auto-increment row ID. */
+export interface MessageWithId extends ChatMessage {
+  /** `messages.id` (monotonic auto-increment). */
+  readonly id: number;
+}
+
 export interface Store {
   /** Idempotently inserts a chat message keyed by (platform, groupId, messageId). */
   insertMessage(message: ChatMessage): Promise<InsertMessageResult>;
@@ -448,6 +554,68 @@ export interface Store {
 
   /** Revokes all approval records for `extensionId` and returns the number of rows removed. */
   revokeExtensionApprovals?(extensionId: string): Promise<number>;
+
+  /** Reads the rolling summary for one group, or null when no summary exists. */
+  getGroupSummary?(params: GetGroupSummaryParams): Promise<GroupSummaryRecord | null>;
+
+  /** Inserts or replaces the rolling summary for one group and returns the stored record. */
+  upsertGroupSummary?(params: UpsertGroupSummaryParams): Promise<GroupSummaryRecord>;
+
+  /** Lists member notes for one group ordered by user ID, optionally filtered by `userIds`. */
+  listMemberNotes?(params: MemoryGroupQueryParams): Promise<readonly MemberNoteRecord[]>;
+
+  /**
+   * Inserts or replaces the note for one member in one group and returns the stored record,
+   * or null when the member has opted out of memory in that group (checked atomically).
+   */
+  upsertMemberNote?(params: UpsertMemberNoteParams): Promise<MemberNoteRecord | null>;
+
+  /** Returns true when the member opted out of memory in that group. */
+  isMemoryOptedOut?(params: MemoryMemberParams): Promise<boolean>;
+
+  /** Lists opt-out records for one group ordered by user ID, optionally filtered by `userIds`. */
+  listMemoryOptOuts?(params: MemoryGroupQueryParams): Promise<readonly MemoryOptOutRecord[]>;
+
+  /** Deletes the member's note and records the opt-out in one transaction. */
+  forgetMemberMemory?(params: MemoryMemberParams): Promise<ForgetMemberMemoryResult>;
+
+  /** Clears an opt-out record (the deleted note is not restored). Returns true when one existed. */
+  rememberMember?(params: MemoryMemberParams): Promise<boolean>;
+
+  /**
+   * Deletes the group summary and all member notes of the group in one transaction (opt-outs
+   * stay). When the group still has messages an empty tombstone summary keeps the covered
+   * watermark at the newest message ID so cleared history cannot be summarized again.
+   */
+  clearGroupMemory?(params: ClearGroupMemoryParams): Promise<ClearGroupMemoryResult>;
+
+  /**
+   * Deletes member notes whose last activity is older than `cutoffMs`. Activity is the member's newest
+   * message timestamp in that group, falling back to the note's `updated_at`. Returns rows deleted.
+   */
+  pruneExpiredMemberNotes?(cutoffMs: number): Promise<number>;
+
+  /** Adds hourly memory token usage (returns the accumulated total) and prunes old hourly rows. */
+  addMemoryUsage?(hourStart: number, tokens: number): Promise<number>;
+
+  /** Returns hourly memory token usage for `hourStart` (0 when absent). */
+  getMemoryUsage?(hourStart: number): Promise<number>;
+
+  /** Counts stored messages of a group with `messages.id > afterId`. */
+  countMessagesAfter?(
+    platform: Platform,
+    groupId: string,
+    afterId: number,
+    options?: CountMessagesAfterOptions,
+  ): Promise<number>;
+
+  /** Lists stored messages of a group with `messages.id > afterId` in ascending ID order. */
+  listMessagesAfter?(
+    platform: Platform,
+    groupId: string,
+    afterId: number,
+    limit: number,
+  ): Promise<readonly MessageWithId[]>;
 
   /** Closes underlying storage resources. */
   close(): Promise<void>;

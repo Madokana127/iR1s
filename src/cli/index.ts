@@ -5,6 +5,7 @@ import { runCaptureCommand } from './capture.js';
 import { formatFullDoctorReport, runDoctor } from './doctor.js';
 import { runExtCommand } from './ext.js';
 import { runInitBotCommand } from './init-bot.js';
+import { runMemoryCommand } from './memory.js';
 import { readPackageVersion } from './package-meta.js';
 import { runQqbotProbeCommand } from './qqbot-probe.js';
 import { runBotCommand } from './run.js';
@@ -48,25 +49,28 @@ export function formatHelpText(): string {
     '  qqbot-probe   只读连接官方 QQ Bot 网关，记录全量原始帧并输出事件与字段统计摘要',
     '  stickers      管理本地表情包库：stickers list | stickers remove <哈希前缀>',
     '  ext           管理独立 bot 扩展配置与确认记录：ext list | show <id> | approve <id> [--yes] | revoke <id>（均需 --bot）',
+    '  memory        查看或清空群记忆：memory show --bot <目录> [--group <群ID>] [--platform <sim|onebot11|qqbot>] | memory forget --bot <目录> --group <群ID> [--user <用户ID>] [--yes]',
     '',
     '选项:',
     '  -h, --help            显示帮助信息',
     '  -v, --version         显示版本号',
     '  -c, --config <path>   [doctor | run | sim --llm | stickers] 指定配置文件路径（不能与 --bot 同用）',
-    '      --bot <dir>       [doctor | run | stickers | set-secret | ext] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
+    '      --bot <dir>       [doctor | run | stickers | set-secret | ext | memory] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
     '      --force           [set-secret] 覆盖已存在的密钥文件（非交互管道模式必须显式指定）',
-    '      --yes             [ext approve] 非交互模式下跳过二次确认直接写入扩展确认记录',
+    '      --yes             [ext approve | memory forget] 非交互模式下跳过二次确认直接写入',
     '      --online          [doctor] 允许对 qqbot 执行一次只读 getAppAccessToken 连通性检查（默认不联网）',
     '      --vision          [doctor] 使用程序生成的合成图按分类关/开各调用一次视觉槽位，输出截断与解析诊断',
     '      --show-output     [doctor --vision] 额外打印合成图视觉探测的模型原始输出',
     '  -a, --adapter <kind>  [run] 指定适配器类型：sim（默认）| qqbot',
     '  -s, --script <path>   [sim] 从 JSONL 剧本文件回放消息',
     '  -i, --interval <ms>   [sim] 剧本回放默认消息间隔（毫秒，默认 500）',
-    '  -g, --group <id>      [sim | run] 模拟群号（默认 sim-group-1）',
+    '  -g, --group <id>      [sim | run | memory] 群号（sim 默认 sim-group-1；memory show 用作过滤，forget 必填）',
     '      --bot-name <name> [sim] 指定模拟群中的机器人显示名（仅改显示名，不改人设名）',
     '      --llm             [sim] 启用完整 M1 对话内核并调用配置的大模型',
     '      --verbose         [sim --llm | run] 打印门控决定、候选回复与脱敏入站摘要（含隐私提醒；默认截断正文与缩写 openid）',
     '      --show-content    [sim --llm | run] 需配合 --verbose 使用，关闭入站脱敏并在日志输出完整正文与完整 openid（高隐私风险）',
+    '      --platform <kind>        [memory] 记忆平台：sim | onebot11 | qqbot（memory forget 省略时取配置的 adapter）',
+    '      --user <id>              [memory forget] 只删除该成员的备注并登记退出（省略则清空整群记忆）',
     '      --ws <url>               [capture] OneBot 11 正向 WebSocket 地址（ws:// 或 wss://）',
     '      --token-env <var>        [capture] 从指定环境变量读取连接令牌（绝不进日志；与 --token-file 互斥）',
     '      --token-file <path>      [capture] 从本地文件读取连接令牌（去掉首尾空白；Windows 建议放在个人用户目录）',
@@ -102,6 +106,10 @@ export function formatHelpText(): string {
     '  [img:路径]            附带图片路径或 URL',
     '  [sticker:路径]        附带表情包路径或 URL',
     '  /mute /unmute /usage /activity   管理员指令（需在配置 admin.users 中登记，sim 需带 [uid:ID]）',
+    '',
+    'memory show 输出说明:',
+    '  显示记忆配置与逐群摘要/成员备注/已退出成员数；摘要与备注来自群聊，打印前会剥离 ANSI 与控件字符。',
+    '  memory show 只读无锁，可在 bot 运行时使用；memory forget 需要先停止 bot。',
   ].join('\n');
 }
 
@@ -141,6 +149,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
     'list-groups'?: boolean;
     force?: boolean;
     yes?: boolean;
+    platform?: string;
+    user?: string;
   };
   let positionals: string[];
 
@@ -182,6 +192,8 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
         'list-groups': { type: 'boolean' },
         force: { type: 'boolean' },
         yes: { type: 'boolean' },
+        platform: { type: 'string' },
+        user: { type: 'string' },
       },
       allowPositionals: true,
       strict: true,
@@ -236,6 +248,17 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
   if (command === undefined) {
     io.stdout(formatHelpText());
     return 0;
+  }
+
+  if (command !== 'memory') {
+    if (values.platform !== undefined) {
+      io.stderr('--platform 仅用于 memory 子命令');
+      return 1;
+    }
+    if (values.user !== undefined) {
+      io.stderr('--user 仅用于 memory forget 子命令');
+      return 1;
+    }
   }
 
   const hasProbeFlags =
@@ -682,6 +705,77 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       info: io.stdout,
       errorOut: io.stderr,
     });
+  }
+
+  if (command === 'memory') {
+    if (
+      values.online === true ||
+      values.vision === true ||
+      values['show-output'] === true ||
+      values.adapter !== undefined ||
+      values.script !== undefined ||
+      values.interval !== undefined ||
+      values['bot-name'] !== undefined ||
+      values.llm === true ||
+      values.verbose === true ||
+      values['show-content'] === true ||
+      values.force === true ||
+      hasCaptureFlags ||
+      hasProbeFlags
+    ) {
+      io.stderr(
+        'memory 子命令不支持 --online / --vision / --show-output / --adapter / --script / --interval / --bot-name / --llm / --verbose / --show-content / --force / capture / qqbot-probe 相关选项',
+      );
+      return 1;
+    }
+
+    const [subcommand, ...subRest] = rest;
+    if (subcommand === 'show') {
+      if (subRest.length > 0) {
+        io.stderr(`memory show 不接受多余参数: ${subRest.join(' ')}`);
+        return 1;
+      }
+      return await runMemoryCommand({
+        action: 'show',
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        ...(values.config !== undefined ? { configPath: values.config } : {}),
+        ...(values.group !== undefined ? { groupId: values.group } : {}),
+        ...(values.platform !== undefined ? { platform: values.platform } : {}),
+        ...(values.user !== undefined ? { user: values.user } : {}),
+        ...(values.yes === true ? { yes: true } : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    if (subcommand === 'forget') {
+      if (subRest.length > 0) {
+        io.stderr(`memory forget 不接受多余参数: ${subRest.join(' ')}`);
+        return 1;
+      }
+      return await runMemoryCommand({
+        action: 'forget',
+        ...(values.bot !== undefined ? { botDir: values.bot } : {}),
+        ...(values.config !== undefined ? { configPath: values.config } : {}),
+        ...(values.group !== undefined ? { groupId: values.group } : {}),
+        ...(values.platform !== undefined ? { platform: values.platform } : {}),
+        ...(values.user !== undefined ? { user: values.user } : {}),
+        ...(values.yes === true ? { yes: true } : {}),
+        ...(io.stdin !== undefined ? { input: io.stdin } : {}),
+        ...(io.promptWrite !== undefined
+          ? { promptWrite: io.promptWrite }
+          : io === DEFAULT_IO
+            ? { promptWrite: (chunk: string) => process.stdout.write(chunk) }
+            : {}),
+        info: io.stdout,
+        errorOut: io.stderr,
+      });
+    }
+
+    io.stderr(
+      `用法: ${APP_SLUG} memory <show | forget> --bot <目录>（show 支持 --group/--platform；forget 需 --group，可加 --user/--yes）`,
+    );
+    return 1;
   }
 
   if (command === 'stickers') {

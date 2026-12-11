@@ -3,12 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { RawAppConfigSchema } from '../src/config/schema.js';
+import { DEFAULT_MEMORY_CONFIG, RawAppConfigSchema } from '../src/config/schema.js';
 import {
   APP_NAME,
   APP_SLUG,
   ConfigError,
   ConfigValidationError,
+  createAppConfigWithDefaults,
   DEFAULT_ADMIN_CONFIG,
   DEFAULT_BEHAVIOR_CONFIG,
   DEFAULT_BUDGET_CONFIG,
@@ -2214,5 +2215,346 @@ tools:
     } finally {
       temp.cleanup();
     }
+  });
+});
+
+describe('memory config section', () => {
+  const llmOnlyYaml = `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-memory-test-1234
+  slots:
+    chat:
+      provider: only
+      model: chat-model
+    vision:
+      provider: only
+      model: vision-model
+`;
+
+  const llmOnlyInput = {
+    llm: {
+      providers: [
+        {
+          name: 'only',
+          kind: 'openai' as const,
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-memory-test-1234',
+        },
+      ],
+      slots: {
+        chat: { provider: 'only', model: 'chat-model' },
+        vision: { provider: 'only', model: 'vision-model' },
+      },
+    },
+  };
+
+  it('defaults to a disabled memory section on a minimal llm-only config', () => {
+    const temp = createTempDir();
+    try {
+      const file = path.join(temp.dir, 'minimal.yaml');
+      writeFileSync(file, llmOnlyYaml, 'utf8');
+
+      const loaded = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(loaded.config.memory).toEqual(DEFAULT_MEMORY_CONFIG);
+      expect(loaded.config.memory.enabled).toBe(false);
+      expect(loaded.config.memory.privacyFilter).toBe(true);
+      expect(loaded.config.memory.profiles.enabled).toBe(false);
+      expect(loaded.config.memory.summary.minNewMessages).toBe(60);
+      expect(loaded.config.memory.summary.minIntervalMinutes).toBe(30);
+      expect(loaded.config.memory.summary.maxChars).toBe(600);
+      expect(loaded.config.memory.profiles.maxCharsPerMember).toBe(300);
+      expect(loaded.config.memory.profiles.maxMembersInjected).toBe(6);
+      expect(loaded.config.memory.profiles.expireDays).toBe(60);
+      expect(loaded.config.memory.hourlyMaxTokens).toBe(20_000);
+      expect(loaded.config.memory.maxJobInputTokens).toBe(6_000);
+
+      // Mutating the loaded section must not leak into defaults or the next load.
+      loaded.config.memory.summary.maxChars = 1_800;
+      const reloaded = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(reloaded.config.memory.summary.maxChars).toBe(600);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('accepts an explicit privacyFilter opt-out', () => {
+    const temp = createTempDir();
+    try {
+      const file = path.join(temp.dir, 'privacy.yaml');
+      writeFileSync(file, `${llmOnlyYaml}memory:\n  privacyFilter: false\n`, 'utf8');
+
+      const loaded = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(loaded.config.memory.privacyFilter).toBe(false);
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('keeps every memory field from real YAML and fills omitted defaults', () => {
+    const temp = createTempDir();
+    try {
+      const file = path.join(temp.dir, 'memory.yaml');
+      writeFileSync(
+        file,
+        `${llmOnlyYaml}
+memory:
+  enabled: true
+  summary:
+    minNewMessages: 120
+    minIntervalMinutes: 45
+    maxChars: 900
+  profiles:
+    enabled: true
+    maxCharsPerMember: 500
+    maxMembersInjected: 8
+    expireDays: 120
+  hourlyMaxTokens: 30000
+  maxJobInputTokens: 8000
+`,
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(loaded.config.memory).toEqual({
+        enabled: true,
+        privacyFilter: true,
+        summary: { minNewMessages: 120, minIntervalMinutes: 45, maxChars: 900 },
+        profiles: {
+          enabled: true,
+          maxCharsPerMember: 500,
+          maxMembersInjected: 8,
+          expireDays: 120,
+        },
+        hourlyMaxTokens: 30_000,
+        maxJobInputTokens: 8_000,
+      });
+
+      writeFileSync(
+        file,
+        `${llmOnlyYaml}
+memory:
+  enabled: true
+  summary:
+    maxChars: 800
+  profiles:
+    enabled: true
+`,
+        'utf8',
+      );
+      const partial = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(partial.config.memory).toEqual({
+        enabled: true,
+        privacyFilter: true,
+        summary: { minNewMessages: 60, minIntervalMinutes: 30, maxChars: 800 },
+        profiles: {
+          enabled: true,
+          maxCharsPerMember: 300,
+          maxMembersInjected: 6,
+          expireDays: 60,
+        },
+        hourlyMaxTokens: 20_000,
+        maxJobInputTokens: 6_000,
+      });
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('rejects out-of-range and unknown memory fields', () => {
+    const invalidCases: readonly Record<string, unknown>[] = [
+      { summary: { minNewMessages: 9 } },
+      { summary: { minNewMessages: 1001 } },
+      { summary: { minIntervalMinutes: 0 } },
+      { summary: { minIntervalMinutes: 1441 } },
+      { summary: { maxChars: 99 } },
+      { summary: { maxChars: 2001 } },
+      { profiles: { maxCharsPerMember: 49 } },
+      { profiles: { maxCharsPerMember: 1001 } },
+      { profiles: { maxMembersInjected: 0 } },
+      { profiles: { maxMembersInjected: 21 } },
+      { profiles: { expireDays: 6 } },
+      { profiles: { expireDays: 366 } },
+      { hourlyMaxTokens: 999 },
+      { hourlyMaxTokens: 500_001 },
+      { maxJobInputTokens: 999 },
+      { maxJobInputTokens: 50_001 },
+      { unknownField: true },
+      { summary: { unknownField: true } },
+      { profiles: { unknownField: true } },
+    ];
+    for (const memory of invalidCases) {
+      const parsed = RawAppConfigSchema.safeParse({ ...llmOnlyInput, memory });
+      expect(parsed.success, JSON.stringify(memory)).toBe(false);
+    }
+
+    // Unknown keys are strict at the top level and in nested sections.
+    const unknownTop = RawAppConfigSchema.safeParse({
+      ...llmOnlyInput,
+      memory: { enabled: true, typo: 1 },
+    });
+    expect(unknownTop.success).toBe(false);
+    const unknownNested = RawAppConfigSchema.safeParse({
+      ...llmOnlyInput,
+      memory: { profiles: { enabled: true, typo: 1 } },
+    });
+    expect(unknownNested.success).toBe(false);
+
+    // YAML-level: an out-of-range value is reported through loadConfig.
+    const temp = createTempDir();
+    try {
+      const file = path.join(temp.dir, 'bad-memory.yaml');
+      writeFileSync(file, `${llmOnlyYaml}memory:\n  hourlyMaxTokens: 500001\n`, 'utf8');
+      expect(() => loadConfig({ configPath: file, env: {}, platform: 'linux' })).toThrowError(
+        /memory\.hourlyMaxTokens/,
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('keeps slots.memory from YAML, validates its provider and applies env overrides', () => {
+    const temp = createTempDir();
+    try {
+      const file = path.join(temp.dir, 'slot.yaml');
+      writeFileSync(
+        file,
+        `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-memory-slot-1234
+  slots:
+    chat:
+      provider: only
+      model: chat-model
+    vision:
+      provider: only
+      model: vision-model
+    memory:
+      provider: only
+      model: memory-model
+`,
+        'utf8',
+      );
+
+      const loaded = loadConfig({ configPath: file, env: {}, platform: 'linux' });
+      expect(loaded.config.llm.slots.memory).toEqual({
+        provider: 'only',
+        model: 'memory-model',
+        contextWindow: DEFAULT_LLM_CONTEXT_WINDOW,
+        maxOutputTokens: DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+      });
+
+      const overridden = loadConfig({
+        configPath: file,
+        env: {
+          [envVarName('LLM_MEMORY_PROVIDER')]: 'only',
+          [envVarName('LLM_MEMORY_MODEL')]: 'env-memory-model',
+          [envVarName('LLM_MEMORY_MAX_OUTPUT_TOKENS')]: '512',
+        },
+        platform: 'linux',
+      });
+      expect(overridden.config.llm.slots.memory?.model).toBe('env-memory-model');
+      expect(overridden.config.llm.slots.memory?.maxOutputTokens).toBe(512);
+
+      // The memory slot goes through the same provider-name validation as other slots.
+      writeFileSync(
+        file,
+        `
+llm:
+  providers:
+    - name: only
+      kind: openai
+      baseUrl: https://api.example.com/v1
+      apiKey: sk-memory-slot-1234
+  slots:
+    chat:
+      provider: only
+      model: chat-model
+    vision:
+      provider: only
+      model: vision-model
+    memory:
+      provider: missing-provider
+      model: memory-model
+`,
+        'utf8',
+      );
+      expect(() => loadConfig({ configPath: file, env: {}, platform: 'linux' })).toThrowError(
+        /Unknown provider "missing-provider" referenced by slot "memory"/,
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('createAppConfigWithDefaults provides memory defaults and nested overrides', () => {
+    const base = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'only',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-memory-defaults-1234',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+    });
+    expect(base.memory).toEqual(DEFAULT_MEMORY_CONFIG);
+    expect(base.llm.slots.memory).toBeUndefined();
+    expect(base.llm.slots.translate).toBeUndefined();
+
+    const withSlot = createAppConfigWithDefaults({
+      llm: {
+        providers: base.llm.providers,
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+          memory: { provider: 'only', model: 'memory-model' },
+        },
+      },
+    });
+    expect(withSlot.llm.slots.memory?.model).toBe('memory-model');
+    expect(withSlot.llm.slots.memory?.contextWindow).toBe(DEFAULT_LLM_CONTEXT_WINDOW);
+
+    const overridden = createAppConfigWithDefaults({
+      llm: {
+        providers: base.llm.providers,
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+      memory: {
+        enabled: true,
+        summary: { minNewMessages: 100 },
+        profiles: { enabled: true, expireDays: 90 },
+        hourlyMaxTokens: 12_000,
+      },
+    });
+    expect(overridden.memory).toEqual({
+      enabled: true,
+      privacyFilter: true,
+      summary: { minNewMessages: 100, minIntervalMinutes: 30, maxChars: 600 },
+      profiles: {
+        enabled: true,
+        maxCharsPerMember: 300,
+        maxMembersInjected: 6,
+        expireDays: 90,
+      },
+      hourlyMaxTokens: 12_000,
+      maxJobInputTokens: 6_000,
+    });
   });
 });

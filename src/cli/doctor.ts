@@ -252,6 +252,24 @@ export interface DoctorToolsCheckResult {
   readonly warnings: readonly string[];
 }
 
+export interface DoctorMemoryCheckResult {
+  readonly enabled: boolean;
+  readonly profilesEnabled: boolean;
+  readonly privacyFilter: boolean;
+  readonly usesDedicatedSlot: boolean;
+  readonly slotProvider: string;
+  readonly slotModel: string;
+  /** Reachability of `slotProvider`, or null when it was not probed. */
+  readonly providerReachable: boolean | null;
+  readonly hourlyMaxTokens: number;
+  readonly maxJobInputTokens: number;
+  readonly minNewMessages: number;
+  readonly minIntervalMinutes: number;
+  readonly expireDays: number;
+  readonly ok: boolean;
+  readonly warnings: readonly string[];
+}
+
 export interface DoctorFullReport {
   environment: DoctorCheckResult;
   config: DoctorConfigCheckResult;
@@ -265,6 +283,7 @@ export interface DoctorFullReport {
   behavior: DoctorBehaviorCheckResult | null;
   admin: DoctorAdminCheckResult | null;
   tools: DoctorToolsCheckResult | null;
+  memory: DoctorMemoryCheckResult | null;
   providers: DoctorProviderCheckResult[];
   vision: DoctorVisionCheckResult | null;
   ok: boolean;
@@ -1764,6 +1783,48 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
   }
 
   const allProvidersReachable = providers.length > 0 && providers.every((p) => p.reachable);
+
+  let memoryCheck: DoctorMemoryCheckResult | null = null;
+  if (loadedConfig !== null) {
+    const memoryConfig = loadedConfig.memory;
+    const memorySlot = loadedConfig.llm.slots.memory;
+    const slotProvider = memorySlot?.provider ?? loadedConfig.llm.slots.chat.provider;
+    const slotModel = memorySlot?.model ?? loadedConfig.llm.slots.chat.model;
+    const providerExists = loadedConfig.llm.providers.some(
+      (provider) => provider.name === slotProvider,
+    );
+    const probedProvider = providers.find((provider) => provider.name === slotProvider);
+    const memoryWarnings: string[] = [];
+    if (memoryConfig.enabled) {
+      if (memorySlot === undefined) {
+        memoryWarnings.push('未单独配置 llm.slots.memory，将复用 chat 槽位');
+      }
+      if (!memoryConfig.privacyFilter) {
+        memoryWarnings.push('已关闭 memory.privacyFilter（宿主隐私过滤）');
+      }
+      if (memoryConfig.profiles.enabled) {
+        memoryWarnings.push('已开启成员备注（profiles.enabled=true）');
+      }
+    }
+    memoryCheck = {
+      enabled: memoryConfig.enabled,
+      profilesEnabled: memoryConfig.profiles.enabled,
+      privacyFilter: memoryConfig.privacyFilter,
+      usesDedicatedSlot: memorySlot !== undefined,
+      slotProvider,
+      slotModel,
+      providerReachable: probedProvider === undefined ? null : probedProvider.reachable,
+      hourlyMaxTokens: memoryConfig.hourlyMaxTokens,
+      maxJobInputTokens: memoryConfig.maxJobInputTokens,
+      minNewMessages: memoryConfig.summary.minNewMessages,
+      minIntervalMinutes: memoryConfig.summary.minIntervalMinutes,
+      expireDays: memoryConfig.profiles.expireDays,
+      ok:
+        !memoryConfig.enabled ||
+        (providerExists && (probedProvider === undefined || probedProvider.reachable)),
+      warnings: memoryWarnings,
+    };
+  }
   const ok =
     environment.nodeVersionSupported &&
     environment.sqliteAvailable &&
@@ -1777,6 +1838,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     (budgetCheck?.ok ?? false) &&
     (adminCheck?.ok ?? false) &&
     allProvidersReachable &&
+    (memoryCheck?.ok ?? true) &&
     (visionCheck?.ok ?? true);
 
   return {
@@ -1792,6 +1854,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     behavior: behaviorCheck,
     admin: adminCheck,
     tools: toolsCheck,
+    memory: memoryCheck,
     providers,
     vision: visionCheck,
     ok,
@@ -1866,6 +1929,7 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
     lines.push('- 每日预算 (budget): 跳过（请先修复配置）');
     lines.push('- 管理员配置 (admin): 跳过（请先修复配置）');
     lines.push('- 工具调用 (tools): 跳过（请先修复配置）');
+    lines.push('- 群聊记忆 (memory): 跳过（请先修复配置）');
     lines.push('- LLM 提供方连通性: 跳过（请先修复配置）');
   } else {
     if (report.groups !== null) {
@@ -1996,6 +2060,19 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
         const warnSuffix = t.warnings.length > 0 ? ` [提示: ${t.warnings.join('; ')}]` : '';
         lines.push(
           `- 工具调用 (tools): 已启用 (已注册工具 ${t.registeredToolsCount} 个, 信息轮上限=${t.maxRounds}, 每轮上限=${t.maxCallsPerRound}, 主动插话开放=${t.allowOnProactive ? '是' : '否'}, 每日上限=${t.dailyMaxCalls}, 单工具限额=${t.timeoutMs}ms/${t.maxResultBytes}B/${t.maxCallsPerMinute}次/分)${warnSuffix}`,
+        );
+      }
+    }
+
+    if (report.memory !== null) {
+      const m = report.memory;
+      if (!m.enabled) {
+        lines.push('- 群聊记忆 (memory): 未启用 (memory.enabled=false)');
+      } else {
+        const warnSuffix = m.warnings.length > 0 ? ` [提示: ${m.warnings.join('; ')}]` : '';
+        const slotLabel = m.usesDedicatedSlot ? 'memory' : 'chat(回退)';
+        lines.push(
+          `- 群聊记忆 (memory): 已启用 (成员备注=${m.profilesEnabled ? '开启' : '关闭'}, 隐私过滤=${m.privacyFilter ? '开启' : '关闭'}, 槽位=${slotLabel}, provider=${m.slotProvider}, model=${m.slotModel}, 触发阈值=${m.minNewMessages}条/${m.minIntervalMinutes}分钟, 每小时上限=${m.hourlyMaxTokens}, 备注过期=${m.expireDays}天)${warnSuffix}`,
         );
       }
     }

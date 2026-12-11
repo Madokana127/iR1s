@@ -297,6 +297,44 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 14,
+    name: 'create_memory_tables',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS group_summaries (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          covered_until_id INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS member_notes (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          note TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS memory_optout (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS memory_usage (
+          hour_start INTEGER PRIMARY KEY,
+          tokens INTEGER NOT NULL
+        );
+      `);
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

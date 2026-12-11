@@ -610,7 +610,7 @@ function applyEnvironmentOverrides(
   }
 
   // LLM slot overrides
-  const slotNames = ['chat', 'vision', 'gate', 'translate', 'embedding'] as const;
+  const slotNames = ['chat', 'vision', 'gate', 'translate', 'memory', 'embedding'] as const;
   for (const slotName of slotNames) {
     const upperSlot = slotName.toUpperCase();
     const providerEnv = env[envVarName(`LLM_${upperSlot}_PROVIDER`)];
@@ -981,6 +981,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfigResult 
       media: parsed.media,
       stickers: parsed.stickers,
       tools: parsed.tools,
+      memory: parsed.memory,
       ...(resolvedSearch !== undefined ? { search: resolvedSearch } : {}),
     },
     configPath: resolvedPath,

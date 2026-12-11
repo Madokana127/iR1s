@@ -62,6 +62,7 @@ import {
   type MediaDnsLookupFn,
   type StickerSelector,
 } from '../media/index.js';
+import { MemoryService, type MemoryGroupRef } from '../memory/index.js';
 import {
   acquireDataDirLock,
   SqliteStore,
@@ -80,6 +81,9 @@ import {
 
 /** Upper bound for the translate tool's output tokens (keeps one tool call cheap). */
 const MAX_TRANSLATE_OUTPUT_TOKENS = 2_048;
+
+/** A single memory job never gets a bigger output budget than this. */
+const MEMORY_MAX_OUTPUT_TOKENS_CEILING = 1_024;
 
 export interface MediaRuntimeTestOptions {
   /** @internal Test-only loopback media download allowance. */
@@ -768,6 +772,99 @@ export function createShutdownGuardedMediaStore(inner: Store): {
             ),
         }
       : {}),
+    ...(inner.getGroupSummary !== undefined
+      ? {
+          getGroupSummary: (p) =>
+            track(
+              () => inner.getGroupSummary!(p),
+              () => Promise.resolve(null),
+            ),
+        }
+      : {}),
+    ...(inner.upsertGroupSummary !== undefined
+      ? { upsertGroupSummary: (p) => track(() => inner.upsertGroupSummary!(p), rejectClosing) }
+      : {}),
+    ...(inner.listMemberNotes !== undefined
+      ? {
+          listMemberNotes: (p) =>
+            track(
+              () => inner.listMemberNotes!(p),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.upsertMemberNote !== undefined
+      ? { upsertMemberNote: (p) => track(() => inner.upsertMemberNote!(p), rejectClosing) }
+      : {}),
+    ...(inner.isMemoryOptedOut !== undefined
+      ? {
+          isMemoryOptedOut: (p) =>
+            track(
+              () => inner.isMemoryOptedOut!(p),
+              () => Promise.resolve(false),
+            ),
+        }
+      : {}),
+    ...(inner.listMemoryOptOuts !== undefined
+      ? {
+          listMemoryOptOuts: (p) =>
+            track(
+              () => inner.listMemoryOptOuts!(p),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.forgetMemberMemory !== undefined
+      ? { forgetMemberMemory: (p) => track(() => inner.forgetMemberMemory!(p), rejectClosing) }
+      : {}),
+    ...(inner.rememberMember !== undefined
+      ? { rememberMember: (p) => track(() => inner.rememberMember!(p), rejectClosing) }
+      : {}),
+    ...(inner.clearGroupMemory !== undefined
+      ? { clearGroupMemory: (p) => track(() => inner.clearGroupMemory!(p), rejectClosing) }
+      : {}),
+    ...(inner.pruneExpiredMemberNotes !== undefined
+      ? {
+          pruneExpiredMemberNotes: (cutoffMs) =>
+            track(
+              () => inner.pruneExpiredMemberNotes!(cutoffMs),
+              () => Promise.resolve(0),
+            ),
+        }
+      : {}),
+    ...(inner.addMemoryUsage !== undefined
+      ? {
+          addMemoryUsage: (hourStart, tokens) =>
+            track(() => inner.addMemoryUsage!(hourStart, tokens), rejectClosing),
+        }
+      : {}),
+    ...(inner.getMemoryUsage !== undefined
+      ? {
+          getMemoryUsage: (hourStart) =>
+            track(
+              () => inner.getMemoryUsage!(hourStart),
+              () => Promise.resolve(0),
+            ),
+        }
+      : {}),
+    ...(inner.countMessagesAfter !== undefined
+      ? {
+          countMessagesAfter: (platform, groupId, afterId, options) =>
+            track(
+              () => inner.countMessagesAfter!(platform, groupId, afterId, options),
+              () => Promise.resolve(0),
+            ),
+        }
+      : {}),
+    ...(inner.listMessagesAfter !== undefined
+      ? {
+          listMessagesAfter: (platform, groupId, afterId, limit) =>
+            track(
+              () => inner.listMessagesAfter!(platform, groupId, afterId, limit),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
     close: () => Promise.resolve(),
   };
 
@@ -831,6 +928,7 @@ export class BotRuntime {
   public readonly adminHandler: AdminCommandHandler;
   public readonly mediaCache: InboundMediaCache;
   public readonly visionService: MediaVisionService;
+  public readonly memoryService: MemoryService | undefined;
   public readonly stickerLibrary: StickerLibraryService;
   public readonly stickerSelector: StickerSelector;
   public readonly toolRegistry: ToolRegistry;
@@ -878,6 +976,7 @@ export class BotRuntime {
     adminHandler: AdminCommandHandler;
     mediaCache: InboundMediaCache;
     visionService: MediaVisionService;
+    memoryService: MemoryService | undefined;
     stickerLibrary: StickerLibraryService;
     toolRegistry: ToolRegistry;
     allowedGroups: readonly string[];
@@ -911,6 +1010,7 @@ export class BotRuntime {
     this.adminHandler = params.adminHandler;
     this.mediaCache = params.mediaCache;
     this.visionService = params.visionService;
+    this.memoryService = params.memoryService;
     this.stickerLibrary = params.stickerLibrary;
     this.stickerSelector = params.stickerLibrary.getSelector();
     this.toolRegistry = params.toolRegistry;
@@ -1332,6 +1432,10 @@ export class BotRuntime {
         });
       }
 
+      // Late-bound: the memory service is created after the responder (it needs the adapter's
+      // final group list), and the provider must exist from the first turn.
+      let memoryServiceRef: MemoryService | undefined = undefined;
+
       const scrubbedResponderLog = options.onResponderLog;
       const responder = createResponderFromConfig({
         config,
@@ -1341,6 +1445,12 @@ export class BotRuntime {
         persona,
         secrets,
         toolRegistry,
+        ...(config.memory.enabled
+          ? {
+              memoryProvider: (request) =>
+                memoryServiceRef?.getInjection(request) ?? Promise.resolve(undefined),
+            }
+          : {}),
         ...(scrubbedResponderLog !== undefined
           ? {
               onLog: (entry: ResponderTurnRecord) => {
@@ -1563,6 +1673,55 @@ export class BotRuntime {
         onLog: emitMediaLog,
       });
 
+      const memoryService = !config.memory.enabled
+        ? undefined
+        : (() => {
+            const memorySlot = config.llm.slots.memory;
+            const memoryLlmClient =
+              memorySlot !== undefined ? createLlmClientForSlot(config, 'memory') : llmClient;
+            // The caller passes min(slot maxOutputTokens, 1024) so one job stays cheap.
+            const memoryMaxOutputTokens = Math.min(
+              memorySlot?.maxOutputTokens ?? config.llm.slots.chat.maxOutputTokens,
+              MEMORY_MAX_OUTPUT_TOKENS_CEILING,
+            );
+            const memoryGroups: MemoryGroupRef[] = allowedGroups.map((groupId) => ({
+              platform: adapter.platform,
+              groupId,
+            }));
+            return new MemoryService({
+              config: config.memory,
+              store: shutdownMediaStore.store,
+              llmClient: memoryLlmClient,
+              budgetLedger,
+              clock,
+              groups: memoryGroups,
+              maxOutputTokens: memoryMaxOutputTokens,
+              secrets,
+              onLog: (entry) => {
+                const safeGroupId =
+                  entry.groupId !== undefined
+                    ? redactGroupIdForLog(
+                        entry.platform ?? adapter.platform,
+                        entry.groupId,
+                        showContent,
+                      )
+                    : undefined;
+                emitStructuredLog({
+                  level: entry.level,
+                  component: 'memory',
+                  prettyLine:
+                    safeGroupId !== undefined
+                      ? `[memory][${safeGroupId}] ${entry.message}`
+                      : `[memory] ${entry.message}`,
+                  jsonMessage: entry.message,
+                  ...(safeGroupId !== undefined ? { groupId: safeGroupId } : {}),
+                });
+              },
+            });
+          })();
+
+      memoryServiceRef = memoryService;
+
       const stickerLibrary = new StickerLibraryService({
         stickersDir,
         config: config.stickers,
@@ -1654,6 +1813,20 @@ export class BotRuntime {
         selfUserId: () => adapter.selfUserId,
         isGroupAllowed: (groupId) => allowedGroupsSet.has(groupId),
         knownBotIds: config.behavior.knownBotIds,
+        clock,
+        ...(memoryService !== undefined
+          ? {
+              memory: {
+                profilesEnabled: config.memory.profiles.enabled,
+                forgetMember: (platform, groupId, userId) =>
+                  memoryService.forgetMember(platform, groupId, userId),
+                rememberMember: (platform, groupId, userId) =>
+                  memoryService.rememberMember(platform, groupId, userId),
+                clearGroup: (platform, groupId) => memoryService.clearGroup(platform, groupId),
+                getCommandStatus: (statusParams) => memoryService.getCommandStatus(statusParams),
+              },
+            }
+          : {}),
       });
 
       return new BotRuntime({
@@ -1674,6 +1847,7 @@ export class BotRuntime {
         adminHandler,
         mediaCache,
         visionService,
+        memoryService,
         stickerLibrary,
         toolRegistry,
         allowedGroups,
@@ -1713,6 +1887,7 @@ export class BotRuntime {
     this.started = true;
 
     this.visionService.start();
+    this.memoryService?.start();
     await this.stickerLibrary.start();
     await this.mediaCache.start();
     this.unsubscribeAdapter = this.adapter.onEvent((event) => {
@@ -1819,6 +1994,9 @@ export class BotRuntime {
 
       const drainWork = (async () => {
         const visionStopPromise = this.visionService.stop();
+        // Start the memory stop together with the others, but await it last so an in-flight
+        // job has settled its budget before the store is closed.
+        const memoryStopPromise = this.memoryService?.stop() ?? Promise.resolve();
         const stickerStopPromise = this.stickerLibrary.stop();
         const mediaStopPromise = this.mediaCache.stop();
         await this.sessionManager.stop();
@@ -1828,6 +2006,7 @@ export class BotRuntime {
         await mediaStopPromise;
         await visionStopPromise;
         await stickerStopPromise;
+        await memoryStopPromise;
       })();
       // Ensure late rejection if timed out never surfaces as an unhandledRejection.
       drainWork.catch(() => undefined);
@@ -2007,6 +2186,7 @@ export class BotRuntime {
       const parsedCmd = parseAdminCommandFromMessage(msg, {
         commandPrefix: this.config.admin.commandPrefix,
         selfUserId: this.adapter.selfUserId,
+        ...(this.memoryService !== undefined ? { memoryCommands: true } : {}),
       });
       if (parsedCmd !== null && !msg.isSelf && msg.isHistoryBackfill !== true) {
         const loggedGroupId = redactGroupIdForLog(msg.platform, msg.groupId, this.showContent);

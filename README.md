@@ -16,9 +16,9 @@
   - **个人号前期准备（仅只读工具）**：OneBot 11 正向 WebSocket 只读原始帧采集（`ir1s capture`）与匿名化/泄露扫描工具（`ir1s capture-anon`）。
   - **内置工具（M4-4，工具总开关默认关闭）**：`translate`（可选 `llm.slots.translate`，缺省回退 chat）与 `web_search`（Tavily / DeepSeek 服务商，`search:` 配置节）；翻译与 DeepSeek 搜索走每日 token 预算账本，Tavily 搜索只受每日尝试次数上限约束，结果统一按不可信数据处理。
   - **第三方 MCP 扩展（M4-2 / M4-3，工具总开关默认关闭）**：`extensions.yaml` 与 `manifest.json` 严格校验、清单哈希绑定用户确认（`ir1s ext list/show/approve/revoke`）、按群启用、`ir1s run --bot` 在 `tools.enabled: true` 时懒启动 MCP 子进程（Node `--permission` 加固、软链接扫描、最小环境、超时/退避/空闲回收，详见 `docs/m4-tools-design.md`）。
+  - **群聊记忆（M4-5，默认关闭）**：按群滚动摘要与可选成员备注、每小时 token 上限、宿主隐私过滤；支持成员/管理员聊天命令（`/memory me`、`/forget me`、`/remember me`、`/memory`、`/forget group`），以及 `ir1s memory show|forget --bot` 与 `doctor` 检查（详见 `docs/m4-memory-design.md`）。
 - **计划中（尚未实现）**：
   - **OneBot 11 个人号运行时适配器**：目前 `ir1s run` 仅支持 `sim` 与 `qqbot`，个人号实时收发接入将在后续版本中实现。
-  - **长期记忆与群友画像（M4-5）**：尚未实现（内置翻译与联网搜索已在 M4-4 落地，见下方“内置工具”）。
 
 ## 快速开始
 
@@ -496,9 +496,52 @@ search:
 
 > 隐私提醒：**搜索词由模型根据群聊内容生成，会随请求发送给所选第三方搜索服务（Tavily 或 DeepSeek）**。搜索结果与翻译结果都按不可信数据回给模型。每日搜索上限只记在进程内存里，重启清零。
 
+## 群聊记忆（ir1s memory）
+
+群聊记忆默认完全关闭：总开关 `memory.enabled: false`，成员备注另需 `memory.profiles.enabled: true`（默认 `false`）。开启后后台任务会按群低频整理滚动摘要（默认新增 60 条消息且距上次任务 30 分钟），每小时 token 用量受 `memory.hourlyMaxTokens`（默认 20000）限制。
+
+```yaml
+memory:
+  enabled: true # 总开关（默认 false）
+  privacyFilter: true # 宿主隐私过滤（默认开启）：丢弃含手机号/6 位以上数字串/邮箱/链接/微信号等内容的摘要与备注
+  summary:
+    minNewMessages: 60
+    minIntervalMinutes: 30
+    maxChars: 600
+  profiles:
+    enabled: false # 成员备注，单独开关（默认 false）
+    maxCharsPerMember: 300
+    maxMembersInjected: 6
+    expireDays: 60
+  hourlyMaxTokens: 20000
+  maxJobInputTokens: 6000
+
+llm:
+  slots:
+    # 可选；省略则复用 chat 槽位，单次最大输出不超过 1024。provider 须已在 llm.providers 中定义
+    memory: { provider: cheap, model: cheap-model }
+```
+
+聊天命令（前缀沿用 `admin.commandPrefix`）：
+
+- 成员：`/memory me` 查看关于自己的备注；`/forget me` 删除自己的备注并退出（之后不再记）；`/remember me` 重新加入。
+- 管理员：`/memory` 查看本群摘要状态、备注数量与本小时用量；`/forget group` 清空本群摘要与全部备注。
+
+CLI：
+
+- `ir1s memory show --bot <目录> [--group <群ID>] [--platform sim|onebot11|qqbot]`：无锁只读，bot 运行时也可执行。
+- `ir1s memory forget --bot <目录> --group <群ID> [--platform ...] [--user <用户ID>] [--yes]`：需要先停止 bot；交互确认或显式 `--yes` 后才会写入。
+- `ir1s doctor --bot <目录>` 会额外检查记忆配置、隐私过滤/备注开关，以及 `llm.slots.memory` 槽位与 provider 可达性。
+
+隐私与限制：
+
+- 记忆按 `(platform, 群)` 隔离，不跨群；注入时放在用户侧 `<untrusted_data>` 块，不进入系统提示词。
+- 宿主规则过滤（手机号、数字串、邮箱、链接、微信号等）加提示词约束只能降低风险，**不是绝对隐私保证**；成员备注默认关闭，可随时查看与删除。
+- `/forget me` 只影响成员备注，该成员之后的消息仍可能以匿名身份进入群摘要；`messages` 表的聊天原文不会自动清理（另见 `agentproject-b41.89`）。
+
 ## 配置与环境变量
 
-将 `config.example.yaml` 复制为 `config.local.yaml`（已被 `.gitignore` 忽略）并填写模型端点与密钥。默认数据目录按操作系统位于 `%APPDATA%\ir1s`（Windows）、`~/Library/Application Support/ir1s`（macOS）、`$XDG_DATA_HOME/ir1s` 或 `~/.local/share/ir1s`（Linux）。环境变量覆盖统一使用 `IR1S_` 前缀（如 `IR1S_CONFIG`、`IR1S_DATA_DIR`、`IR1S_PERSONA_FILE`、`IR1S_BEHAVIOR_ACTIVITY`、`IR1S_BUDGET_DAILY_TOKENS`、`IR1S_SEND_SAFE_MODE`、`IR1S_LOG_LEVEL` 等，详见 `config.example.yaml`）。人设 Markdown 文件路径可通过 `persona.file` 配置（可参考 `examples/persona.example.md`，留空则使用内置默认人设）。门控与应答行为参数（`behavior.*`：活跃度档位 `quiet`/`normal`/`lively`、防抖与合并窗口、冷却、群发言频率上限、单次回复条数与长度上限 `maxReplyMessages`/`maxReplyChars`、单轮总截止时间 `turnTimeoutMs` 与重规划新消息阈值 `replanNewMessageThreshold`、点名额度与别名等）、拟人化输出参数（`humanize.*`：保留原中文标点风格的断句、首条/后续打字延迟与纯图延迟、按场景与概率控制的引用/@、最近机器人消息 n-gram 相似度去重）、管理员参数（`admin.users`、`admin.commandPrefix`）、官方 QQ Bot 连接参数（`qqbot.enabled`、`qqbot.appId`、`qqbot.secretEnv`/`qqbot.secretFile`、`qqbot.intents` 默认 `1<<25`、`qqbot.sandbox`、`qqbot.allowSend` 默认 `false` 严格只读）以及每日 token 预算账本/上下文窗口参数（`budget.*`：默认全局每日 `dailyTokens: 5000000`，可选单群上限 `perGroupDailyTokens` 默认 `null` 不限；及 `llm.slots.*.contextWindow` / `maxOutputTokens` / `protocolMode`）、入站图片下载缓存与视觉描述参数（`media.*` 与 `media.vision.*`：收到即异步下载、动图首帧截取、按内容哈希缓存、全局识图预算与清洗限长）、表情包库参数（`stickers.*`：默认 `enabled: false`，支持 `maxCount` / `maxTotalBytes` 全局容量上限与淘汰、静态图最小出现次数 `minAppearancesForStatic`、`scope` 检索范围、冷却 `cooldownMs` 与最近使用惩罚窗口 `recentPenaltyWindowMs`）以及三层发送调度器参数（`send.*`：账号级/群级限流、安全模式与限频暂停）均提供保守默认值，可直接在最小配置基础上按需微调。应答协议模式可在 provider 或槽位上显式设置为 `tools`（默认，仅接受单个 `send_messages` 或 `stay_silent` 工具调用）或 `json`（要求返回带 `action` 的单个 JSON 对象），并可通过 `scripts/probe-protocol.ts` 探测真实端点适配情况；被点名时若首次遇到格式类失败（`parse_error` / `plain_text_ignored` / `empty_output` / `invalid_action`），应答器可在同一预算上限内做最多一次带纠正提示的受限重试（默认保持 `tools` 模式，仅在配置 `behavior.retryJsonFallbackOnParseError: true` 且首次为 `parse_error` 时允许切到 `json` 回退）。预算账本在每次网络尝试前按悲观上界预留（`ceil(估算输入 * inputReserveMultiplier) + maxOutputTokens`，默认系数 `1.25`），缺 `usage` 或超时至少按预留值结算；因此**单日最大超支上界 = 并发在途请求尚未结算前的正向估算误差之和**（`Σ max(0, actual - reserved)`），一旦结算即计入后续预留校验。若需对接 OpenAI `o` 系列等模型，可在 provider 或槽位配置中显式设置 `maxTokensParam: max_completion_tokens` 与 `instructionRole: developer`（默认保持 `max_tokens` 与 `system`）。
+将 `config.example.yaml` 复制为 `config.local.yaml`（已被 `.gitignore` 忽略）并填写模型端点与密钥。默认数据目录按操作系统位于 `%APPDATA%\ir1s`（Windows）、`~/Library/Application Support/ir1s`（macOS）、`$XDG_DATA_HOME/ir1s` 或 `~/.local/share/ir1s`（Linux）。环境变量覆盖统一使用 `IR1S_` 前缀（如 `IR1S_CONFIG`、`IR1S_DATA_DIR`、`IR1S_PERSONA_FILE`、`IR1S_BEHAVIOR_ACTIVITY`、`IR1S_BUDGET_DAILY_TOKENS`、`IR1S_SEND_SAFE_MODE`、`IR1S_LOG_LEVEL` 等，详见 `config.example.yaml`）。人设 Markdown 文件路径可通过 `persona.file` 配置（可参考 `examples/persona.example.md`，留空则使用内置默认人设）。门控与应答行为参数（`behavior.*`：活跃度档位 `quiet`/`normal`/`lively`、防抖与合并窗口、冷却、群发言频率上限、单次回复条数与长度上限 `maxReplyMessages`/`maxReplyChars`、单轮总截止时间 `turnTimeoutMs` 与重规划新消息阈值 `replanNewMessageThreshold`、点名额度与别名等）、拟人化输出参数（`humanize.*`：保留原中文标点风格的断句、首条/后续打字延迟与纯图延迟、按场景与概率控制的引用/@、最近机器人消息 n-gram 相似度去重）、管理员参数（`admin.users`、`admin.commandPrefix`）、官方 QQ Bot 连接参数（`qqbot.enabled`、`qqbot.appId`、`qqbot.secretEnv`/`qqbot.secretFile`、`qqbot.intents` 默认 `1<<25`、`qqbot.sandbox`、`qqbot.allowSend` 默认 `false` 严格只读）以及每日 token 预算账本/上下文窗口参数（`budget.*`：默认全局每日 `dailyTokens: 5000000`，可选单群上限 `perGroupDailyTokens` 默认 `null` 不限；及 `llm.slots.*.contextWindow` / `maxOutputTokens` / `protocolMode`）、入站图片下载缓存与视觉描述参数（`media.*` 与 `media.vision.*`：收到即异步下载、动图首帧截取、按内容哈希缓存、全局识图预算与清洗限长）、表情包库参数（`stickers.*`：默认 `enabled: false`，支持 `maxCount` / `maxTotalBytes` 全局容量上限与淘汰、静态图最小出现次数 `minAppearancesForStatic`、`scope` 检索范围、冷却 `cooldownMs` 与最近使用惩罚窗口 `recentPenaltyWindowMs`）以及三层发送调度器参数（`send.*`：账号级/群级限流、安全模式与限频暂停）均提供保守默认值，可直接在最小配置基础上按需微调。应答协议模式可在 provider 或槽位上显式设置为 `tools`（默认，仅接受单个 `send_messages` 或 `stay_silent` 工具调用）或 `json`（要求返回带 `action` 的单个 JSON 对象），并可通过 `scripts/probe-protocol.ts` 探测真实端点适配情况；被点名时若首次遇到格式类失败（`parse_error` / `plain_text_ignored` / `empty_output` / `invalid_action`），应答器可在同一预算上限内做最多一次带纠正提示的受限重试（默认保持 `tools` 模式，仅在配置 `behavior.retryJsonFallbackOnParseError: true` 且首次为 `parse_error` 时允许切到 `json` 回退）。预算账本在每次网络尝试前按悲观上界预留（`ceil(估算输入 * inputReserveMultiplier) + maxOutputTokens`，默认系数 `1.25`），缺 `usage` 或超时至少按预留值结算；因此**单日最大超支上界 = 并发在途请求尚未结算前的正向估算误差之和**（`Σ max(0, actual - reserved)`），一旦结算即计入后续预留校验。若需对接 OpenAI `o` 系列等模型，可在 provider 或槽位配置中显式设置 `maxTokensParam: max_completion_tokens` 与 `instructionRole: developer`（默认保持 `max_tokens` 与 `system`）。群聊记忆参数（`memory.*`：`enabled`、`privacyFilter`、`summary.*`、`profiles.*`、`hourlyMaxTokens`、`maxJobInputTokens`）同样全有保守默认值（默认关闭）；可选的 `llm.slots.memory` 槽位可用 `IR1S_LLM_MEMORY_PROVIDER` / `IR1S_LLM_MEMORY_MODEL` 等环境变量覆盖。
 
 ## 目录结构
 

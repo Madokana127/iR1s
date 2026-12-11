@@ -122,6 +122,7 @@ export const LlmSlotsSchema = z.strictObject({
   vision: LlmSlotSchema,
   gate: LlmSlotSchema.optional(),
   translate: LlmSlotSchema.optional(),
+  memory: LlmSlotSchema.optional(),
   embedding: LlmSlotSchema.optional(),
 });
 
@@ -1479,6 +1480,119 @@ export const ToolsConfigSchema = z
   .default(() => createDefaultToolsConfig());
 export type ToolsConfig = z.infer<typeof ToolsConfigSchema>;
 
+export const DEFAULT_MEMORY_SUMMARY_CONFIG = {
+  minNewMessages: 60,
+  minIntervalMinutes: 30,
+  maxChars: 600,
+} as const;
+
+export const DEFAULT_MEMORY_PROFILES_CONFIG = {
+  enabled: false,
+  maxCharsPerMember: 300,
+  maxMembersInjected: 6,
+  expireDays: 60,
+} as const;
+
+export const DEFAULT_MEMORY_CONFIG = {
+  enabled: false,
+  privacyFilter: true,
+  summary: { ...DEFAULT_MEMORY_SUMMARY_CONFIG },
+  profiles: { ...DEFAULT_MEMORY_PROFILES_CONFIG },
+  hourlyMaxTokens: 20_000,
+  maxJobInputTokens: 6_000,
+} as const;
+
+export const MemorySummaryConfigSchema = z
+  .strictObject({
+    minNewMessages: boundedIntSchema({
+      label: 'memory.summary.minNewMessages',
+      min: 10,
+      max: 1000,
+      defaultValue: DEFAULT_MEMORY_SUMMARY_CONFIG.minNewMessages,
+      unitHint: '条',
+    }),
+    minIntervalMinutes: boundedIntSchema({
+      label: 'memory.summary.minIntervalMinutes',
+      min: 1,
+      max: 1440,
+      defaultValue: DEFAULT_MEMORY_SUMMARY_CONFIG.minIntervalMinutes,
+      unitHint: '分钟',
+    }),
+    maxChars: boundedIntSchema({
+      label: 'memory.summary.maxChars',
+      min: 100,
+      max: 2000,
+      defaultValue: DEFAULT_MEMORY_SUMMARY_CONFIG.maxChars,
+      unitHint: '字符（存储层上限 2000，仅可收紧不可放宽）',
+    }),
+  })
+  .default(() => ({ ...DEFAULT_MEMORY_SUMMARY_CONFIG }));
+export type MemorySummaryConfig = z.infer<typeof MemorySummaryConfigSchema>;
+
+export const MemoryProfilesConfigSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_MEMORY_PROFILES_CONFIG.enabled),
+    maxCharsPerMember: boundedIntSchema({
+      label: 'memory.profiles.maxCharsPerMember',
+      min: 50,
+      max: 1000,
+      defaultValue: DEFAULT_MEMORY_PROFILES_CONFIG.maxCharsPerMember,
+      unitHint: '字符（存储层上限 1000，仅可收紧不可放宽）',
+    }),
+    maxMembersInjected: boundedIntSchema({
+      label: 'memory.profiles.maxMembersInjected',
+      min: 1,
+      max: 20,
+      defaultValue: DEFAULT_MEMORY_PROFILES_CONFIG.maxMembersInjected,
+      unitHint: '人',
+    }),
+    expireDays: boundedIntSchema({
+      label: 'memory.profiles.expireDays',
+      min: 7,
+      max: 365,
+      defaultValue: DEFAULT_MEMORY_PROFILES_CONFIG.expireDays,
+      unitHint: '天',
+    }),
+  })
+  .default(() => ({ ...DEFAULT_MEMORY_PROFILES_CONFIG }));
+export type MemoryProfilesConfig = z.infer<typeof MemoryProfilesConfigSchema>;
+
+/**
+ * Memory config is always present and defaults to disabled.
+ * A YAML file that only contains `llm` therefore still loads.
+ */
+export const MemoryConfigSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_MEMORY_CONFIG.enabled),
+    privacyFilter: z.boolean().default(DEFAULT_MEMORY_CONFIG.privacyFilter),
+    summary: MemorySummaryConfigSchema,
+    profiles: MemoryProfilesConfigSchema,
+    hourlyMaxTokens: boundedIntSchema({
+      label: 'memory.hourlyMaxTokens',
+      min: 1000,
+      max: 500_000,
+      defaultValue: DEFAULT_MEMORY_CONFIG.hourlyMaxTokens,
+      unitHint: 'token/小时',
+    }),
+    maxJobInputTokens: boundedIntSchema({
+      label: 'memory.maxJobInputTokens',
+      min: 1000,
+      max: 50_000,
+      defaultValue: DEFAULT_MEMORY_CONFIG.maxJobInputTokens,
+      unitHint: 'token',
+    }),
+  })
+  .default(() => createDefaultMemoryConfig());
+export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
+
+export function createDefaultMemoryConfig(): MemoryConfig {
+  return {
+    ...DEFAULT_MEMORY_CONFIG,
+    summary: { ...DEFAULT_MEMORY_SUMMARY_CONFIG },
+    profiles: { ...DEFAULT_MEMORY_PROFILES_CONFIG },
+  };
+}
+
 export const SEARCH_PROVIDER_KINDS = ['tavily', 'deepseek'] as const;
 export const SearchProviderKindSchema = z.enum(SEARCH_PROVIDER_KINDS);
 export type SearchProviderKind = z.infer<typeof SearchProviderKindSchema>;
@@ -1549,6 +1663,7 @@ export const RawAppConfigSchema = z
     media: MediaConfigSchema,
     stickers: StickersConfigSchema,
     tools: ToolsConfigSchema,
+    memory: MemoryConfigSchema,
     search: SearchConfigSchema.optional(),
   })
   .superRefine((data, ctx) => {
@@ -1599,6 +1714,7 @@ export const RawAppConfigSchema = z
       ['vision', data.llm.slots.vision],
       ['gate', data.llm.slots.gate],
       ['translate', data.llm.slots.translate],
+      ['memory', data.llm.slots.memory],
       ['embedding', data.llm.slots.embedding],
     ] as const;
 
@@ -1719,6 +1835,7 @@ export interface AppConfig {
   media: MediaConfig;
   stickers: StickersConfig;
   tools: ToolsConfig;
+  memory: MemoryConfig;
   /** Absent means the web search tool is disabled. */
   search?: SearchConfig;
 }
@@ -1742,6 +1859,7 @@ export interface CreateAppConfigOptions {
       vision: LlmSlotInput;
       gate?: LlmSlotInput;
       translate?: LlmSlotInput;
+      memory?: LlmSlotInput;
       embedding?: LlmSlotInput;
     };
   };
@@ -1758,7 +1876,18 @@ export interface CreateAppConfigOptions {
   media?: Omit<Partial<MediaConfig>, 'vision'> & { vision?: Partial<MediaVisionConfig> };
   stickers?: Omit<Partial<StickersConfig>, 'send'> & { send?: Partial<StickersSendConfig> };
   tools?: Partial<ToolsConfig>;
+  memory?: MemoryConfigOverrides;
   search?: SearchConfig;
+}
+
+/** Nested overrides accepted when building a config without going through YAML. */
+export interface MemoryConfigOverrides {
+  enabled?: boolean;
+  privacyFilter?: boolean;
+  summary?: Partial<MemorySummaryConfig>;
+  profiles?: Partial<MemoryProfilesConfig>;
+  hourlyMaxTokens?: number;
+  maxJobInputTokens?: number;
 }
 
 function normalizeSlotInput(slot: LlmSlotInput): LlmSlotConfig {
@@ -1788,6 +1917,7 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
   const defaultMedia = createDefaultMediaConfig();
   const defaultStickers = createDefaultStickersConfig();
   const defaultTools = createDefaultToolsConfig();
+  const defaultMemory = createDefaultMemoryConfig();
 
   return {
     adapter: options.adapter ?? DEFAULT_ADAPTER_KIND,
@@ -1801,6 +1931,9 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
           : {}),
         ...(options.llm.slots.translate !== undefined
           ? { translate: normalizeSlotInput(options.llm.slots.translate) }
+          : {}),
+        ...(options.llm.slots.memory !== undefined
+          ? { memory: normalizeSlotInput(options.llm.slots.memory) }
           : {}),
         ...(options.llm.slots.embedding !== undefined
           ? { embedding: normalizeSlotInput(options.llm.slots.embedding) }
@@ -1895,6 +2028,12 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
       ...defaultTools,
       ...options.tools,
     },
+    memory: {
+      ...defaultMemory,
+      ...options.memory,
+      summary: { ...defaultMemory.summary, ...options.memory?.summary },
+      profiles: { ...defaultMemory.profiles, ...options.memory?.profiles },
+    },
     ...(options.search !== undefined ? { search: options.search } : {}),
   };
 }
@@ -1918,6 +2057,7 @@ export interface RedactedAppConfig {
   media: MediaConfig;
   stickers: StickersConfig;
   tools: ToolsConfig;
+  memory: MemoryConfig;
   /** Absent means the web search tool is disabled. */
   search?: SearchConfig;
 }

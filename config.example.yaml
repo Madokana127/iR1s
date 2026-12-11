@@ -55,6 +55,12 @@ llm:
     #   model: gpt-4o-mini
     #   contextWindow: 16384
     #   maxOutputTokens: 1024
+    # 可选：记忆后台任务专用模型（不配置时回退到 chat 槽位；建议配便宜的模型）
+    # memory:
+    #   provider: main-openai
+    #   model: gpt-4o-mini
+    #   contextWindow: 16384
+    #   maxOutputTokens: 1024
     # 可选：向量嵌入模型
     # embedding:
     #   provider: main-openai
@@ -382,6 +388,22 @@ tools:
   maxResultBytes: 4096
   maxCallsPerMinute: 6
 
+# 记忆（默认关闭；以下数值均为默认值，整节省略时按此生效）
+# memory:
+#   enabled: false             # 总开关：为群生成滚动摘要，补上滚出上下文窗口的内容
+#   privacyFilter: true        # 宿主隐私过滤（默认开启）：丢弃含手机号/6位以上数字串/邮箱/链接/微信号等内容的摘要与备注
+#   summary:
+#     minNewMessages: 60       # 距上次摘要至少新增多少条消息才触发（10..1000）
+#     minIntervalMinutes: 30   # 两次后台任务的最小间隔（1..1440）
+#     maxChars: 600            # 摘要长度上限（100..2000，存储层硬上限 2000）
+#   profiles:
+#     enabled: false           # 成员备注单独开关（默认关闭）：由模型从聊天里概括称呼偏好、兴趣等
+#     maxCharsPerMember: 300   # 每位成员备注长度上限（50..1000，存储层硬上限 1000）
+#     maxMembersInjected: 6    # 每次回复最多注入几位成员的备注（1..20）
+#     expireDays: 60           # 成员多久没发言后备注过期（7..365）
+#   hourlyMaxTokens: 20000     # 记忆任务每小时 token 上限（1000..500000，用完本小时不再触发）
+#   maxJobInputTokens: 6000    # 单次任务输入 token 上限（1000..50000）
+
 # 联网搜索（可选整节；整节省略即不启用 web_search 工具）
 # search:
 #   provider: tavily            # 必填：tavily | deepseek
@@ -416,6 +438,8 @@ tools:
 #   IR1S_LLM_CHAT_PROTOCOL_MODE          覆盖 chat 槽位 protocolMode (tools | json)
 #   IR1S_LLM_VISION_PROVIDER             覆盖 vision 槽位 provider
 #   IR1S_LLM_VISION_MODEL                覆盖 vision 槽位 model
+#   IR1S_LLM_MEMORY_PROVIDER             覆盖 memory 槽位 provider
+#   IR1S_LLM_MEMORY_MODEL                覆盖 memory 槽位 model
 #   IR1S_LLM_PROVIDER_<NAME>_BASE_URL    覆盖指定 provider 的 baseUrl
 #   IR1S_LLM_PROVIDER_<NAME>_API_KEY     覆盖指定 provider 的 apiKey
 #   IR1S_LLM_PROVIDER_<NAME>_PROTOCOL_MODE 覆盖指定 provider 的 protocolMode (tools | json)
