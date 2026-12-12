@@ -333,8 +333,21 @@ logging:
     });
     expect(withFileSecret.success).toBe(true);
 
+    // No secret source is accepted at config load: the runtime degrades by skipping web-search.
+    const providerOnly = RawAppConfigSchema.safeParse({
+      ...baseConfig,
+      search: { provider: 'tavily' },
+    });
+    expect(providerOnly.success).toBe(true);
+    if (providerOnly.success) {
+      expect(providerOnly.data.search).toEqual({
+        provider: 'tavily',
+        dailyMaxCalls: 50,
+        maxResults: 5,
+      });
+    }
+
     const invalidCases: readonly Record<string, unknown>[] = [
-      { provider: 'tavily' }, // 缺少密钥来源
       { provider: 'tavily', secretEnv: 'A_KEY', secretFile: './k' }, // 互斥
       { provider: 'bing', secretEnv: 'A_KEY' }, // 未知服务商
       { provider: 'tavily', secretEnv: 'A_KEY', dailyMaxCalls: 0 },

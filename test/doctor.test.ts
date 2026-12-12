@@ -2114,6 +2114,19 @@ ${extra}
       expect(envText).not.toContain('tools.enabled');
       expect(envText).not.toContain('MISSING_SEARCH_KEY');
 
+      // 2b) search has neither secretEnv nor secretFile: runtime degrades, doctor warns.
+      const noSecretBot = path.join(temp.dir, 'bot-no-secret');
+      writeConfig(noSecretBot, 'tools:\n  enabled: true\nsearch:\n  provider: tavily');
+      writeWebSearchYaml(noSecretBot);
+      const noSecretReport = await runDoctor({
+        botDir: noSecretBot,
+        env: {},
+        probeTimeoutMs: 1000,
+      });
+      const noSecretText = noSecretReport.bot?.warnings.join('\n') ?? '';
+      expect(noSecretText).toContain('未配置 secretEnv 或 secretFile');
+      expect(noSecretText).not.toContain('tools.enabled');
+
       // 3) search.secretFile cannot be read
       const fileBot = path.join(temp.dir, 'bot-file-secret');
       writeConfig(

@@ -1040,6 +1040,231 @@ describe('M4-1 ToolRegistry, sanitization, schema validation, limits, and audit'
     expect(logger.getStats().queueLength).toBe(0);
   });
 
+  it('counts queued records abandoned by close() in degraded and timeout paths exactly once', async () => {
+    const makeRec = (clock: { now(): number }, id: string): ToolAuditRecord => ({
+      timestamp: clock.now(),
+      groupKey: 'sim:g1',
+      turnId: id,
+      toolName: 't1',
+      source: { kind: 'builtin', id: 'p1' },
+      argsSummary: {},
+      durationMs: 1,
+      resultBytes: 2,
+      status: 'ok',
+      round: 0,
+    });
+
+    // 1) close() while degraded: the two queued records are dropped and counted once.
+    const clock1 = new ManualClock(NOW);
+    const logger1 = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-abandon-degraded.jsonl'),
+      clock: clock1,
+      writer: {
+        append: () =>
+          new Promise<void>(() => {
+            // Never resolves
+          }),
+      },
+      maxQueueSize: 2,
+      writeTimeoutMs: 1_000,
+      closeTimeoutMs: 1_000,
+    });
+    expect(logger1.record(makeRec(clock1, 'd1'))).toBe(true);
+    await clock1.flush();
+    expect(logger1.record(makeRec(clock1, 'd2'))).toBe(true);
+    expect(logger1.record(makeRec(clock1, 'd3'))).toBe(true);
+    await clock1.advanceBy(1_000);
+    expect(logger1.getStats().degraded).toBe(true);
+    expect(logger1.getStats().queueLength).toBe(2);
+    expect(logger1.getStats().droppedCount).toBe(0);
+
+    await logger1.close();
+    expect(logger1.getStats().queueLength).toBe(0);
+    expect(logger1.getStats().droppedCount).toBe(2);
+
+    // The queue is already empty: a repeated close() must not count the same records again.
+    await logger1.close();
+    expect(logger1.getStats().droppedCount).toBe(2);
+
+    // 2) close() timeout while a write is stuck: queued records are abandoned and counted once.
+    const clock2 = new ManualClock(NOW);
+    const logger2 = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-abandon-close-timeout.jsonl'),
+      clock: clock2,
+      writer: {
+        append: () =>
+          new Promise<void>(() => {
+            // Never resolves
+          }),
+      },
+      maxQueueSize: 3,
+      writeTimeoutMs: 60_000,
+      closeTimeoutMs: 100,
+    });
+    expect(logger2.record(makeRec(clock2, 't1'))).toBe(true);
+    await clock2.flush();
+    expect(logger2.record(makeRec(clock2, 't2'))).toBe(true);
+    expect(logger2.record(makeRec(clock2, 't3'))).toBe(true);
+    expect(logger2.getStats().queueLength).toBe(2);
+    expect(logger2.getStats().droppedCount).toBe(0);
+
+    const closing = logger2.close();
+    await clock2.advanceBy(100);
+    await closing;
+    expect(logger2.getStats().queueLength).toBe(0);
+    expect(logger2.getStats().droppedCount).toBe(2);
+  });
+
+  it('re-warns on sustained overflow after the re-warn interval', async () => {
+    const clock = new ManualClock(NOW);
+    const errors: Error[] = [];
+    const logger = new ToolAuditLogger({
+      filePath: path.join(os.tmpdir(), 'unused-overflow-rewarn.jsonl'),
+      clock,
+      writer: {
+        append: () =>
+          new Promise<void>(() => {
+            // Never resolves
+          }),
+      },
+      maxQueueSize: 2,
+      writeTimeoutMs: 60_000,
+      closeTimeoutMs: 100,
+      overflowRewarnIntervalMs: 1_000,
+      onError: (err) => errors.push(err),
+    });
+
+    const makeRec = (id: string): ToolAuditRecord => ({
+      timestamp: clock.now(),
+      groupKey: 'sim:g1',
+      turnId: id,
+      toolName: 't1',
+      source: { kind: 'builtin', id: 'p1' },
+      argsSummary: {},
+      durationMs: 1,
+      resultBytes: 2,
+      status: 'ok',
+      round: 0,
+    });
+
+    expect(logger.record(makeRec('r1'))).toBe(true);
+    await clock.flush();
+    expect(logger.record(makeRec('r2'))).toBe(true);
+    expect(logger.record(makeRec('r3'))).toBe(true);
+
+    // First overflow warns once; a burst inside the interval stays silent.
+    expect(logger.record(makeRec('r4'))).toBe(false);
+    expect(logger.record(makeRec('r5'))).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.message).toContain('queue full');
+
+    // Still inside the interval.
+    await clock.advanceBy(999);
+    expect(logger.record(makeRec('r6'))).toBe(false);
+    expect(errors).toHaveLength(1);
+
+    // Reaching the interval re-warns while the overflow continues.
+    await clock.advanceBy(1);
+    expect(logger.record(makeRec('r7'))).toBe(false);
+    expect(errors).toHaveLength(2);
+    expect(errors[1]?.message).toContain('queue full');
+    expect(logger.getStats().droppedCount).toBe(4);
+  });
+
+  it('treats throwing property access in tool output as an invalid result without rejecting', async () => {
+    const clock = new ManualClock(NOW);
+    const seenAudits: ToolAuditRecord[] = [];
+    let bad: unknown;
+
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true, maxResultBytes: 64 },
+      clock,
+      onAudit: (rec) => seenAudits.push(rec),
+    });
+    registry.registerProvider(
+      makeFakeProvider(
+        'throwing-output-prov',
+        [
+          {
+            name: 'throwing_tool',
+            description: 'returns output with throwing property access',
+            parameters: { type: 'object', properties: {} },
+            limits: { timeoutMs: 1_000, maxResultBytes: 64, maxCallsPerMinute: 6 },
+            source: { kind: 'extension', id: 'throwing-output-prov' },
+          },
+        ],
+        () => bad as ToolOutput,
+      ),
+    );
+
+    // A Proxy whose any-get throws is rejected during promise assimilation before it can reach
+    // isToolOutput; it must still degrade to an error result (not a rejection).
+    const cases: Array<{
+      readonly label: string;
+      readonly value: unknown;
+      readonly invalidOutput: boolean;
+    }> = [
+      {
+        label: 'proxy get trap',
+        value: new Proxy(
+          {},
+          {
+            get: () => {
+              throw new Error('proxy get boom');
+            },
+          },
+        ),
+        invalidOutput: false,
+      },
+      {
+        label: 'throwing ok getter',
+        value: Object.defineProperty({}, 'ok', {
+          get() {
+            throw new Error('ok getter boom');
+          },
+        }),
+        invalidOutput: true,
+      },
+      {
+        label: 'throwing text getter',
+        value: {
+          get ok() {
+            return true;
+          },
+          get text(): string {
+            throw new Error('text getter boom');
+          },
+        },
+        invalidOutput: true,
+      },
+    ];
+
+    for (let idx = 0; idx < cases.length; idx += 1) {
+      const testCase = cases[idx]!;
+      bad = testCase.value;
+      const res = await registry.executeToolCall({
+        name: 'throwing_tool',
+        args: {},
+        groupKey: 'sim:g1',
+        turnId: `t-throwing-${idx}`,
+        round: 0,
+      });
+      expect(res.ok, testCase.label).toBe(false);
+      expect(res.isError, testCase.label).toBe(true);
+      expect(res.status, testCase.label).toBe('error');
+      expect(res.cancelled, testCase.label).toBe(false);
+      if (testCase.invalidOutput) {
+        expect(res.content, testCase.label).toContain('returned an invalid result');
+      }
+    }
+
+    expect(seenAudits).toHaveLength(3);
+    for (const rec of seenAudits) {
+      expect(rec.status).toBe('error');
+      expect(rec.toolName).toBe('throwing_tool');
+    }
+  });
+
   it('provider returning a malformed result becomes an error result with an audit entry', async () => {
     const clock = new ManualClock(NOW);
     const seenAudits: ToolAuditRecord[] = [];

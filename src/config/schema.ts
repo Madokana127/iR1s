@@ -1633,13 +1633,6 @@ export const SearchConfigSchema = z
         message: 'search.secretEnv and search.secretFile are mutually exclusive',
       });
     }
-    if (search.secretEnv === undefined && search.secretFile === undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['secretEnv'],
-        message: 'Either search.secretEnv or search.secretFile is required',
-      });
-    }
   });
 export type SearchConfig = z.infer<typeof SearchConfigSchema>;
 

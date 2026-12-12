@@ -1261,7 +1261,12 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
                   '启用了内置扩展 "web-search"，但 search.secretFile 无法读取，联网搜索不会加载',
                 );
               }
+              continue;
             }
+            // Neither source is configured: the runtime degrades by skipping web-search.
+            warnings.push(
+              '启用了内置扩展 "web-search"，但 search 未配置 secretEnv 或 secretFile，联网搜索不会加载',
+            );
           }
         }
       }

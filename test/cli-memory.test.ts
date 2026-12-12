@@ -524,6 +524,45 @@ describe('memory forget writes', () => {
     }
   });
 
+  it('reports a missing member note when --user matches nothing', async () => {
+    const temp = createTempDir();
+    try {
+      const botDir = path.join(temp.dir, 'bot-user-missing');
+      createBotWithConfig(botDir);
+      await seedMemory(botDir);
+
+      const res = await execMemory({
+        action: 'forget',
+        botDir,
+        groupId: 'g1',
+        platform: 'onebot11',
+        user: 'u-missing',
+        yes: true,
+        now: () => NOW,
+      });
+      expect(res.code).toBe(0);
+      expect(res.output).toContain('未找到该成员的备注');
+      expect(res.output).toContain('已删除成员 u-missing 的 0 条备注');
+
+      await withStore(botDir, async (store) => {
+        expect(
+          await store.isMemoryOptedOut({
+            platform: 'onebot11',
+            groupId: 'g1',
+            userId: 'u-missing',
+          }),
+        ).toBe(true);
+        expect(
+          (await store.listMemberNotes({ platform: 'onebot11', groupId: 'g1' })).map(
+            (note) => note.userId,
+          ),
+        ).toEqual(['u1', 'u2']);
+      });
+    } finally {
+      temp.cleanup();
+    }
+  });
+
   it('clears the whole group with a tombstone watermark while keeping opt-outs and other groups', async () => {
     const temp = createTempDir();
     try {
@@ -621,8 +660,8 @@ describe('memory forget writes', () => {
         now: () => NOW,
       });
       expect(explicitWrong.code).toBe(1);
-      expect(explicitWrong.errorOutput).toContain('未找到群 qqbot / g1');
-      expect(explicitWrong.errorOutput).toContain('请核对 --platform 与 --group');
+      expect(explicitWrong.errorOutput).toContain('未找到群 qqbot / g1 可清空的记忆或消息记录');
+      expect(explicitWrong.errorOutput).toContain('--platform / --group 不匹配');
 
       // Omitting --platform uses config.adapter (sim), which also has no g1 rows.
       const omitted = await execMemory({

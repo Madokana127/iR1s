@@ -260,13 +260,22 @@ describe('loadExtensionProviders', () => {
     ];
 
     for (const testCase of cases) {
-      const { summary, registry } = await runLoad(layout, {
+      const { summary, registry, logs } = await runLoad(layout, {
         ...(testCase.store !== undefined ? { store: testCase.store } : {}),
       });
       try {
         expect(summary.loaded, testCase.name).toEqual([]);
         expect(registry.listTools(), testCase.name).toEqual([]);
         expect(summary.skipped.length, testCase.name).toBe(1);
+        // Skipping for anything other than "disabled" must leave an actionable warn entry.
+        const skipWarns = logs.filter(
+          (entry) => entry.level === 'warn' && entry.message.includes(FAKE_EXTENSION_ID),
+        );
+        expect(skipWarns.length, testCase.name).toBeGreaterThan(0);
+        expect(
+          skipWarns.some((entry) => entry.message.includes('未装载')),
+          testCase.name,
+        ).toBe(true);
       } finally {
         await registry.close();
       }
@@ -303,6 +312,43 @@ describe('loadExtensionProviders', () => {
       expect(broken.logs.some((entry) => entry.level === 'warn')).toBe(true);
     } finally {
       await broken.registry.close();
+    }
+  });
+
+  it('清单错误的扩展跳过时记录 warn，disabled 条目保持静默', async () => {
+    const layout = await createLayout();
+    const brokenDir = path.join(layout.botDir, 'extensions', BROKEN_EXTENSION_ID);
+    await mkdir(brokenDir, { recursive: true });
+    await writeFile(path.join(brokenDir, 'manifest.json'), '{"name":"wrong-shape"}\n');
+    await writeExtensionsYaml(layout, [
+      { id: BROKEN_EXTENSION_ID, groups: ['g1'] },
+      { id: 'disabled-kit', groups: ['g1'], enabled: false },
+    ]);
+
+    const { summary, registry, logs } = await runLoad(layout);
+    try {
+      expect(summary.loaded).toEqual([]);
+      expect(summary.skipped).toEqual(
+        expect.arrayContaining([
+          { id: BROKEN_EXTENSION_ID, status: 'manifest_error' },
+          { id: 'disabled-kit', status: 'disabled' },
+        ]),
+      );
+
+      const manifestWarns = logs.filter(
+        (entry) =>
+          entry.level === 'warn' &&
+          entry.message.includes(BROKEN_EXTENSION_ID) &&
+          entry.message.includes('manifest_error'),
+      );
+      expect(manifestWarns).toHaveLength(1);
+      expect(manifestWarns[0]?.message).toContain('未装载');
+
+      expect(
+        logs.some((entry) => entry.level === 'warn' && entry.message.includes('disabled-kit')),
+      ).toBe(false);
+    } finally {
+      await registry.close();
     }
   });
 

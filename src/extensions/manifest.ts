@@ -490,6 +490,174 @@ export function parseExtensionManifestObject(
   };
 }
 
+/**
+ * Iterative (explicit-stack) scan of already-valid JSON for a duplicated object key at any
+ * nesting level. Keys are decoded with JSON.parse so `"id"` and `"\u0069d"` compare equal. Every
+ * object (including objects inside arrays) gets its own key scope, so the same key in sibling
+ * objects is not a duplicate. Iteration avoids call-stack overflow on deeply nested manifests.
+ */
+function findDuplicateJsonKey(rawJson: string): string | null {
+  type Token =
+    | { readonly kind: 'punct'; readonly ch: string }
+    | { readonly kind: 'string'; readonly value: string }
+    | { readonly kind: 'primitive' };
+  type Frame =
+    | {
+        readonly kind: 'object';
+        readonly seen: Set<string>;
+        state: 'key' | 'colon' | 'value' | 'comma';
+      }
+    | { readonly kind: 'array'; state: 'value' | 'comma' };
+
+  const text = rawJson;
+  const tokens: Token[] = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const ch = text[pos]!;
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      pos += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '}' || ch === '[' || ch === ']' || ch === ':' || ch === ',') {
+      tokens.push({ kind: 'punct', ch });
+      pos += 1;
+      continue;
+    }
+    if (ch === '"') {
+      const start = pos;
+      pos += 1;
+      while (pos < text.length) {
+        const c = text[pos]!;
+        if (c === '\\') {
+          pos += 2;
+          continue;
+        }
+        pos += 1;
+        if (c === '"') {
+          break;
+        }
+      }
+      const literal = text.slice(start, pos);
+      try {
+        tokens.push({ kind: 'string', value: JSON.parse(literal) as string });
+      } catch {
+        return null;
+      }
+      continue;
+    }
+    while (pos < text.length) {
+      const c = text[pos]!;
+      if (
+        c === ',' ||
+        c === '}' ||
+        c === ']' ||
+        c === ' ' ||
+        c === '\t' ||
+        c === '\n' ||
+        c === '\r'
+      ) {
+        break;
+      }
+      pos += 1;
+    }
+    tokens.push({ kind: 'primitive' });
+  }
+
+  const stack: Frame[] = [];
+  for (const token of tokens) {
+    const frame = stack[stack.length - 1];
+    if (frame === undefined) {
+      if (token.kind === 'punct' && token.ch === '{') {
+        stack.push({ kind: 'object', seen: new Set(), state: 'key' });
+      } else if (token.kind === 'punct' && token.ch === '[') {
+        stack.push({ kind: 'array', state: 'value' });
+      } else {
+        return null;
+      }
+      continue;
+    }
+
+    if (frame.kind === 'object') {
+      if (frame.state === 'key') {
+        if (token.kind === 'punct' && token.ch === '}') {
+          stack.pop();
+          continue;
+        }
+        if (token.kind !== 'string') {
+          return null;
+        }
+        if (frame.seen.has(token.value)) {
+          return token.value;
+        }
+        frame.seen.add(token.value);
+        frame.state = 'colon';
+        continue;
+      }
+      if (frame.state === 'colon') {
+        if (!(token.kind === 'punct' && token.ch === ':')) {
+          return null;
+        }
+        frame.state = 'value';
+        continue;
+      }
+      if (frame.state === 'value') {
+        frame.state = 'comma';
+        if (token.kind === 'punct' && token.ch === '{') {
+          stack.push({ kind: 'object', seen: new Set(), state: 'key' });
+        } else if (token.kind === 'punct' && token.ch === '[') {
+          stack.push({ kind: 'array', state: 'value' });
+        }
+        continue;
+      }
+      if (token.kind === 'punct' && token.ch === ',') {
+        frame.state = 'key';
+        continue;
+      }
+      if (token.kind === 'punct' && token.ch === '}') {
+        stack.pop();
+        continue;
+      }
+      return null;
+    }
+
+    if (frame.state === 'value') {
+      if (token.kind === 'punct' && token.ch === ']') {
+        stack.pop();
+        continue;
+      }
+      frame.state = 'comma';
+      if (token.kind === 'punct' && token.ch === '{') {
+        stack.push({ kind: 'object', seen: new Set(), state: 'key' });
+      } else if (token.kind === 'punct' && token.ch === '[') {
+        stack.push({ kind: 'array', state: 'value' });
+      }
+      continue;
+    }
+    if (token.kind === 'punct' && token.ch === ',') {
+      frame.state = 'value';
+      continue;
+    }
+    if (token.kind === 'punct' && token.ch === ']') {
+      stack.pop();
+      continue;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function sanitizeJsonKeyForError(key: string): string {
+  const singleLine = key
+    .toWellFormed()
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(singleLine);
+  return chars.length > 64 ? `${chars.slice(0, 63).join('')}…` : singleLine;
+}
+
 export function parseExtensionManifestJson(
   rawJson: string,
   options: ParseExtensionManifestOptions = {},
@@ -509,6 +677,14 @@ export function parseExtensionManifestJson(
     return {
       ok: false,
       error: '扩展清单不是合法的 UTF-8 JSON',
+    };
+  }
+
+  const duplicateKey = findDuplicateJsonKey(rawJson);
+  if (duplicateKey !== null) {
+    return {
+      ok: false,
+      error: `扩展清单包含重复的 JSON 键 "${sanitizeJsonKeyForError(duplicateKey)}"`,
     };
   }
 

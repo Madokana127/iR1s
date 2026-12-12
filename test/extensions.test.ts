@@ -569,6 +569,75 @@ describe('M4-2 extensions manifest schema, loader, and hash', () => {
     }
   });
 
+  it('rejects duplicate JSON keys at any nesting level and decodes escaped keys', () => {
+    const duplicateCases: readonly {
+      readonly label: string;
+      readonly json: string;
+      readonly key: string;
+    }[] = [
+      {
+        label: 'top level duplicate',
+        json: '{"name":"weather-kit","name":"other-kit"}',
+        key: 'name',
+      },
+      {
+        label: 'nested object duplicate',
+        json: '{"permissions":{"network":"none","network":"none"}}',
+        key: 'network',
+      },
+      {
+        label: 'object inside array duplicate',
+        json: '{"tools":[{"name":"a","name":"b"}]}',
+        key: 'name',
+      },
+      {
+        label: 'unicode escape duplicate',
+        json: '{"id":"a","\\u0069d":"b"}',
+        key: 'id',
+      },
+    ];
+
+    for (const testCase of duplicateCases) {
+      const res = parseExtensionManifestJson(testCase.json);
+      expect(res.ok, testCase.label).toBe(false);
+      if (!res.ok) {
+        expect(res.error, testCase.label).toContain('扩展清单包含重复的 JSON 键');
+        expect(res.error, testCase.label).toContain(`"${testCase.key}"`);
+      }
+    }
+
+    // Same key in sibling objects / different array elements is not a duplicate.
+    const baseTool = (makeValidManifestObject()['tools'] as Array<Record<string, unknown>>)[0]!;
+    const validSiblings = makeValidManifestObject({
+      tools: [
+        baseTool,
+        {
+          ...baseTool,
+          name: 'get_forecast_alt',
+          description: '第二个工具，与第一个工具使用同名键',
+        },
+      ],
+    });
+    const okSiblings = parseExtensionManifestJson(JSON.stringify(validSiblings));
+    expect(okSiblings.ok).toBe(true);
+
+    // Malformed JSON keeps the original syntax-error message.
+    const invalidJson = parseExtensionManifestJson('{"name":');
+    expect(invalidJson).toEqual({
+      ok: false,
+      error: '扩展清单不是合法的 UTF-8 JSON',
+    });
+  });
+
+  it('handles deeply nested JSON without call-stack overflow', () => {
+    // 15000 levels is valid JSON for V8 and stays below the 64 KiB manifest limit.
+    const depth = 15_000;
+    const nested = `${'['.repeat(depth)}${']'.repeat(depth)}`;
+    expect(() => parseExtensionManifestJson(nested)).not.toThrow();
+    const res = parseExtensionManifestJson(nested);
+    expect(res.ok).toBe(false);
+  });
+
   it('rejects oversized, invalid-JSON, invalid-UTF8, and missing manifest files on disk', async () => {
     const temp = createTempDir();
     try {

@@ -221,6 +221,49 @@ describe('DeepSeek 联网搜索适配器', () => {
     }
   });
 
+  it('content 为单个错误对象时同样映射 category 并结清预留', async () => {
+    const cases: readonly { readonly code: string; readonly category: string }[] = [
+      { code: 'too_many_requests', category: 'rate_limit' },
+      { code: 'invalid_tool_input', category: 'invalid_request' },
+      { code: 'unknown_error', category: 'server' },
+    ];
+    for (const testCase of cases) {
+      const ledger = makeLedger();
+      const { fetch } = makeFetch(() =>
+        jsonResponse(
+          successPayload({
+            content: [
+              {
+                type: 'server_tool_use',
+                id: 'srv_1',
+                name: 'web_search',
+                input: { query: QUERY },
+              },
+              {
+                type: 'web_search_tool_result',
+                tool_use_id: 'srv_1',
+                content: {
+                  type: 'web_search_tool_result_error',
+                  error_code: testCase.code,
+                },
+              },
+            ],
+          }),
+        ),
+      );
+      const provider = createDeepSeekSearchProvider({
+        apiKey: API_KEY,
+        budgetLedger: ledger,
+        fetch,
+      });
+      const error = await expectSearchError(provider.search(QUERY, searchOptions()));
+      expect(error.category, testCase.code).toBe(testCase.category);
+      const state = await budgetState(ledger);
+      expect(state.reserved, testCase.code).toBe(0);
+      expect(state.used, testCase.code).toBeGreaterThan(0);
+    }
+  });
+
   it('没有 web_search_tool_result 块时按 bad_response 处理', async () => {
     const ledger = makeLedger();
     const { fetch } = makeFetch(() =>

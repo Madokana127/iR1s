@@ -156,6 +156,13 @@ function parseSearchBlocks(payload: unknown): ParsedSearchOutcome | undefined {
     sawResultBlock = true;
     const blockContent = block['content'];
     if (!Array.isArray(blockContent)) {
+      // Anthropic-compatible servers sometimes return a single error object instead of an array.
+      if (isRecord(blockContent) && blockContent['type'] === 'web_search_tool_result_error') {
+        const code =
+          typeof blockContent['error_code'] === 'string' ? blockContent['error_code'] : '';
+        toolErrorCategory ??= errorForToolErrorCode(code);
+        continue;
+      }
       return undefined;
     }
     for (const item of blockContent) {

@@ -235,6 +235,7 @@ describe('prepareExtensionLaunch：软链接逃逸检查', () => {
       await symlink(danglingTarget, path.join(danglingLayout.extensionDir, 'dangling.txt'));
       const danglingReason = expectFailure(await launch(danglingLayout));
       expect(danglingReason).toContain('dangling.txt');
+      expect(danglingReason).toContain('悬空链接');
       expect(danglingReason).not.toContain(danglingTarget);
     },
   );

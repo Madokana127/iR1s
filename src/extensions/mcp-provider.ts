@@ -970,6 +970,7 @@ export class McpToolProvider implements ToolProvider {
     const abortController = new AbortController();
     const timerCtrl = new AbortController();
     const startupTimeoutMessage = `MCP startup timed out after ${this.startupTimeoutMs}ms`;
+    const launchPrepareTimeoutMessage = `${startupTimeoutMessage} during launch preparation (e.g. symlink scan)`;
     let timedOut = false;
     // The startup timer covers prepareLaunch() too: a hung launch must not keep close() pending.
     void this.clock.sleep(this.startupTimeoutMs, timerCtrl.signal).then(
@@ -1001,27 +1002,53 @@ export class McpToolProvider implements ToolProvider {
           return { ok: false, error: `Extension "${this.id}" startup aborted` };
         }
 
-        const launchPromise = this.prepareLaunchFn({
-          ...this.launchOptionsBase,
-          manifest: this.manifest,
-        });
-        // A losing race leaves this promise running; its late rejection must stay swallowed.
-        launchPromise.catch(() => undefined);
-        const launchOutcome = await Promise.race([
-          launchPromise.then((value) => ({ kind: 'result' as const, value })),
-          abortedPromise.then(() => ({ kind: 'aborted' as const })),
-        ]);
+        let launchOutcome:
+          | { readonly kind: 'result'; readonly value: PrepareExtensionLaunchResult }
+          | { readonly kind: 'aborted' };
+        try {
+          const launchPromise = Promise.resolve().then(() =>
+            this.prepareLaunchFn({
+              ...this.launchOptionsBase,
+              manifest: this.manifest,
+            }),
+          );
+          // A losing race leaves this promise running; its late rejection must stay swallowed.
+          launchPromise.catch(() => undefined);
+          launchOutcome = await Promise.race([
+            launchPromise.then((value) => ({ kind: 'result' as const, value })),
+            abortedPromise.then(() => ({ kind: 'aborted' as const })),
+          ]);
+        } catch (error: unknown) {
+          if (this.closed) {
+            return { ok: false, error: `Extension "${this.id}" closed during startup` };
+          }
+          if (timedOut) {
+            this.emitLog('error', 'start_failed', launchPrepareTimeoutMessage);
+            this.recordFailure();
+            return {
+              ok: false,
+              error: `Extension "${this.id}" failed to start: ${launchPrepareTimeoutMessage}`,
+            };
+          }
+          if (abortController.signal.aborted) {
+            return { ok: false, error: `Extension "${this.id}" startup aborted` };
+          }
+          const reason = error instanceof Error ? error.message : String(error);
+          this.emitLog('error', 'launch_failed', `启动准备失败: ${reason}`);
+          this.recordFailure();
+          return { ok: false, error: `Extension "${this.id}" failed to start: ${reason}` };
+        }
 
         if (launchOutcome.kind === 'aborted') {
           if (this.closed) {
             return { ok: false, error: `Extension "${this.id}" closed during startup` };
           }
           if (timedOut) {
-            this.emitLog('error', 'start_failed', startupTimeoutMessage);
+            this.emitLog('error', 'start_failed', launchPrepareTimeoutMessage);
             this.recordFailure();
             return {
               ok: false,
-              error: `Extension "${this.id}" failed to start: ${startupTimeoutMessage}`,
+              error: `Extension "${this.id}" failed to start: ${launchPrepareTimeoutMessage}`,
             };
           }
           return { ok: false, error: `Extension "${this.id}" startup aborted` };

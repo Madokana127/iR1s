@@ -10,6 +10,7 @@ export const DEFAULT_TOOL_AUDIT_MAX_ROTATED_FILES = 5;
 export const DEFAULT_TOOL_AUDIT_MAX_QUEUE_SIZE = 256;
 export const DEFAULT_TOOL_AUDIT_WRITE_TIMEOUT_MS = 2_000;
 export const DEFAULT_TOOL_AUDIT_CLOSE_TIMEOUT_MS = 2_000;
+export const DEFAULT_TOOL_AUDIT_OVERFLOW_REWARN_INTERVAL_MS = 60_000;
 
 export interface ToolAuditClock {
   now(): number;
@@ -39,6 +40,8 @@ export interface ToolAuditLoggerOptions {
   readonly maxQueueSize?: number;
   readonly writeTimeoutMs?: number;
   readonly closeTimeoutMs?: number;
+  /** While the queue stays full, repeat the overflow warning after this many ms (default 60000). */
+  readonly overflowRewarnIntervalMs?: number;
   readonly secrets?: readonly string[];
   readonly clock?: SimClock | ToolAuditClock;
   readonly writer?: ToolAuditWriter;
@@ -152,6 +155,7 @@ export class ToolAuditLogger {
   private readonly maxQueueSize: number;
   private readonly writeTimeoutMs: number;
   private readonly closeTimeoutMs: number;
+  private readonly overflowRewarnIntervalMs: number;
   private readonly secrets: readonly string[];
   private readonly clock: ToolAuditClock;
   private readonly writer: ToolAuditWriter;
@@ -167,6 +171,7 @@ export class ToolAuditLogger {
   private droppedCount = 0;
   private errorCount = 0;
   private overflowWarned = false;
+  private lastOverflowWarnAt: number | null = null;
   private degradedWarned = false;
 
   private readonly queue: Buffer[] = [];
@@ -193,6 +198,12 @@ export class ToolAuditLogger {
     this.closeTimeoutMs = Math.max(
       1,
       Math.floor(options.closeTimeoutMs ?? DEFAULT_TOOL_AUDIT_CLOSE_TIMEOUT_MS),
+    );
+    this.overflowRewarnIntervalMs = Math.max(
+      1,
+      Math.floor(
+        options.overflowRewarnIntervalMs ?? DEFAULT_TOOL_AUDIT_OVERFLOW_REWARN_INTERVAL_MS,
+      ),
     );
     this.secrets = options.secrets ?? [];
     this.clock = options.clock ?? SYSTEM_AUDIT_CLOCK;
@@ -241,8 +252,14 @@ export class ToolAuditLogger {
 
     if (this.queue.length >= this.maxQueueSize) {
       this.droppedCount += 1;
-      if (!this.overflowWarned) {
+      const now = this.clock.now();
+      const shouldWarn =
+        !this.overflowWarned ||
+        this.lastOverflowWarnAt === null ||
+        now - this.lastOverflowWarnAt >= this.overflowRewarnIntervalMs;
+      if (shouldWarn) {
         this.overflowWarned = true;
+        this.lastOverflowWarnAt = now;
         this.emitError(
           new Error(
             `Tool audit queue full (maxQueueSize=${this.maxQueueSize}); dropping new audit records`,
@@ -270,7 +287,7 @@ export class ToolAuditLogger {
     if ((!this.inFlight && this.queue.length === 0) || this.degraded) {
       if (this.degraded) {
         this.abandonPendingOnClose = true;
-        this.queue.length = 0;
+        this.abandonQueuedRecords();
         this.activeWriteTimerCtrl?.abort();
         this.activeWriteCtrl?.abort();
       }
@@ -280,10 +297,24 @@ export class ToolAuditLogger {
     await this.waitForDrainOrTimeout(effectiveTimeout);
     if (this.inFlight || this.degraded) {
       this.abandonPendingOnClose = true;
-      this.queue.length = 0;
+      this.abandonQueuedRecords();
       this.activeWriteTimerCtrl?.abort();
       this.activeWriteCtrl?.abort();
     }
+  }
+
+  /** Drops every queued (not yet written) record, counting each one exactly once. */
+  private abandonQueuedRecords(): void {
+    if (this.queue.length > 0) {
+      this.droppedCount += this.queue.length;
+    }
+    this.queue.length = 0;
+    this.resetOverflowWarnState();
+  }
+
+  private resetOverflowWarnState(): void {
+    this.overflowWarned = false;
+    this.lastOverflowWarnAt = null;
   }
 
   private emitError(error: Error): void {
@@ -383,7 +414,7 @@ export class ToolAuditLogger {
       }
       if (this.queue.length === 0) {
         // an overflow episode ends only once the queue is fully drained
-        this.overflowWarned = false;
+        this.resetOverflowWarnState();
       }
 
       this.inFlight = true;
@@ -442,14 +473,14 @@ export class ToolAuditLogger {
         this.degradedWarned = false;
         if (this.queue.length === 0) {
           // an overflow episode ends only once the queue is fully drained
-          this.overflowWarned = false;
+          this.resetOverflowWarnState();
         }
         if (!lateOutcome.ok) {
           this.errorCount += 1;
           this.emitError(toError(lateOutcome.error));
         }
         if (this.abandonPendingOnClose || this.closed) {
-          this.queue.length = 0;
+          this.abandonQueuedRecords();
           this.notifyDrainWaiters();
           return;
         }
@@ -460,7 +491,7 @@ export class ToolAuditLogger {
       if (this.abandonPendingOnClose) {
         this.activeWriteCtrl = null;
         this.inFlight = false;
-        this.queue.length = 0;
+        this.abandonQueuedRecords();
         this.notifyDrainWaiters();
         void settledWrite.then(() => undefined);
         return;

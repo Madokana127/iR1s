@@ -322,6 +322,12 @@ async function assertNoEscapingSymlinks(params: {
           targetReal = await realpath(entryPath);
         } catch (error: unknown) {
           const code = getErrnoCode(error);
+          if (code === 'ENOENT') {
+            return {
+              ok: false,
+              reason: `${label}中的软链接 ${relative} 是悬空链接（目标不存在）`,
+            };
+          }
           return {
             ok: false,
             reason: `${label}中的软链接 ${relative} 无法解析 (${code ?? 'IO_ERROR'})`,

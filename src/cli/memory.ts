@@ -305,7 +305,9 @@ export async function runMemoryCommand(options: MemoryCommandOptions): Promise<n
             userId: options.user,
           });
           info(
-            `已删除成员 ${safeUser ?? ''} 的 ${result.deletedNotes} 条备注（群 ${safePlatform} / ${safeGroupId}），并登记为退出记忆（之后不会再记）。`,
+            result.deletedNotes > 0
+              ? `已删除成员 ${safeUser ?? ''} 的 ${result.deletedNotes} 条备注（群 ${safePlatform} / ${safeGroupId}），并登记为退出记忆（之后不会再记）。`
+              : `未找到该成员的备注：已删除成员 ${safeUser ?? ''} 的 0 条备注（群 ${safePlatform} / ${safeGroupId}，请确认 --platform 与 --group 无误），并已登记为退出记忆（之后不会再记）。`,
           );
         } else {
           const result = await store.clearGroupMemory({
@@ -316,10 +318,13 @@ export async function runMemoryCommand(options: MemoryCommandOptions): Promise<n
           if (result.deletedSummary === 0 && result.deletedNotes === 0) {
             // Nothing was deleted: distinguish "the tombstone is already in place" from a typo
             // in --platform/--group (which would otherwise falsely report success).
-            const summary = await store.getGroupSummary({ platform, groupId });
+            const summary =
+              store.getGroupSummary !== undefined
+                ? await store.getGroupSummary({ platform, groupId })
+                : null;
             if (summary === null) {
               errorOut(
-                `[memory] 未找到群 ${safePlatform} / ${safeGroupId} 的记忆或消息记录（请核对 --platform 与 --group）`,
+                `[memory] 未找到群 ${safePlatform} / ${safeGroupId} 可清空的记忆或消息记录（可能从未生成记忆，或 --platform / --group 不匹配）`,
               );
               return 1;
             }

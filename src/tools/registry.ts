@@ -118,14 +118,20 @@ function isToolOutput(value: unknown): value is ToolOutput {
   if (typeof value !== 'object' || value === null) {
     return false;
   }
-  const rec = value as { ok?: unknown; text?: unknown; error?: unknown };
-  if (rec.ok === true) {
-    return typeof rec.text === 'string';
+  try {
+    // Property access itself can throw (Proxy get traps, throwing getters): treat any such
+    // output as invalid instead of letting the exception reject the tool call.
+    const rec = value as { ok?: unknown; text?: unknown; error?: unknown };
+    if (rec.ok === true) {
+      return typeof rec.text === 'string';
+    }
+    if (rec.ok === false) {
+      return typeof rec.error === 'string';
+    }
+    return false;
+  } catch {
+    return false;
   }
-  if (rec.ok === false) {
-    return typeof rec.error === 'string';
-  }
-  return false;
 }
 
 function pruneMinuteWindow(timestamps: number[], nowMs: number): void {

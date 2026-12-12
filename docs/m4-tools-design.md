@@ -208,11 +208,11 @@ M4-2 与 M4-3 另外覆盖：清单校验、哈希变化使确认失效、用 No
 - **生命周期默认值**：启动超时 5000 ms（已覆盖 `prepareLaunch` 阶段，超时按启动失败记退避）；空闲 60000 ms 自动关闭；失败退避从 1000 ms 起每次翻倍，上限 60000 ms；关闭宽限 2000 ms（stdin EOF → SIGTERM → SIGKILL）；stdio 单行缓冲上限 1 MiB（超限按连接失败处理并回收子进程）；stderr 只保留尾部 4096 字节、日志单条截断到 512 字符。并发首次调用共享同一次启动，只起一个进程。
 - **超时与取消**：每次调用有独立超时；工具超时用带标记的 `ToolTimeoutAbortError` 中止（`isToolTimeoutAbortReason` 可判定）并强制回收子进程；回合取消用普通 reason 只中止本次调用，子进程继续存活且扩展仍可用。
 - **预检与展示**：`ext show` / `ext approve` / `doctor` 用 `prepareExtensionLaunch({createWorkDir: false})` 做只读预检（不建目录、不写文件），输出 `enforced.summary` 或“启动会被拒绝：<原因>”；`ext approve` 即使预检失败也允许继续写入确认记录，但会提示启动时该扩展会被跳过。
-- **已知限制**：`manifestHash` 只覆盖 `manifest.json`，不校验扩展目录中的代码或可执行文件；`chatContext` 尚未向扩展提供任何聊天内容（扩展只收到工具参数）；禁网只在 Node 26 及以上生效，Node 24 未实测；软链接扫描只覆盖启动前已存在的链接，运行期新建链接依赖 Node 权限模型拦截（实测 `fs.symlinkSync` 在 `--permission` 下返回 `ERR_ACCESS_DENIED`）；`kind: process` 扩展没有任何沙箱，`network` 与 `fsWrite` 只是作者声明。
+- **已知限制**：`manifestHash` 只覆盖 `manifest.json`，不校验扩展目录中的代码或可执行文件；`chatContext` 尚未向扩展提供任何聊天内容（扩展只收到工具参数）；禁网只在 Node 26 及以上生效，Node 24 未实测；软链接扫描只覆盖启动前已存在的链接，运行期新建链接依赖 Node 权限模型拦截（实测 `fs.symlinkSync` 在 `--permission` 下返回 `ERR_ACCESS_DENIED`）；`kind: process` 扩展没有任何沙箱，`network` 与 `fsWrite` 只是作者声明；扩展目录里的悬空软链接，或 monorepo 中指向扩展目录外的依赖软链接，都会导致拒绝启动；软链接扫描只检查软链接，不检查硬链接；单次扫描上限 20000 条目且计入 5 秒启动超时，含大量 `node_modules` 的扩展可能触及条目上限或触发准备阶段超时。
 
 ## 16. M4-4 实现约定
 
-- **三处开关**：`extensions.yaml` 里要有该内置扩展的条目（`id: translate` 或 `id: web-search`、`source: builtin`、必填 `groups`）；配置里 `tools.enabled` 必须为 `true`（默认 `false`）；`web-search` 还需要 `search:` 配置节（`provider` 为 `tavily` 或 `deepseek`，`secretEnv` 与 `secretFile` 二选一）。只有 `ir1s run --bot <目录>` 会装载，改动配置或条目后需要重启；`tools.enabled: false` 时完全不读 `extensions.yaml`。内置扩展随主程序审核，不需要确认记录。
+- **三处开关**：`extensions.yaml` 里要有该内置扩展的条目（`id: translate` 或 `id: web-search`、`source: builtin`、必填 `groups`）；配置里 `tools.enabled` 必须为 `true`（默认 `false`）；`web-search` 还需要 `search:` 配置节（`provider` 为 `tavily` 或 `deepseek`，`secretEnv` 与 `secretFile` 互斥；两者都未配置或密钥不可读时降级跳过 web-search，不阻塞 bot 启动，doctor 会给出告警）。只有 `ir1s run --bot <目录>` 会装载，改动配置或条目后需要重启；`tools.enabled: false` 时完全不读 `extensions.yaml`。内置扩展随主程序审核，不需要确认记录。
 - **翻译（`translate`）**：模型槽位 `llm.slots.translate` 可选，未配置时复用聊天槽位的客户端；`maxOutputTokens` 取该槽位值与 2048 的较小值。每次调用强制一次预算预留 + 按响应 usage 结算，重试（`onBeforeRetryAttempt`）先结清上一次再预留下一次；预算不足不调用模型。工具限额沿用 8 秒 / 4096 字节 / 每分钟 6 次，错误按类别给固定中文文字，不回显供应商报文。
 - **搜索参数与渲染（`web_search`）**：`query` 1..200 字符，`max_results` 1..5 且实际条数与 `search.maxResults` 取较小值。渲染为编号纯文本列表：每条的标题与摘要合计不超过 200 字（不切断代理对），去掉换行与控制字符，只保留 `http`/`https` 链接，超过 200 字符的链接省略；没有结果时明确说明“没有找到相关结果”。结果作为不可信数据经 untrusted 包装回给模型。
 - **每日搜索上限**：按“尝试次数”统计（失败也算），按 `budget.dayResetOffsetMinutes` 换日；到达上限后不再调用服务商。计数器**只在进程内存里**，重启即清零（不写入数据库）。

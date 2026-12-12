@@ -17,6 +17,7 @@ import {
   type LlmClient,
 } from '../src/llm/index.js';
 import {
+  TRANSLATE_SYSTEM_PROMPT,
   TRANSLATE_TOOL_MAX_TEXT_CHARS,
   TRANSLATE_TOOL_NAME,
   createTranslateToolProvider,
@@ -129,10 +130,15 @@ describe('translate 工具', () => {
     expect(ledger.reserves[0]?.groupId).toBe(GROUP_KEY);
     expect(ledger.reserves[0]?.isMention).toBe(true);
 
-    // 请求本身：系统提示只做翻译，用户消息是待翻译数据
+    // 请求本身：system 严格静态（不含目标语言），目标语言与待翻译数据都放在用户消息里。
     const request = client.requests[0];
-    expect(request?.system).toContain('translation-only');
-    expect(request?.messages).toEqual([{ role: 'user', content: 'Hello world' }]);
+    expect(request?.system).toBe(TRANSLATE_SYSTEM_PROMPT);
+    expect(request?.system).not.toContain('简体中文');
+    const userContent = request?.messages[0]?.content;
+    expect(typeof userContent).toBe('string');
+    expect(userContent as string).toContain('Target language: "简体中文"');
+    expect(userContent as string).toContain('Text to translate:');
+    expect(userContent as string).toContain('Hello world');
     expect(request?.signal).toBeDefined();
   });
 

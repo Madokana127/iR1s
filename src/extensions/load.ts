@@ -199,6 +199,13 @@ export async function loadExtensionProviders(
         extension.source.kind !== 'path' ||
         manifest === undefined
       ) {
+        if (extension.status !== 'disabled') {
+          const reasonText =
+            extension.reason !== undefined && extension.reason.trim().length > 0
+              ? `: ${extension.reason}`
+              : '';
+          log('warn', `扩展 "${extension.id}" 未装载（状态=${extension.status}）${reasonText}`);
+        }
         skipped.push({ id: extension.id, status: extension.status });
         continue;
       }

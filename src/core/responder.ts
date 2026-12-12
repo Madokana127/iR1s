@@ -3821,8 +3821,8 @@ export class Responder {
           ...(retryResult.diagnosticReason !== undefined
             ? { diagnosticReason: retryResult.diagnosticReason }
             : {}),
-          ...(attemptRes.ignoredInfoToolCalls !== undefined
-            ? { ignoredInfoToolCalls: attemptRes.ignoredInfoToolCalls }
+          ...(retryResult.ignoredInfoToolCalls !== undefined
+            ? { ignoredInfoToolCalls: retryResult.ignoredInfoToolCalls }
             : {}),
           ...(retryResult.violations !== undefined ? { violations: retryResult.violations } : {}),
           trimmedContext: trimmed,

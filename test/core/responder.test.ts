@@ -3850,6 +3850,138 @@ describe('b41.74 batch 1: responder budget warning, attemptRecords reconciliatio
 });
 
 describe('M4-1 multi-round tool loop in Responder', () => {
+  it('does not leak a first attempt ignored info count into a clean format retry', async () => {
+    const clock = new ManualClock(NOW);
+    const m1 = makeMessage({
+      messageId: 'm-retry-mixed-first',
+      segments: [
+        { type: 'at', userId: 'bot-1' },
+        { type: 'text', text: '晚上吃啥' },
+      ],
+    });
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+      clock,
+    });
+    registry.registerProvider(createDemoBuiltinToolProvider());
+
+    const client = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        // Terminal action with invalid args (forces a format retry) plus an info call that is ignored.
+        return {
+          text: '',
+          toolCalls: [
+            { id: 'c1', name: 'send_messages', arguments: { messages: [] } },
+            { id: 'c2', name: 'demo_echo', arguments: { text: '查一下' } },
+          ],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c3',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '吃点热乎的面条吧' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+      };
+    });
+
+    const res = await new Responder({
+      llmClient: client,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(clock),
+      clock,
+      toolsConfig: { ...createDefaultToolsConfig(), enabled: true, allowOnProactive: true },
+      toolRegistry: registry,
+    }).respond({
+      platform: 'onebot11',
+      groupId: 'g-100',
+      selfUserId: 'bot-1',
+      messages: [m1],
+      triggerMessage: m1,
+      isDirectMention: true,
+    });
+
+    expect(res.retried).toBe(true);
+    expect(res.firstOutcome).toBe('parse_error');
+    expect(res.finalOutcome).toBe('send_messages');
+    // The clean retry has no ignored info calls, so the first attempt's count must not leak.
+    expect(res.ignoredInfoToolCalls).toBeUndefined();
+    expect(client.requests).toHaveLength(2);
+  });
+
+  it('does not inherit a stale ignored info count when the retry itself is mixed', async () => {
+    const clock = new ManualClock(NOW);
+    const m1 = makeMessage({
+      messageId: 'm-retry-mixed-second',
+      segments: [
+        { type: 'at', userId: 'bot-1' },
+        { type: 'text', text: '晚上吃啥' },
+      ],
+    });
+    const registry = new ToolRegistry({
+      config: { ...createDefaultToolsConfig(), enabled: true },
+      clock,
+    });
+    registry.registerProvider(createDemoBuiltinToolProvider());
+
+    const client = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        // Clean first attempt (plain text) that still triggers a format retry.
+        return {
+          text: '吃点热乎的面条吧',
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        };
+      }
+      // Mixed retry: a valid terminal action plus an info call.
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c2',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '吃点热乎的面条吧' }] },
+          },
+          { id: 'c3', name: 'demo_echo', arguments: { text: '查一下' } },
+        ],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+      };
+    });
+
+    const res = await new Responder({
+      llmClient: client,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(clock),
+      clock,
+      toolsConfig: { ...createDefaultToolsConfig(), enabled: true, allowOnProactive: true },
+      toolRegistry: registry,
+    }).respond({
+      platform: 'onebot11',
+      groupId: 'g-100',
+      selfUserId: 'bot-1',
+      messages: [m1],
+      triggerMessage: m1,
+      isDirectMention: true,
+    });
+
+    // Format retries run with allowInfoTools=false, so a mixed retry is rejected as
+    // conflicting_actions and cannot carry its own ignoredInfoToolCalls; the discarded first
+    // attempt's count (0 here) must not leak into the final result either.
+    expect(res.retried).toBe(true);
+    expect(res.finalOutcome).toBe('conflicting_actions');
+    expect(res.ignoredInfoToolCalls).toBeUndefined();
+    expect(client.requests).toHaveLength(2);
+  });
+
   it('preserves byte-for-byte identical behavior when tools.enabled=false, proactive with allowOnProactive=false, or json mode', async () => {
     const clock = new ManualClock(NOW);
     const m1 = makeMessage({

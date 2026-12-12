@@ -283,7 +283,10 @@ describe('BotRuntime 接入扩展装载', () => {
 
       // The translate tool reuses the injected chat client when no translate slot is configured.
       expect(llm.requests).toHaveLength(1);
-      expect(llm.requests[0]?.messages).toEqual([{ role: 'user', content: 'Hello runtime' }]);
+      const translateContent = llm.requests[0]?.messages[0]?.content;
+      expect(typeof translateContent).toBe('string');
+      expect(translateContent as string).toContain('Target language: "简体中文"');
+      expect(translateContent as string).toContain('Hello runtime');
     } finally {
       await fixture.runtime.stop();
       await fixture.store.close();
@@ -368,6 +371,29 @@ describe('BotRuntime 接入扩展装载', () => {
     try {
       expect(fixture.runtime.toolRegistry.listTools()).toEqual([]);
       expect(fixture.logs.join('\n')).toContain('未配置 search');
+    } finally {
+      await fixture.runtime.stop();
+      await fixture.store.close();
+    }
+  });
+
+  it('search 仅配置 provider 时不阻塞启动，web-search 因缺少密钥降级跳过', async () => {
+    const fixture = await createRuntimeFixture({
+      approve: false,
+      search: { provider: 'tavily', dailyMaxCalls: 3, maxResults: 2 },
+      yamlContent: [
+        'extensions:',
+        '  - id: web-search',
+        '    source: builtin',
+        '    groups: all',
+        '',
+      ].join('\n'),
+    });
+    try {
+      expect(fixture.runtime.toolRegistry.listTools()).toEqual([]);
+      const logText = fixture.logs.join('\n');
+      expect(logText).toContain('搜索工具不可用');
+      expect(logText).toContain('缺少搜索服务密钥配置');
     } finally {
       await fixture.runtime.stop();
       await fixture.store.close();
