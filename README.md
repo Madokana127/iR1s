@@ -89,3 +89,9 @@ npm.cmd install --prefix . --no-save --no-audit --no-fund "$archive"
 ## 许可证
 
 本项目以 **AGPL-3.0-or-later** 发布，全文见 [`LICENSE`](LICENSE)（英文版权声明文本保留于 [DEVELOP.md](DEVELOP.md)）：可自由使用、修改与分发；分发修改版或通过网络向他人提供交互服务时，须按同一许可证提供修改版源码；不提供任何担保。
+
+## 致谢
+
+感谢 Claude Sonnet 5.5、Gemini 4 Neon 和 GPT6.3Astra 作为 Conductor 统筹整个项目，感谢 Gemini 4 Hydrogen 和 DeepSeek v4.1 Flash 1017 作为 Executant 为项目贡献代码。感谢 GLM5.4 和 GPT6.2Sol 审查项目，感谢 MiniMax M4 验证项目。
+
+感谢 [@RainYangty](https://github.com/RainYangty) 给予项目的指导与支持。
