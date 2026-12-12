@@ -221,4 +221,32 @@ M4-2 与 M4-3 另外覆盖：清单校验、哈希变化使确认失效、用 No
 - **DeepSeek 适配**：`POST https://api.deepseek.com/anthropic/v1/messages`（Anthropic 兼容），`x-api-key` + `anthropic-version: 2023-06-01`，默认模型 `deepseek-flash`（`search.model` 可覆盖），体里带 `thinking: {type: "disabled"}` 与 `tools: [{type: "web_search_20250305", name: "web_search", max_uses: 1}]`。只解析 `web_search_tool_result` 块里的 `title`/`url`/`snippet`（`snippet` 缺失给空串），忽略模型的文字回答；`stop_reason: max_tokens` 属正常。`error_code` 映射：`too_many_requests` → `rate_limit`，`invalid_tool_input`/`query_too_long` → `invalid_request`，其他 → `server`；完全没有 `web_search_tool_result` 块 → `bad_response`。响应体上限 4 MiB，无重试。
 - **超时**：两个工具都受注册表 8 秒单次超时限制（超时以带标记的 abort 通知工具并强制结算）。DeepSeek 搜索是“一次模型调用 + 一次服务端搜索”，必须在 8 秒内完成，因此长查询或服务端慢时会超时失败。
 - **隐私**：搜索词由模型根据群聊内容生成，会随请求发给所选第三方搜索服务（Tavily 或 DeepSeek）；除非显式打开，不额外做搜索词脱敏。发送的 API 密钥会加入宿主的 `secrets` 列表，因此结果与日志里的密钥会被清洗；`search.secretEnv` 同时加入扩展子进程的 `hostSecretEnvNames`。
-- **已知限制**：搜索结果与翻译结果都是不可信数据（统一 untrusted 包装，不得当作指令执行）；`network` 域名声明对 Tavily/DeepSeek 这类宿主侧请求不生效（宿主自己发起，不经过扩展沙箱）；每日搜索上限不持久化；DeepSeek 适配只经过假 `fetch` 单测，**未用真实密钥与真实服务验证**；Node 24 上未实测。
+- **已知限制**：搜索结果与翻译结果都是不可信数据（统一 untrusted 包装，不得当作指令执行）；`network` 域名声明对 Tavily/DeepSeek 这类宿主侧请求不生效（宿主自己发起，不经过扩展沙箱）；每日搜索上限不持久化；Node 24 上未实测。
+
+### 手动验证搜索适配器
+
+2026-12-12 使用下述探针对两家服务各实测一次。Tavily（`basic`）耗时 1712 毫秒，返回 2 条，标题、链接和正文均非空。DeepSeek（`deepseek-flash`）耗时 1412 毫秒，返回 1 个搜索结果块，10 条结果均含非空 `snippet`，适配器按上限保留前 2 条，预算预留归零。两家均在 8 秒内返回 2 条带摘要的有效结果。单次实测仅验证该查询下的兼容性，自动化测试仍使用假 `fetch`。
+
+在已安装开发依赖的源码目录中，用独立终端运行。探针不启动 QQ，不加载机器人配置，预算只保存在内存里。**每次运行可能产生费用**。探针依次向 Tavily 和 DeepSeek 各请求一次，使用公开查询 `SQLite FTS5 documentation`。每家独立限时 8 秒，不重试。第一家失败后仍会请求第二家。Tavily 请求 `max_results=2`，DeepSeek 使用默认模型 `deepseek-flash`，在适配器端最多保留两条结果。
+
+仅在本次进程中注入 `IR1S_PROBE_TAVILY_KEY` 和 `IR1S_PROBE_DEEPSEEK_KEY`。请勿把密钥写入命令、仓库、聊天或日志。以下 Bash 示例在子 Shell 中隐藏输入，退出时一并清除临时变量。
+
+```bash
+(
+  set +x
+  read -rs -p 'Tavily 密钥：' IR1S_PROBE_TAVILY_KEY || exit 1
+  printf '\n'
+  read -rs -p 'DeepSeek 密钥：' IR1S_PROBE_DEEPSEEK_KEY || exit 1
+  printf '\n'
+  export IR1S_PROBE_TAVILY_KEY IR1S_PROBE_DEEPSEEK_KEY
+  node --import tsx scripts/probe-search.ts --live
+)
+```
+
+其他终端可通过临时环境变量注入这两个值，再运行同一条 `node` 命令。缺任一密钥或参数不完全匹配 `--live` 时，探针不发请求并以非零状态退出。
+
+只需保留输出的汇总 JSON。先看 `category`、`timedOut` 和 `latencyMs`，再对照 `raw` 中的字段计数、转换条数 `convertedResults`、标题和链接均非空的条数 `validResults` 及其中摘要非空的条数 `nonEmptySnippets`。未取得可解析的成功响应时，`raw.shape` 为 `unparseable`，具体失败原因以 `category` 为准。
+
+DeepSeek 的 `raw.shape` 可区分 `no_result_block`（无结果块）、`tool_error`（工具报错）和 `empty_results`（有块但没有结果）。`raw.missingContent` 统计缺失或非字符串的 `snippet`，`raw.emptyContent` 统计空白字符串。即使退出码为 0，也要单独核对摘要是否可用。
+
+`budgetSettled` 为 `true` 只表示没有遗留预留，无法证明服务商的实际计费。`globalReservedTokensAfter` 为 `-1` 表示预算状态读取失败，探针无法确认预留是否结清。两家均有有效结果、未超时且已确认 DeepSeek 无遗留预留时，退出码为 0。
