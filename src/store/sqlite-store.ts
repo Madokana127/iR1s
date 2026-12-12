@@ -2730,16 +2730,26 @@ export class SqliteStore implements Store {
           .prepare(
             `
             DELETE FROM member_notes
-            WHERE COALESCE(
-              (
-                SELECT MAX(m.timestamp)
-                FROM messages m
-                WHERE m.platform = member_notes.platform
-                  AND m.group_id = member_notes.group_id
-                  AND m.sender_id = member_notes.user_id
-              ),
-              member_notes.updated_at
-            ) < ?
+            WHERE rowid IN (
+              SELECT n.rowid
+              FROM member_notes n
+              LEFT JOIN (
+                SELECT platform, group_id, sender_id, MAX(timestamp) AS latest_message_at
+                FROM messages
+                GROUP BY platform, group_id, sender_id
+              ) m
+                ON m.platform = n.platform
+               AND m.group_id = n.group_id
+               AND m.sender_id = n.user_id
+              WHERE COALESCE(
+                CASE
+                  WHEN m.latest_message_at IS NULL THEN n.pruned_last_activity_at
+                  WHEN n.pruned_last_activity_at IS NULL THEN m.latest_message_at
+                  ELSE MAX(m.latest_message_at, n.pruned_last_activity_at)
+                END,
+                n.updated_at
+              ) < ?
+            )
           `,
           )
           .run(cutoff);

@@ -17,8 +17,7 @@
   - **内置工具（M4-4，工具总开关默认关闭）**：`translate`（可选 `llm.slots.translate`，缺省回退 chat）与 `web_search`（Tavily / DeepSeek 服务商，`search:` 配置节）；翻译与 DeepSeek 搜索走每日 token 预算账本，Tavily 搜索只受每日尝试次数上限约束，结果统一按不可信数据处理。
   - **第三方 MCP 扩展（M4-2 / M4-3，工具总开关默认关闭）**：`extensions.yaml` 与 `manifest.json` 严格校验、清单哈希绑定用户确认（`ir1s ext list/show/approve/revoke`）、按群启用、`ir1s run --bot` 在 `tools.enabled: true` 时懒启动 MCP 子进程（Node `--permission` 加固、软链接扫描、最小环境、超时/退避/空闲回收，详见 `docs/m4-tools-design.md`）。
   - **群聊记忆（M4-5，默认关闭）**：按群滚动摘要与可选成员备注、每小时 token 上限、宿主隐私过滤；支持成员/管理员聊天命令（`/memory me`、`/forget me`、`/remember me`、`/memory`、`/forget group`），以及 `ir1s memory show|forget --bot` 与 `doctor` 检查（详见 `docs/m4-memory-design.md`）。
-- **计划中（尚未实现）**：
-  - **OneBot 11 个人号运行时适配器**：目前 `ir1s run` 仅支持 `sim` 与 `qqbot`，个人号实时收发接入将在后续版本中实现。
+- **无限期暂停**：LLBot 和 OneBot 相关工作已暂停，保留现有只读工具。`ir1s run` 仅支持 `sim` 与 `qqbot`。
 
 ## 快速开始
 
@@ -43,12 +42,17 @@ npm pack
 
 #### Windows（PowerShell）
 
+直接从 WSL 共享路径安装时，npm 可能会报 `tarball ... seems to be corrupted`。下面的命令先把安装包复制到 Windows 本地临时目录，再装到单独的空目录里。
+
 ```powershell
 $archive = (Resolve-Path -LiteralPath './ir1s-0.1.0.tgz' -ErrorAction Stop).Path
 $folder = Join-Path $env:TEMP ("ir1s test " + [guid]::NewGuid())
-New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
-Set-Location -LiteralPath $folder -ErrorAction Stop
-npm.cmd install --prefix . --no-save --no-audit --no-fund "$archive"
+$installDir = Join-Path $folder 'local install'
+New-Item -ItemType Directory -Path $installDir -ErrorAction Stop | Out-Null
+$localArchive = Copy-Item -LiteralPath $archive -Destination $folder -PassThru -ErrorAction Stop
+Set-Location -LiteralPath $installDir -ErrorAction Stop
+npm.cmd install --prefix . --no-save --no-audit --no-fund "$($localArchive.FullName)"
+if ($LASTEXITCODE -ne 0) { throw '安装失败，请检查 npm 输出。' }
 .\node_modules\.bin\ir1s.cmd --version
 .\node_modules\.bin\ir1s.cmd --help
 .\node_modules\.bin\ir1s.cmd sim --script .\node_modules\ir1s\examples\sim-demo.jsonl
@@ -121,7 +125,7 @@ ir1s sim --script examples/sim-demo.jsonl
 
 ## 风险与合规声明
 
-- **第三方协议端 / 个人号风险**：计划中的 OneBot 11 等第三方协议端方案会被平台视为非官方客户端，存在风控、限制登录甚至封号风险，协议端生态亦可能随时中断。
+- **第三方协议端 / 个人号风险**：使用第三方协议端存在风控、限制登录甚至封号风险，协议端生态亦可能随时中断。
 - **官方 QQ Bot 合规责任**：使用官方 QQ Bot 接入时，涉及平台服务协议与运营规范的义务（如 AIGC 所用大模型国内备案、向用户告知以及违法违规内容过滤等）由部署方与运营方自行核对并承担责任。
 - **默认严格只读**：机器人在默认配置下严格只读（`qqbot.allowSend: false` 且 `groups.allowlist` 默认为空拒绝所有群）。开启真实群发消息前，**请务必先完整阅读下方的 [安全与合规红线（开启发送前必读）](#6-安全与合规红线开启发送前必读) 小节**。
 
@@ -461,7 +465,6 @@ npx tsx src/cli/bin.ts run --bot ./bots/bot-a --verbose
 npx tsx src/cli/bin.ts run --bot ./bots/bot-b --verbose
 ```
 
-- **个人号协议端对应关系**：每个 QQ 个人号都需要一个独立的协议端实例（例如各自运行一个独立端口、独立登录会话的 LLBot 实例），每个 `ir1s run --bot <目录>` 进程只连接各自配置的那个协议端实例。
 - **参数互斥与隔离**：`--bot <目录>` 与 `-c / --config` 不能同时指定；同一数据目录在同一时间只允许一个运行进程持有独占锁。
 - **存储与锁要求（重要）**：SQLite 与进程独占文件锁要求把 `data/` 放在**本地磁盘文件系统**（NTFS / APFS / ext4）；**不支持 SMB / NFS / NAS 等网络共享盘**。
 
@@ -585,6 +588,30 @@ CLI：
 - 记忆按 `(platform, 群)` 隔离，不跨群；注入时放在用户侧 `<untrusted_data>` 块，不进入系统提示词。
 - 宿主规则过滤（手机号、数字串、邮箱、链接、微信号等）加提示词约束只能降低风险，**不是绝对隐私保证**；成员备注默认关闭，可随时查看与删除。
 - `/forget me` 只影响成员备注，该成员之后的消息仍可能以匿名身份进入群摘要；`messages` 表的聊天原文不会自动清理（另见 `agentproject-b41.89`）。
+
+### 离线预览与手动清理聊天记录
+
+先停止使用该数据库的所有进程，预览期间保持数据库关闭。以下示例统计整个数据库中有多少行消息早于 30 天前。`30` 仅为示例，命令不会保存保留期限或删除数据。
+
+```bash
+ir1s db preview --db "./bots/bot-a/data/ir1s.db" --days 30
+```
+
+`--db` 必须指向已有的本地数据库文件，`--days` 必须是正整数。命令按消息时间计算，每天按 24 小时折算，恰好处于分界点的行不计入较早的行数。统计包含所有群的消息、撤回记录和占位行，仅显示汇总数字，不显示正文、用户或群标识。
+
+如果同目录存在该库的 `-wal`、`-shm` 或 `-journal` 文件，命令会拒绝预览。请确认数据库已正常关闭，切勿手动删除这些文件。预览不加载机器人配置，也不更改摘要、成员备注或媒体文件。
+
+**默认不会自动清理。** 如果决定删除旧消息，先备份已正常关闭的数据库，核对文件路径和保留天数。在交互终端运行以下命令。
+
+```bash
+ir1s db prune --db "./bots/bot-a/data/ir1s.db" --days 30
+```
+
+`prune` 会重新预览，显示**所有群**的消息总行数和将删除的行数。确认无误后，按提示输入 `DELETE`、一个空格和本次显示的六位数字，再按回车。其他输入或在提示处按 Ctrl+C 都会取消。没有符合条件的记录时直接结束。命令不接受 `--yes`、管道确认或重定向输出确认。
+
+- **删除不可撤销**。清理会删除旧消息、对应的全文索引项和消息与媒体的关联。已存的群摘要、成员备注、退出记录和媒体文件仍会保留，可能包含与旧消息有关的信息。成员备注仍按原有规则过期。
+- `prune` 需要独占数据目录，要求数据库正常关闭且结构版本为 15。它不会自动升级旧库。旧库请先备份，再通过本版本正常启动并停止机器人以完成迁移。
+- 清理不会压缩数据库文件或擦除备份。已删除消息无法再用于引用和生成摘要。平台重新投递旧事件时，消息可能再次入库。
 
 ## 配置与环境变量
 

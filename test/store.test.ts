@@ -82,10 +82,10 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 0,
-        currentVersion: 14,
-        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        currentVersion: 15,
+        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
       });
-      expect(readUserVersion(db)).toBe(14);
+      expect(readUserVersion(db)).toBe(15);
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table') ORDER BY name")
@@ -123,8 +123,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 14,
-        currentVersion: 14,
+        previousVersion: 15,
+        currentVersion: 15,
         appliedVersions: [],
       });
 
@@ -157,12 +157,12 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       `,
       ).run();
 
-      // Now upgrade from v1 -> latest; versions 2..14 should run and rebuild FTS5 for existing rows
+      // Now upgrade from v1 -> latest; versions 2..15 should run and rebuild FTS5 for existing rows
       const upgradeResult = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgradeResult).toEqual({
         previousVersion: 1,
-        currentVersion: 14,
-        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        currentVersion: 15,
+        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
       });
 
       const ftsHit = db
@@ -209,8 +209,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const upgraded = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgraded).toEqual({
         previousVersion: 2,
-        currentVersion: 14,
-        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        currentVersion: 15,
+        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
       });
       const row = db
         .prepare(
@@ -239,8 +239,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const upgraded = runMigrations(v3Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 3,
-          currentVersion: 14,
-          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+          currentVersion: 15,
+          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         });
 
         const tables = v3Db
@@ -381,13 +381,13 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const olderResult = runMigrations(older, DEFAULT_MIGRATIONS.slice(0, 1));
         expect(newerResult).toEqual({
           previousVersion: 0,
-          currentVersion: 14,
-          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+          currentVersion: 15,
+          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
         });
         expect(olderResult.appliedVersions).toEqual([]);
-        expect(olderResult.currentVersion).toBe(14);
-        expect(readUserVersion(newer)).toBe(14);
-        expect(readUserVersion(older)).toBe(14);
+        expect(olderResult.currentVersion).toBe(15);
+        expect(readUserVersion(newer)).toBe(15);
+        expect(readUserVersion(older)).toBe(15);
       } finally {
         older.close();
         newer.close();
@@ -1515,10 +1515,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res8 = runMigrations(dupDb, DEFAULT_MIGRATIONS);
         expect(res8).toEqual({
           previousVersion: 7,
-          currentVersion: 14,
-          appliedVersions: [8, 9, 10, 11, 12, 13, 14],
+          currentVersion: 15,
+          appliedVersions: [8, 9, 10, 11, 12, 13, 14, 15],
         });
-        expect(readUserVersion(dupDb)).toBe(14);
+        expect(readUserVersion(dupDb)).toBe(15);
         const preserved = dupDb
           .prepare('SELECT sender_is_bot FROM messages WHERE message_id = ?')
           .get('m-dup-1') as { sender_is_bot: number } | undefined;
@@ -1539,8 +1539,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res9 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res9).toEqual({
         previousVersion: 8,
-        currentVersion: 14,
-        appliedVersions: [9, 10, 11, 12, 13, 14],
+        currentVersion: 15,
+        appliedVersions: [9, 10, 11, 12, 13, 14, 15],
       });
       // Idempotent re-run
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
@@ -1626,8 +1626,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res10 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res10).toEqual({
         previousVersion: 9,
-        currentVersion: 14,
-        appliedVersions: [10, 11, 12, 13, 14],
+        currentVersion: 15,
+        appliedVersions: [10, 11, 12, 13, 14, 15],
       });
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
     } finally {
@@ -1862,10 +1862,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res13 = runMigrations(v12Db, DEFAULT_MIGRATIONS);
         expect(res13).toEqual({
           previousVersion: 12,
-          currentVersion: 14,
-          appliedVersions: [13, 14],
+          currentVersion: 15,
+          appliedVersions: [13, 14, 15],
         });
-        expect(readUserVersion(v12Db)).toBe(14);
+        expect(readUserVersion(v12Db)).toBe(15);
         expect(runMigrations(v12Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
       } finally {
         v12Db.close();

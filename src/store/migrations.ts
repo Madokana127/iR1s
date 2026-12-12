@@ -335,6 +335,13 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 15,
+    name: 'add_member_notes_pruned_last_activity_at',
+    up(db: DatabaseSync): void {
+      db.exec('ALTER TABLE member_notes ADD COLUMN pruned_last_activity_at INTEGER');
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

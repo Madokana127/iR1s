@@ -63,7 +63,7 @@ function ids(messages: readonly MessageWithId[]): number[] {
 }
 
 describe('migration 14 (memory tables)', () => {
-  it('upgrades a v13 database to v14 and stays repeatable', () => {
+  it('upgrades a v13 database to the latest version and stays repeatable', () => {
     const db = new DatabaseSync(':memory:');
     try {
       runMigrations(db, DEFAULT_MIGRATIONS.slice(0, 13));
@@ -72,8 +72,8 @@ describe('migration 14 (memory tables)', () => {
       const first = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(first).toEqual({
         previousVersion: 13,
-        currentVersion: 14,
-        appliedVersions: [14],
+        currentVersion: 15,
+        appliedVersions: [14, 15],
       });
 
       const tables = db
@@ -87,10 +87,53 @@ describe('migration 14 (memory tables)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 14,
-        currentVersion: 14,
+        previousVersion: 15,
+        currentVersion: 15,
         appliedVersions: [],
       });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('migration 15 adds a nullable pruned_last_activity_at without backfilling', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      runMigrations(db, DEFAULT_MIGRATIONS.slice(0, 14));
+      expect(readUserVersion(db)).toBe(14);
+
+      db.exec(`
+        INSERT INTO member_notes (platform, group_id, user_id, note, updated_at)
+        VALUES ('onebot11', 'g1', 'u1', '保留备注', 123456);
+        INSERT INTO messages (platform, group_id, message_id, sender_id, sender_name, timestamp, segments_json, text_plain, is_self)
+        VALUES ('onebot11', 'g1', 'm1', 'u1', '小明', 123457, '[]', '保留消息', 0);
+        INSERT INTO group_summaries (platform, group_id, summary, covered_until_id, updated_at)
+        VALUES ('onebot11', 'g1', '保留摘要', 1, 123458);
+      `);
+
+      const result = runMigrations(db, DEFAULT_MIGRATIONS);
+      expect(result).toEqual({
+        previousVersion: 14,
+        currentVersion: 15,
+        appliedVersions: [15],
+      });
+
+      const columns = db
+        .prepare('PRAGMA table_info(member_notes)')
+        .all()
+        .map((row) => ({ name: row['name'], notnull: row['notnull'] }));
+      expect(columns).toContainEqual({ name: 'pruned_last_activity_at', notnull: 0 });
+
+      expect(
+        db.prepare('SELECT note, updated_at, pruned_last_activity_at FROM member_notes').get(),
+      ).toEqual({ note: '保留备注', updated_at: 123456, pruned_last_activity_at: null });
+      expect(db.prepare('SELECT text_plain FROM messages').get()).toEqual({
+        text_plain: '保留消息',
+      });
+      expect(db.prepare('SELECT summary FROM group_summaries').get()).toEqual({
+        summary: '保留摘要',
+      });
+      expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
     } finally {
       db.close();
     }
@@ -585,6 +628,96 @@ describe('pruneExpiredMemberNotes', () => {
         },
       ]);
       expect(await store.listMemberNotes!({ platform: 'onebot11', groupId: 'g3' })).toEqual([]);
+      expect(await store.pruneExpiredMemberNotes!(cutoff)).toBe(0);
+    });
+  });
+
+  it('uses the larger of message activity and pruned_last_activity_at without involving updated_at', async () => {
+    await withStore(async (store, dbPath) => {
+      const cutoff = 1_000_000;
+      const addNote = (userId: string, updatedAt: number) =>
+        store.upsertMemberNote!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          userId,
+          note: `note-${userId}`,
+          updatedAt,
+        });
+
+      await store.insertMessage(
+        createSampleMessage({
+          groupId: 'g1',
+          messageId: 'm-u1',
+          sender: { userId: 'u1', nickname: 'u1' },
+          timestamp: 500_000,
+        }),
+      );
+      await store.insertMessage(
+        createSampleMessage({
+          groupId: 'g1',
+          messageId: 'm-u2',
+          sender: { userId: 'u2', nickname: 'u2' },
+          timestamp: 2_000_000,
+        }),
+      );
+      await store.insertMessage(
+        createSampleMessage({
+          groupId: 'g1',
+          messageId: 'm-u6',
+          sender: { userId: 'u6', nickname: 'u6' },
+          timestamp: 500_000,
+        }),
+      );
+      await store.insertMessage(
+        createSampleMessage({
+          groupId: 'g2',
+          messageId: 'm-u7-other',
+          sender: { userId: 'u7', nickname: 'u7' },
+          timestamp: 2_000_000,
+        }),
+      );
+      await store.insertMessage(
+        createSampleMessage({
+          platform: 'qqbot',
+          groupId: 'g1',
+          messageId: 'm-u8-other',
+          sender: { userId: 'u8', nickname: 'u8' },
+          timestamp: 2_000_000,
+        }),
+      );
+
+      for (const [userId, updatedAt] of [
+        ['u1', 500_000],
+        ['u2', 500_000],
+        ['u3', 2_000_000],
+        ['u4', 500_000],
+        ['u5', 500_000],
+        ['u6', 2_000_000],
+        ['u7', 500_000],
+        ['u8', 500_000],
+      ] as const) {
+        await addNote(userId, updatedAt);
+      }
+
+      const raw = new DatabaseSync(dbPath);
+      try {
+        const updatePruned = raw.prepare(
+          'UPDATE member_notes SET pruned_last_activity_at = ? WHERE platform = ? AND group_id = ? AND user_id = ?',
+        );
+        updatePruned.run(2_000_000, 'onebot11', 'g1', 'u1');
+        updatePruned.run(500_000, 'onebot11', 'g1', 'u2');
+        updatePruned.run(500_000, 'onebot11', 'g1', 'u3');
+        updatePruned.run(2_000_000, 'onebot11', 'g1', 'u4');
+      } finally {
+        raw.close();
+      }
+
+      expect(await store.pruneExpiredMemberNotes!(cutoff)).toBe(5);
+      expect(
+        (await store.listMemberNotes!({ platform: 'onebot11', groupId: 'g1' })).map(
+          (note) => note.userId,
+        ),
+      ).toEqual(['u1', 'u2', 'u4']);
       expect(await store.pruneExpiredMemberNotes!(cutoff)).toBe(0);
     });
   });
