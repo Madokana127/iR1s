@@ -26,6 +26,7 @@ import type { GateRandomSource } from '../core/gate.js';
 import { PersonaLoadError, type Persona } from '../core/persona.js';
 import type { ResponderTurnRecord } from '../core/responder.js';
 import type { SessionLogEntry } from '../core/session.js';
+import { sanitizeExtensionOutputText } from '../extensions/index.js';
 import { collectProviderSecrets, type LlmClient } from '../llm/index.js';
 import {
   BotRuntime,
@@ -100,8 +101,10 @@ function formatRunErrorForLog(
 ): string {
   const rawMessage = error instanceof Error ? error.message : String(error);
   const scrubbed = scrubSecrets(rawMessage, secrets);
+  const sanitized =
+    error instanceof DataDirLockError ? sanitizeExtensionOutputText(scrubbed, 400) : scrubbed;
   if (showContent) {
-    return scrubbed;
+    return sanitized;
   }
   const isKnownStartupHint =
     error instanceof QqbotFatalCredentialError ||
@@ -110,8 +113,8 @@ function formatRunErrorForLog(
     error instanceof SecretResolveError ||
     error instanceof DataDirLockError ||
     error instanceof PersonaLoadError ||
-    KNOWN_STARTUP_ERROR_HINT_PATTERN.test(scrubbed);
-  return redactErrorTextForLog(scrubbed, false, isKnownStartupHint ? 512 : 64);
+    KNOWN_STARTUP_ERROR_HINT_PATTERN.test(sanitized);
+  return redactErrorTextForLog(sanitized, false, isKnownStartupHint ? 512 : 64);
 }
 
 export async function runBotCommand(options: RunCommandOptions = {}): Promise<number> {

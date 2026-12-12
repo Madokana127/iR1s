@@ -21,7 +21,7 @@ import { runBotCommand } from '../src/cli/run.js';
 import { APP_SLUG, ConfigError, ENV_PREFIX, loadConfig } from '../src/config/index.js';
 import { parseExtensionsYaml } from '../src/extensions/index.js';
 import type { LlmChatRequest, LlmChatResponse, LlmClient } from '../src/llm/index.js';
-import { SqliteStore } from '../src/store/index.js';
+import { DataDirLockError, SqliteStore, acquireDataDirLock } from '../src/store/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-botdir-test-`));
@@ -352,6 +352,44 @@ persona:
       expect(loaded.config.groups.allowlist).toEqual(['222']);
       expect(loaded.extensionsPath).toBe(path.join(botDir, 'extensions.yaml'));
     } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('sanitizes hostile lock owner instanceId in run startup errors (default and verbose+showContent)', async () => {
+    const temp = createTempDir();
+    const botDir = path.join(temp.dir, 'bot-lock-hostile');
+    writeMinimalBotDir({ botDir, name: 'LockBot', allowlist: ['group-a'] });
+    const dataDir = path.join(botDir, 'data');
+    const hostile = 'evil\nid\u0007\u202E\u001B[31mabc';
+    const lock = await acquireDataDirLock(dataDir, {
+      instanceId: hostile,
+      heartbeatIntervalMs: 0,
+    });
+    try {
+      for (const extra of [{}, { verbose: true, showContent: true }]) {
+        const errs: string[] = [];
+        const code = await runBotCommand({
+          botDir,
+          groupId: 'group-a',
+          cwd: temp.dir,
+          env: {},
+          llmClient: createFakeLlm('LockBot'),
+          info: () => undefined,
+          errorOut: (line) => errs.push(line),
+          registerSignals: false,
+          ...extra,
+        });
+        const label = JSON.stringify(extra);
+        expect(code, label).toBe(1);
+        expect(errs, label).toHaveLength(1);
+        expect(errs[0], label).toContain('数据目录已被占用');
+        expect(errs[0], label).not.toContain('\n');
+        expect(errs[0], label).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+      }
+      await expect(acquireDataDirLock(dataDir)).rejects.toBeInstanceOf(DataDirLockError);
+    } finally {
+      await lock.release();
       temp.cleanup();
     }
   });

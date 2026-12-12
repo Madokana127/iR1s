@@ -24,8 +24,10 @@ import {
 import { ManualClock } from '../src/adapters/sim/clock.js';
 import { SimAdapter } from '../src/adapters/sim/sim-adapter.js';
 import { runCli, type CliIo } from '../src/cli/index.js';
+import { runStickersCommand } from '../src/cli/stickers.js';
 import {
   APP_SLUG,
+  envVarName,
   createAppConfigWithDefaults,
   createDefaultBehaviorConfig,
   createDefaultBudgetConfig,
@@ -57,7 +59,12 @@ import {
   type StickerReplacementPolicy,
 } from '../src/media/index.js';
 import { BotRuntime, createShutdownGuardedMediaStore } from '../src/runtime/index.js';
-import { SqliteStore, acquireDataDirLock, type Store } from '../src/store/index.js';
+import {
+  DataDirLockError,
+  SqliteStore,
+  acquireDataDirLock,
+  type Store,
+} from '../src/store/index.js';
 
 const BASE_NOW = 1_765_000_000_000;
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -1165,6 +1172,65 @@ stickers:
     await stickerLibrary2.flush();
     expect(await reopenedStore.getSticker(h1)).toBeNull();
     expect(existsSync(stickerFilePath)).toBe(false);
+  });
+
+  it('reports a single safe error when the stickers database cannot be opened (list and remove)', async () => {
+    const tempDir = createTempDir('cli-corrupt-db');
+    const dataDir = path.join(tempDir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(path.join(dataDir, `${APP_SLUG}.db`), 'not a sqlite database', 'utf8');
+    const env = { [envVarName('DATA_DIR')]: dataDir };
+
+    for (const action of ['list', 'remove'] as const) {
+      const errs: string[] = [];
+      const code = await runStickersCommand({
+        action,
+        ...(action === 'remove' ? { hashPrefix: 'abcdef12' } : {}),
+        cwd: tempDir,
+        env,
+        info: () => undefined,
+        errorOut: (line) => errs.push(line),
+      });
+      expect(code, action).toBe(1);
+      expect(errs, action).toHaveLength(1);
+      expect(errs[0], action).toContain('打开数据库失败');
+      expect(errs[0], action).not.toContain('\n');
+      expect(errs[0], action).not.toContain(dataDir);
+      expect(errs[0], action).not.toContain('SQLITE');
+      expect(existsSync(path.join(dataDir, `${APP_SLUG}.lock`))).toBe(false);
+    }
+  });
+
+  it('sanitizes hostile lock owner instanceId in stickers lock errors and keeps the live lock', async () => {
+    const tempDir = createTempDir('cli-lock-hostile');
+    const dataDir = path.join(tempDir, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const hostile = 'evil\nid\u0007\u202E\u001B[31mabc';
+    const lock = await acquireDataDirLock(dataDir, {
+      instanceId: hostile,
+      heartbeatIntervalMs: 0,
+    });
+    try {
+      for (const action of ['list', 'remove'] as const) {
+        const errs: string[] = [];
+        const code = await runStickersCommand({
+          action,
+          ...(action === 'remove' ? { hashPrefix: 'abcdef12' } : {}),
+          cwd: tempDir,
+          env: { [envVarName('DATA_DIR')]: dataDir },
+          info: () => undefined,
+          errorOut: (line) => errs.push(line),
+        });
+        expect(code, action).toBe(1);
+        expect(errs, action).toHaveLength(1);
+        expect(errs[0], action).toContain('数据目录已被占用');
+        expect(errs[0], action).not.toContain('\n');
+        expect(errs[0], action).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+      }
+      await expect(acquireDataDirLock(dataDir)).rejects.toBeInstanceOf(DataDirLockError);
+    } finally {
+      await lock.release();
+    }
   });
 
   it('loads minimal config with conservative stickers defaults (enabled=false) and wires BotRuntime without altering send path', async () => {

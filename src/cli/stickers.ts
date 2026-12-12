@@ -8,6 +8,7 @@ import {
   loadConfig,
   resolveDefaultDataDir,
 } from '../config/index.js';
+import { sanitizeExtensionOutputText } from '../extensions/index.js';
 import { removeStickerFileFromDisk } from '../media/index.js';
 import { acquireDataDirLock, DataDirLockError, SqliteStore } from '../store/index.js';
 
@@ -151,18 +152,26 @@ export async function runStickersCommand(options: StickersCommandOptions): Promi
     lock = await acquireDataDirLock(dataDir);
   } catch (error: unknown) {
     if (error instanceof DataDirLockError) {
-      errorOut(`[stickers] ${error.message}`);
+      errorOut(`[stickers] ${sanitizeExtensionOutputText(error.message, 400)}`);
       return 1;
     }
     const msg = error instanceof Error ? error.message : String(error);
-    errorOut(`[stickers] 获取数据目录锁失败: ${msg}`);
+    errorOut(`[stickers] 获取数据目录锁失败: ${sanitizeExtensionOutputText(msg, 400)}`);
     return 1;
   }
 
   try {
     const dbPath = path.join(lock.dataDir, `${APP_SLUG}.db`);
     const stickersDir = path.join(lock.dataDir, 'stickers');
-    const store = await SqliteStore.open({ path: dbPath });
+    let store: SqliteStore;
+    try {
+      store = await SqliteStore.open({ path: dbPath });
+    } catch {
+      errorOut(
+        '[stickers] 打开数据库失败，请检查数据目录和数据库文件的读写权限，并确认数据库文件未损坏。',
+      );
+      return 1;
+    }
 
     try {
       if (options.action === 'list') {
