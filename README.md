@@ -8,7 +8,7 @@
 
 以当前仓库代码为准（`src/`）：
 
-- **已完成（M0–M3 及官方 QQ Bot 适配器）**：
+- **已完成（M0–M4 及官方 QQ Bot 适配器）**：
   - **核心骨架与 CLI（M0）**：YAML 配置加载与 `IR1S_*` 环境变量覆盖、基于 `node:sqlite` 与 FTS5 的本地存储及数据目录独占锁、统一事件模型、OpenAI 兼容与 Anthropic 模型客户端、`sim` 模拟群聊适配器，以及 `init-bot`、`set-secret`、`doctor`、`run` 等 CLI 命令。
   - **对话内核与预算风控（M1）**：零模型成本发言门控（防抖、按群活跃度抽样、冷却与点名配额）、单模型结构化应答（`tools` / `json` 协议模式、`send_messages` / `stay_silent`）、拟人化输出（断句、打字延迟、引用 / `@` 与相似去重）、群会话重规划与撤回/编辑失效处理、确定性管理员指令（`/mute`、`/unmute`、`/usage`、`/activity`）、每日 token 预算账本与账号/群/全局发送调度器。
   - **官方 QQ Bot 适配器（`qqbot`）**：WebSocket 网关接入、只读探针（`ir1s qqbot-probe`）、群消息与附件入站归一化、默认严格只读（`qqbot.allowSend: false`）与被动/主动发送限流。
@@ -27,7 +27,54 @@
 - **Node.js**：`^24.0.0 || >=26.0.0`（Node 24 LTS 或 `>= 26` 正式版，需支持内置 `node:sqlite` 与 SQLite FTS5；不支持奇数版本 Node 25 与预发布版）
 - **操作系统**：Windows / macOS / Linux
 
-### 安装、初始化与只读试跑
+### 本地安装包（可选）
+
+已有 `.tgz` 文件时，直接按下方对应系统的步骤安装。包内包含 `ir1s` 命令和示例剧本。请先安装符合上方要求的 Node.js 和 npm。安装依赖时可能需要联网，示例回放可离线运行，无需 QQ 账号、密钥或 LLBot。
+
+自行打包时，请在全新的源码副本中运行以下命令，避免把旧 `dist/` 文件带进包里。Windows PowerShell 可用 `npm.cmd` 替代 `npm`。项目保留 `private: true`，`npm pack` 只生成本地文件。
+
+```bash
+npm ci
+npm run build
+npm pack
+```
+
+从存放 `ir1s-0.1.0.tgz` 的目录运行下面一组命令。若版本不同，请替换文件名和预期版本号。示例使用新建的临时目录，无需管理员权限或全局安装。
+
+#### Windows（PowerShell）
+
+```powershell
+$archive = (Resolve-Path -LiteralPath './ir1s-0.1.0.tgz' -ErrorAction Stop).Path
+$folder = Join-Path $env:TEMP ("ir1s test " + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $folder -ErrorAction Stop | Out-Null
+Set-Location -LiteralPath $folder -ErrorAction Stop
+npm.cmd install --prefix . --no-save --no-audit --no-fund "$archive"
+.\node_modules\.bin\ir1s.cmd --version
+.\node_modules\.bin\ir1s.cmd --help
+.\node_modules\.bin\ir1s.cmd sim --script .\node_modules\ir1s\examples\sim-demo.jsonl
+```
+
+#### macOS（终端）
+
+```bash
+archive="$PWD/ir1s-0.1.0.tgz"
+folder=$(mktemp -d "${TMPDIR:-/tmp}/ir1s test.XXXXXX") && cd "$folder" &&
+  npm install --prefix . --no-save --no-audit --no-fund "$archive"
+./node_modules/.bin/ir1s --version
+./node_modules/.bin/ir1s --help
+./node_modules/.bin/ir1s sim --script ./node_modules/ir1s/examples/sim-demo.jsonl
+```
+
+#### macOS 验证清单
+
+- 用 `sw_vers -productVersion`、`uname -m`、`node --version` 和 `npm --version` 记录测试环境。
+- 确认 `--version` 输出 `iR1s v0.1.0`，`--help` 列出 `sim` 和 `init-bot`。
+- 确认输出包含「剧本回放完成」，紧接着运行 `echo $?` 应显示 `0`。
+- 可选运行 `./node_modules/.bin/ir1s init-bot ./demo`，核对 `demo` 下的 `config.yaml`、`persona.md`、`extensions.yaml`、`data/` 和 `secrets/`。
+
+以上步骤供实机验证。临时目录仅用于试跑，长期使用请在自己的持久目录安装，并将机器人数据存放在 `node_modules` 之外。
+
+### 源码方式：安装、初始化与只读试跑
 
 ```bash
 # 1. 安装依赖并编译构建（bin 入口指向 ./dist/cli/bin.js）
