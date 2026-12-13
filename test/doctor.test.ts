@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -15,6 +16,7 @@ import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { formatFullDoctorReport, runDoctor } from '../src/cli/doctor.js';
 import { runCli, type CliIo } from '../src/cli/index.js';
+import { quoteCliArg } from '../src/cli/set-secret.js';
 import { APP_SLUG } from '../src/config/index.js';
 import {
   parseExtensionManifestJson,
@@ -25,7 +27,7 @@ import { SqliteStore, acquireDataDirLock } from '../src/store/index.js';
 import { startRefusedPort, type RefusedPortHandle } from './helpers/refused-port.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-doctor-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-doctor-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -738,16 +740,28 @@ qqbot:
         'utf8',
       );
 
-      // 1. Offline check (default): zero qqbot HTTP requests, passes with 0600 permissions, warns on pure-digit group ID
+      const testPlatform: NodeJS.Platform = process.platform === 'win32' ? 'win32' : 'linux';
+
+      // 1. Offline check (default): zero qqbot HTTP requests, passes with 0600 permissions (or unverified Windows ACL), warns on pure-digit group ID
       const offlineReport = await runDoctor({
         configPath: cfgPath,
-        platform: 'linux',
+        platform: testPlatform,
         qqbotUnsafeApiBaseUrlForTests: qqbotServer.baseUrl,
       });
       const offlineText = formatFullDoctorReport(offlineReport);
       expect(offlineReport.ok).toBe(true);
       expect(offlineReport.qqbot?.secretReadable).toBe(true);
       expect(offlineReport.qqbot?.secretPermissionOk).toBe(true);
+      if (process.platform === 'win32') {
+        expect(offlineReport.qqbot?.secretPermissionVerified).toBe(false);
+        expect(offlineReport.qqbot?.secretAclStatus).toBe('windows_unverified');
+        expect(offlineText).toContain('Windows 下无法验证 ACL，请手动确认');
+        expect(offlineText).not.toContain('权限合规');
+      } else {
+        expect(offlineReport.qqbot?.secretPermissionVerified).toBe(true);
+        expect(offlineReport.qqbot?.secretAclStatus).toBe('ok');
+        expect(offlineText).toContain('权限合规');
+      }
       expect(offlineReport.qqbot?.onlineChecked).toBe(false);
       expect(offlineReport.qqbot?.tokenReachable).toBeNull();
       expect(offlineReport.qqbot?.warnings.some((w) => w.includes('qqbot-probe'))).toBe(true);
@@ -779,7 +793,7 @@ qqbot:
       // 3. With online=true: makes exactly ONE read-only POST /app/getAppAccessToken call
       const onlineReport = await runDoctor({
         configPath: cfgPath,
-        platform: 'linux',
+        platform: testPlatform,
         online: true,
         qqbotUnsafeApiBaseUrlForTests: qqbotServer.baseUrl,
       });
@@ -798,7 +812,7 @@ qqbot:
       tokenBehavior = 'bad_code';
       const failedOnline = await runDoctor({
         configPath: cfgPath,
-        platform: 'linux',
+        platform: testPlatform,
         online: true,
         qqbotUnsafeApiBaseUrlForTests: qqbotServer.baseUrl,
       });
@@ -1183,10 +1197,12 @@ qqbot:
         'utf8',
       );
 
+      const testPlatform: NodeJS.Platform = process.platform === 'win32' ? 'win32' : 'linux';
+
       // 1. Disabled qqbot with loose file/dir permissions -> warnings only (report.ok stays true!)
       const disabledLooseReport = await runDoctor({
         botDir,
-        platform: 'linux',
+        platform: testPlatform,
         probeTimeoutMs: 1000,
       });
       const disabledLooseText = formatFullDoctorReport(disabledLooseReport);
@@ -1196,9 +1212,14 @@ qqbot:
       expect(disabledLooseReport.secretFile?.readable).toBe(true);
       if (process.platform !== 'win32') {
         expect(disabledLooseReport.secretFile?.permissionOk).toBe(false);
+        expect(disabledLooseReport.secretFile?.permissionVerified).toBe(true);
         expect(disabledLooseReport.secretFile?.parentDirPermissionOk).toBe(false);
         expect(disabledLooseText).toContain('set-secret');
         expect(disabledLooseText).toContain('0700');
+      } else {
+        expect(disabledLooseReport.secretFile?.permissionVerified).toBe(false);
+        expect(disabledLooseText).toContain('Windows 下无法验证 ACL，请手动确认');
+        expect(disabledLooseText).not.toContain('权限合规');
       }
       expect(disabledLooseText).not.toContain(secretValue);
 
@@ -1230,12 +1251,15 @@ qqbot:
       );
       const disabledMissingReport = await runDoctor({
         configPath: missingCfgPath,
-        platform: 'linux',
+        platform: testPlatform,
         probeTimeoutMs: 1000,
       });
       const disabledMissingText = formatFullDoctorReport(disabledMissingReport);
       expect(disabledMissingReport.ok).toBe(true);
       expect(disabledMissingReport.secretFile?.readable).toBe(false);
+      if (process.platform === 'win32') {
+        expect(disabledMissingReport.secretFile?.permissionVerified).toBe(false);
+      }
       expect(disabledMissingText).toContain('set-secret');
       expect(disabledMissingText).not.toContain(secretValue);
 
@@ -1271,7 +1295,7 @@ qqbot:
       );
       const enabledDirWarnReport = await runDoctor({
         botDir,
-        platform: 'linux',
+        platform: testPlatform,
         probeTimeoutMs: 1000,
       });
       const enabledDirWarnText = formatFullDoctorReport(enabledDirWarnReport);
@@ -1280,6 +1304,11 @@ qqbot:
         expect(enabledDirWarnReport.qqbot?.warnings.some((w) => w.includes('0700'))).toBe(true);
         expect(enabledDirWarnText).toContain('0700');
         expect(enabledDirWarnText).toContain('set-secret');
+      } else {
+        expect(enabledDirWarnReport.qqbot?.secretPermissionVerified).toBe(false);
+        expect(enabledDirWarnReport.qqbot?.secretAclStatus).toBe('windows_unverified');
+        expect(enabledDirWarnText).toContain('Windows 下无法验证 ACL，请手动确认');
+        expect(enabledDirWarnText).not.toContain('权限合规');
       }
       expect(enabledDirWarnText).not.toContain(secretValue);
 
@@ -1341,9 +1370,14 @@ qqbot:
 `,
         'utf8',
       );
-      const winEnabledText = formatFullDoctorReport(
-        await runDoctor({ botDir: winBotDir, platform: 'win32', probeTimeoutMs: 1000 }),
-      );
+      const winEnabledReport = await runDoctor({
+        botDir: winBotDir,
+        platform: 'win32',
+        probeTimeoutMs: 1000,
+      });
+      const winEnabledText = formatFullDoctorReport(winEnabledReport);
+      expect(winEnabledReport.qqbot?.secretPermissionVerified).toBe(false);
+      expect(winEnabledReport.qqbot?.secretAclStatus).toBe('windows_unverified');
       expect(winEnabledText).toContain('Windows 下无法验证 ACL，请手动确认');
       expect(winEnabledText).not.toContain('权限合规');
       expect(winEnabledText).not.toContain('WIN_DOC_SECRET_999');
@@ -1370,9 +1404,13 @@ qqbot:
 `,
         'utf8',
       );
-      const winDisabledText = formatFullDoctorReport(
-        await runDoctor({ botDir: winBotDir, platform: 'win32', probeTimeoutMs: 1000 }),
-      );
+      const winDisabledReport = await runDoctor({
+        botDir: winBotDir,
+        platform: 'win32',
+        probeTimeoutMs: 1000,
+      });
+      const winDisabledText = formatFullDoctorReport(winDisabledReport);
+      expect(winDisabledReport.secretFile?.permissionVerified).toBe(false);
       expect(winDisabledText).toContain('Windows 下无法验证 ACL，请手动确认');
       expect(winDisabledText).not.toContain('权限合规');
 
@@ -1488,7 +1526,10 @@ qqbot:
 
       // 4) Item (4 / nit c): Windows spaced & embedded-quote paths use "" escaping instead of \"
       {
-        const winSpacedBotDir = path.join(temp.dir, 'win "bot" dir');
+        const winSpacedBotDir = path.join(
+          temp.dir,
+          process.platform === 'win32' ? 'win spaced bot dir' : 'win "bot" dir',
+        );
         mkdirSync(path.join(winSpacedBotDir, 'data'), { recursive: true });
         mkdirSync(path.join(winSpacedBotDir, 'secrets'), { recursive: true });
         writeFileSync(
@@ -1520,6 +1561,11 @@ qqbot:
         const expectedWinQuoted = `"${winSpacedBotDir.replace(/"/g, '""')}"`;
         expect(winSpacedText).toContain(`set-secret "qqbot.secret" --bot ${expectedWinQuoted}`);
         expect(winSpacedText).not.toContain('\\"');
+        if (process.platform === 'win32') {
+          expect(quoteCliArg('C:\\temp\\win "bot" dir', 'win32')).toBe(
+            '"C:\\temp\\win ""bot"" dir"',
+          );
+        }
       }
     } finally {
       await server.close();

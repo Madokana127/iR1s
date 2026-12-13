@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -150,7 +151,8 @@ const DEFAULT_STARTUP_TIMEOUT_MS = 5_000;
 export async function createProviderFixture(
   options: ProviderFixtureOptions = {},
 ): Promise<ProviderFixture> {
-  const rootDir = options.rootDir ?? (await mkdtemp(path.join(os.tmpdir(), `${APP_SLUG}-mcp-`)));
+  const rawRootDir = options.rootDir ?? (await mkdtemp(path.join(os.tmpdir(), `${APP_SLUG}-mcp-`)));
+  const rootDir = realpathSync.native(rawRootDir);
   const extensionDir = path.join(rootDir, 'ext');
   const dataDir = path.join(rootDir, 'data');
   const workDir = path.join(dataDir, 'extensions', FAKE_EXTENSION_ID, 'work');

@@ -68,7 +68,7 @@ function resolveExtensionPathImpl(
   platform: NodeJS.Platform,
   ...samples: readonly (string | undefined)[]
 ): path.PlatformPath {
-  if (process.platform === 'win32') {
+  if (platform === 'win32' && process.platform === 'win32') {
     return path.win32;
   }
   if (

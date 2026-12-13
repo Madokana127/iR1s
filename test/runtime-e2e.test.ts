@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -43,7 +43,7 @@ import {
 const BASE_TIME = 1_765_000_000_000;
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-e2e-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-e2e-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -1734,8 +1734,9 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
     const clock = new ManualClock(BASE_TIME);
     const bareSecret = 'sk-runtime-bare-secret-42-tail';
     const logs: string[] = [];
+    let store: SqliteStore | undefined;
     try {
-      const store = await SqliteStore.open({ path: path.join(temp.dir, 'ir1s.db') });
+      store = await SqliteStore.open({ path: path.join(temp.dir, 'ir1s.db') });
       const origSettle = store.settleBudget.bind(store);
       let failNextSettles = 3;
       store.settleBudget = (params) => {
@@ -1821,6 +1822,7 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
       expect(logs.some((l) => l.includes('预算连续结算失败'))).toBe(true);
       expect(logs.some((l) => l.includes('warning detail leaking'))).toBe(true);
     } finally {
+      await store?.close();
       temp.cleanup();
     }
   });

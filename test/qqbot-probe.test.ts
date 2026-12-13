@@ -1,4 +1,12 @@
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,7 +36,9 @@ import { resolveDefaultQqbotProbeOutDir, runQqbotProbeCommand } from '../src/cli
 import { APP_SLUG, ENV_PREFIX } from '../src/config/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-qqbot-probe-test-`));
+  const dir = realpathSync.native(
+    mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-qqbot-probe-test-`)),
+  );
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -478,6 +488,11 @@ describe('Official QQ Bot read-only probe (ir1s qqbot-probe)', () => {
         if (ackCount >= n) return Promise.resolve();
         return new Promise((resolve) => ackWaiters.set(n, resolve));
       };
+      const frameWaiters = new Map<number, () => void>();
+      const waitForFrameCount = (n: number): Promise<void> => {
+        if (recordedFrames >= n) return Promise.resolve();
+        return new Promise((resolve) => frameWaiters.set(n, resolve));
+      };
 
       const runPromise = runQqbotProbeCommand({
         appId,
@@ -497,6 +512,7 @@ describe('Official QQ Bot read-only probe (ir1s qqbot-probe)', () => {
         },
         onFrameRecorded: () => {
           recordedFrames += 1;
+          frameWaiters.get(recordedFrames)?.();
           if (recordedFrames >= 4) {
             threeEventsRecorded.resolve();
           }
@@ -510,11 +526,13 @@ describe('Official QQ Bot read-only probe (ir1s qqbot-probe)', () => {
       await clock.advanceBy(1000);
       await heartbeatSeen.promise;
       await heartbeatAckSeen.promise;
+      await waitForFrameCount(5);
 
-      // Advance remaining 4000ms to hit --duration 5s (wait for each TCP op 11 ACK before advancing next interval)
+      // Advance remaining 4000ms to hit --duration 5s (wait for each TCP op 11 ACK and JSONL flush before advancing)
       for (let i = 2; i <= 4; i += 1) {
         await clock.advanceBy(1000);
         await waitForAckCount(i);
+        await waitForFrameCount(4 + i);
       }
       await clock.advanceBy(1000);
       const exitCode = await runPromise;

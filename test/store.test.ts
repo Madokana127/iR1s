@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -62,7 +63,7 @@ function createSampleMessage(overrides: Partial<ChatMessage> = {}): ChatMessage 
 }
 
 function createTempDbPath(): { dir: string; dbPath: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-store-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-store-`)));
   const dbPath = path.join(dir, 'nested', 'bot.db');
   return {
     dir,

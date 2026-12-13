@@ -1,4 +1,12 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -105,7 +113,7 @@ afterEach(async () => {
 });
 
 function createTempDir(prefix = 'qqbot-e2e'): string {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-${prefix}-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-${prefix}-`)));
   activeCleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -5104,6 +5112,7 @@ describe('b41.57: verbose pretty log timestamps', () => {
     const tempDir = createTempDir('b41-57-ts');
     const server = await startFakeOfficialQqbotServer();
     const baseMs = new Date(2026, 11, 7, 12, 0, 0, 50).getTime();
+    const inboundTimestamp = new Date(baseMs - 50).toISOString();
 
     const makeCfg = (
       sub: string,
@@ -5157,7 +5166,7 @@ describe('b41.57: verbose pretty log timestamps', () => {
     server.pushDispatch('GROUP_MESSAGE_CREATE', {
       id: 'MSG_TS_1',
       group_openid: 'FAKE_GROUP_TS_1',
-      timestamp: '2026-12-07T12:00:00+08:00',
+      timestamp: inboundTimestamp,
       content: '<@FAKE_BOT_OPENID> 测试时间戳',
       mentions: [{ id: 'FAKE_BOT_OPENID', is_you: true }],
       author: { member_openid: 'FAKE_U_TS_1', username: '测试' },
@@ -5210,7 +5219,7 @@ describe('b41.57: verbose pretty log timestamps', () => {
         d: {
           id: 'MSG_TS_2',
           group_openid: 'FAKE_GROUP_TS_1',
-          timestamp: '2026-12-07T12:00:00+08:00',
+          timestamp: inboundTimestamp,
           content: '<@FAKE_BOT_OPENID> 相对时间',
           mentions: [{ id: 'FAKE_BOT_OPENID', is_you: true }],
           author: { member_openid: 'FAKE_U_TS_2', username: '测试' },
@@ -5260,7 +5269,7 @@ describe('b41.57: verbose pretty log timestamps', () => {
         d: {
           id: 'MSG_TS_3',
           group_openid: 'FAKE_GROUP_TS_1',
-          timestamp: '2026-12-07T12:00:00+08:00',
+          timestamp: inboundTimestamp,
           content: '<@FAKE_BOT_OPENID> json',
           mentions: [{ id: 'FAKE_BOT_OPENID', is_you: true }],
           author: { member_openid: 'FAKE_U_TS_3', username: '测试' },

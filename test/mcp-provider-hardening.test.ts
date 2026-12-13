@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { realpathSync } from 'node:fs';
 import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -176,7 +177,9 @@ describe('McpToolProvider 真实进程加固', () => {
   });
 
   it.skipIf(process.platform === 'win32')('宿主退出后扩展子进程被回收', async () => {
-    const rootDir = await mkdtemp(path.join(os.tmpdir(), `${APP_SLUG}-mcp-exit-`));
+    const rootDir = realpathSync.native(
+      await mkdtemp(path.join(os.tmpdir(), `${APP_SLUG}-mcp-exit-`)),
+    );
     const hostScript = fileURLToPath(new URL('./helpers/mcp-exit-host.ts', import.meta.url));
     try {
       const { stdout } = await execFileAsync(

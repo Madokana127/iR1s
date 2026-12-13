@@ -2,6 +2,7 @@ import {
   linkSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -294,7 +295,7 @@ async function startFakeQqbotServer(handlers?: FakeQqbotHandlers) {
 }
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-qqbot-out-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-qqbot-out-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

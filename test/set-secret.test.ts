@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -27,7 +28,7 @@ import {
 import { APP_SLUG, DEFAULT_MAX_SECRET_BYTES, resolveSecret } from '../src/config/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-set-secret-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-set-secret-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -155,7 +156,10 @@ describe('set-secret CLI command', () => {
         expect(statSync(defaultTarget).mode & 0o777).toBe(0o600);
       }
 
-      const resolvedDefault = await resolveSecret({ filePath: defaultTarget, platform: 'linux' });
+      const resolvedDefault = await resolveSecret({
+        filePath: defaultTarget,
+        platform: process.platform === 'win32' ? 'win32' : 'linux',
+      });
       expect(resolvedDefault.value).toBe(defaultSecret);
       expect(resolvedDefault.warnings).toEqual([]);
 

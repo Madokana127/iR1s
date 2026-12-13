@@ -3,6 +3,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,7 +25,7 @@ import type { LlmChatRequest, LlmChatResponse, LlmClient } from '../src/llm/inde
 import { DataDirLockError, SqliteStore, acquireDataDirLock } from '../src/store/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-botdir-test-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-botdir-test-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),

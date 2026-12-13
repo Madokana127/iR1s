@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -11,7 +11,7 @@ import {
 } from '../src/config/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
-  const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-secret-test-`));
+  const dir = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-secret-test-`)));
   return {
     dir,
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -55,7 +55,7 @@ describe('resolveSecret / resolveOptionalSecret', () => {
       const strictWarnings: string[] = [];
       const strictRes = await resolveSecret({
         filePath: tokenFile,
-        platform: 'linux',
+        platform: process.platform === 'win32' ? 'win32' : 'linux',
         warn: (w) => strictWarnings.push(w),
       });
       expect(strictRes.source).toBe('file');
