@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish v0.1.0 GitHub Release (main only)'
+        type: boolean
+        required: false
+        default: false
+      commit_sha:
+        description: 'Expected commit SHA (required when publish=true)'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: ['26']
+        include:
+          - os: ubuntu-latest
+            node: '24'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm test
+      - name: Pack and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pack-out
+          VER=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")
+          ARCHIVE="ir1s-${VER}.tgz"
+          npm pack --pack-destination pack-out
+          test -f "pack-out/${ARCHIVE}"
+          node -e "
+            const fs = require('node:fs');
+            const crypto = require('node:crypto');
+            const name = process.argv[1];
+            const hash = crypto.createHash('sha256').update(fs.readFileSync('pack-out/' + name)).digest('hex');
+            fs.writeFileSync('pack-out/SHA256SUMS', hash + '  ' + name + '\n', 'utf8');
+          " "${ARCHIVE}"
+      - name: Install package and run offline CLI checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version)")
+          npm exec -- tsx scripts/smoke-package.ts "pack-out/ir1s-${VER}.tgz"
+      - if: matrix.os == 'ubuntu-latest' && matrix.node == '26'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: |
+            pack-out/ir1s-*.tgz
+            pack-out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish v0.1.0 Release
+    needs: verify
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.publish == true &&
+      github.ref == 'refs/heads/main' &&
+      inputs.commit_sha == github.sha
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: release-assets
+      - name: Verify preconditions and create v0.1.0 Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          MAIN_HEAD=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+          test "${MAIN_HEAD}" = "${GITHUB_SHA}"
+          TAG_HITS=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v0.1.0" --jq '[.[] | select(.ref == "refs/tags/v0.1.0")] | length')
+          test "${TAG_HITS}" -eq 0
+          REL_HITS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[] | select(.tag_name == "v0.1.0")] | length')
+          test "${REL_HITS}" -eq 0
+          node -e "const f=require('node:fs').readdirSync('release-assets').sort();if(f.length!==2||f[0]!=='SHA256SUMS'||f[1]!=='ir1s-0.1.0.tgz')process.exit(1)"
+          (cd release-assets && grep -Eq '^[0-9a-f]{64}  ir1s-0\.1\.0\.tgz$' SHA256SUMS && test "$(wc -l < SHA256SUMS)" -eq 1 && sha256sum -c SHA256SUMS)
+          tar -xOzf release-assets/ir1s-0.1.0.tgz package/package.json | node -e "const p=JSON.parse(require('node:fs').readFileSync(0,'utf8'));if(p.name!=='ir1s'||p.version!=='0.1.0'||p.private!==true)process.exit(1)"
+          gh release create v0.1.0 release-assets/ir1s-0.1.0.tgz release-assets/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "iR1s v0.1.0" \
+            --notes "iR1s v0.1.0（提交 ${GITHUB_SHA}）。未发布到 npm，请下载 ir1s-0.1.0.tgz 并使用 SHA256SUMS 校验后本地安装，详见 DEVELOP.md 第 5 节。"

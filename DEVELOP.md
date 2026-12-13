@@ -92,6 +92,17 @@ npx tsx src/cli/bin.ts run --config config.local.yaml --verbose
 - 管理员调试：在 `admin.users` 中配置 `{ platform: sim, userId: sim-admin-1 }` 后，在终端输入 `[uid:sim-admin-1] 管理员: @bot /mute` 等即可验证确定性管理指令。
 - 退出：`Ctrl+C` 优雅退出并落盘（连按两次强制退出），或发送 EOF（`Ctrl+D` / `Ctrl+Z`）。
 
+### 3.3 使用合成反馈评估成本与回复体验
+
+在调整发言节奏或预算配置时，不直接改动仓库默认行为或预设，而是通过以下两步合成评估对比效果：
+
+1. **离线门控成本基线（复用 `scripts/calibrate-gate.ts`）**：先运行 `npx tsx scripts/calibrate-gate.ts`，脚本使用固定随机种子、`ManualClock` 与 `SimAdapter` 对安静（18 条/时）、普通（140 条/时）、活跃（460 条/时）三类合成群跑完 1 小时剧本，输出 `quiet` / `normal` / `lively` 三档的**每小时调用数**（门控放行成本）、**发言数(主动/点名)**、**点名平均/最大等待(ms)** 与**过期丢弃数**，作为调参前后的对照基线。
+2. **合成对话体验与 token 消耗联合评估（`sim --llm`）**：在仅本机保留的测试配置（如 `config.local.yaml`）或临时独立 bot 目录中覆写待测参数，使用 `examples/sim-eval.jsonl`、自定义合成 JSONL 剧本或交互扮演多群友发送连发、`@bot`、`[reply:#编号]`、无关闲聊以及管理员命令 `[uid:<admin>] 管理员: /usage`、`/activity`：
+   - **成本观测**：结合 `--verbose` 日志中的 `tokens=`（或 `logging.format: json` 里的 `settledTokens`）与群内 `/usage` 输出，核对单轮与累计 token 消耗及 `budget.reservedForMentionsRatio` 表现；若启用 `memory.enabled` 或 `tools.enabled`（须以 `run --bot` 测试），可配合 `ir1s memory show --bot <临时目录>` 与 `<dataDir>/tool-audit.jsonl` 评估摘要开销与工具调用次数。
+   - **体验观测**：结合 `[verbose][gate]` 触发原因与 `[verbose][responder]` 决定，检查是否对无关话题保持沉默、点名响应是否及时，以及 `humanize.*` 断句、打字延迟和引用/`@` 比例是否自然；调优仅保留在本地配置或实例目录中，不修改代码默认预设。
+
+已核对的 `scripts/calibrate-gate.ts` 固定种子合成实测（以「活跃群 (460条/时)」场景为例）：`quiet` / `normal` / `lively` 三档每小时门控调用数分别为 `15` / `34` / `44` 次，点名回复均为 `11` 次，`quiet` 档出现 `1` 次过期丢弃。若实际运行中觉得主动插话过频或预算较紧，可由管理员在该群执行 `/activity quiet` 切换并对比调用与体验变化，需要恢复时再执行 `/activity normal`（保持默认行为不改代码预设）。注：以上仅为离线固定种子模拟结果，不代表实际模型付费开销或真实群聊反馈。
+
 ## 4. 源码目录结构
 
 ```text
@@ -109,9 +120,10 @@ src/
   store/       # 基于 node:sqlite 的存储层、迁移（至 v15）、FTS5、独占目录锁与只读查询
   tools/       # ToolRegistry、审计日志、结果清洗及内置 translate / web_search 工具
 examples/      # 模拟群聊剧本（sim-demo.jsonl、sim-eval.jsonl）与人设示例（persona.example.md）
-scripts/       # 手动冒烟、协议探测、门控校准、搜索探针与端口测量脚本（不进自动测试）
+scripts/       # 手动冒烟、协议探测、门控校准、打包安装 smoke、搜索探针与端口测量脚本（不进自动测试）
 test/          # Vitest 离线测试套件与匿名化测试夹具
 docs/          # 架构设计、调研记录与测试说明文档
+.github/       # CI 验证与受限 v0.1.0 发版工作流（workflows/ci.yml）
 ```
 
 ## 5. 本地打包与 Windows / macOS 实机验证
@@ -200,7 +212,26 @@ Get-ChildItem -Force '.\demo bot'
 
 > **当前验证状态**：Linux（WSL2）与原生 Windows PowerShell 已完成实机验证；**macOS 终端目前尚未在 Mac 实机完成验收**（切勿把 Linux 或 Windows 的验证结果算作 Mac 已验）。临时目录仅用于验收试跑，长期使用请在持久目录安装，并把 bot 数据目录存放在 `node_modules` 之外。
 
-## 6. 工程规范与许可证提示
+### 5.5 自动化打包与安装 smoke 脚本
+
+生成 `.tgz` 后，可在 Windows / macOS / Linux 运行跨平台 smoke 脚本，重复验证含空格路径安装与离线基础功能（默认安装依赖采用 `--prefer-offline`，本地缺少缓存仍可能联网；若本机已有完整 npm 缓存，可追加 `--offline` 强制离线安装）：
+
+```bash
+npx tsx scripts/smoke-package.ts ./ir1s-0.1.0.tgz
+```
+
+脚本会在系统临时目录下创建含空格目录，核对复制前后 `.tgz` 的 SHA-256，使用 `--ignore-scripts` 仅从该本地归档安装并核对版本与仓库 `package.json` 一致，随后在剥离本机配置与密钥环境变量的隔离环境中离线验证 `--version`、`--help`、3 条 `sim-demo.jsonl` 剧本回放以及含空格路径 `init-bot`。
+
+## 6. CI 与受限发版流程
+
+- **单一集成流程（`.github/workflows/ci.yml`）**：
+  - **触发与权限**：在 `push`（`main`）、`pull_request` 与手动 `workflow_dispatch` 时运行；workflow 全局仅申请 `contents: read` 权限，所有构建任务均固定检出 `github.sha`。
+  - **验证矩阵（`verify`）**：覆盖 `ubuntu-latest`（Node 24 / 26）、`windows-latest`（Node 26）与 `macos-latest`（Node 26），执行 `npm ci`、五项门禁、`npm pack`、生成 `SHA256SUMS`，并运行 `scripts/smoke-package.ts` 验证打包安装；`ubuntu-latest` / Node 26 在通过 smoke 后上传 `ir1s-0.1.0.tgz` 与 `SHA256SUMS`（`release-package`）。（注：CI 的 `macos-latest` 仅覆盖自动化门禁与打包 smoke，不替代第 5.4 节 macOS 实机人工验收。）
+- **受限发布任务（`publish` job）**：
+  - **严格门禁条件**：仅在手动 `workflow_dispatch` 且勾选 `publish: true`、`github.ref == 'refs/heads/main'`、`inputs.commit_sha == github.sha`，并等待全矩阵 `verify` 全部通过后才会执行；仅该 job 拥有 `contents: write` 权限，禁止在 `push` / PR 自动发布，且**不发布到 npm**（项目保持 `private: true`）。
+  - **发布前校验与产出**：下载当前运行 `verify` 产出的 `release-package`，核对远程 `main` 最新提交等于 `github.sha`、尚无同名 `v0.1.0` tag 或 Release、精确两份文件存在且 `SHA256SUMS` 校验及压缩包内 `package.json`（`name: ir1s`、`version: 0.1.0`、`private: true`）一致后，通过 `gh release create --target <sha>` 创建 `v0.1.0` Release 并附带这两份文件。
+
+## 7. 工程规范与许可证提示
 
 - **语言约定**：代码、注释与标识符使用英文；文档与用户可见输出使用中文。
 - **代码来源合规**：本项目以 **AGPL-3.0-or-later** 发布（见 [`LICENSE`](LICENSE)），严禁复制不兼容许可证（例如仅 GPL-2.0、含 EULA 或未声明许可证）的外部源码；即使借鉴公开项目思路，也需独立设计并重新实现。详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
