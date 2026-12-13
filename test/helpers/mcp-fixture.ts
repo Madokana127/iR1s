@@ -200,7 +200,11 @@ export async function createProviderFixture(
     callContext: makeCallContext(new AbortController().signal),
     close: async (): Promise<void> => {
       await provider.close();
-      await rm(rootDir, { recursive: true, force: true });
+      await rm(rootDir, {
+        recursive: true,
+        force: true,
+        ...(process.platform === 'win32' ? { maxRetries: 10, retryDelay: 50 } : {}),
+      });
     },
   };
 }

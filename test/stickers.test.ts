@@ -844,6 +844,7 @@ describe('M3-3 sticker library: classification, collection policy, eviction, sel
     await mediaCache.start();
     await stickerLibrary.start();
 
+    let activeLibrary = stickerLibrary;
     const pushSticker = async (id: string, p: string): Promise<void> => {
       await mediaCache.enqueueMessage(
         createFakeMessage({
@@ -854,7 +855,7 @@ describe('M3-3 sticker library: classification, collection policy, eviction, sel
           ],
         }),
       )[0]!.promise;
-      await stickerLibrary.flush();
+      await activeLibrary.flush();
     };
 
     await pushSticker('E1', '/1.png');
@@ -871,6 +872,8 @@ describe('M3-3 sticker library: classification, collection policy, eviction, sel
     expect(existsSync(path.join(stickersDir, `${h2}.png`))).toBe(false);
     expect(await store.getSticker(h1)).not.toBeNull();
     expect(await store.getSticker(h3)).not.toBeNull();
+
+    await stickerLibrary.stop();
 
     // Custom replacement policy (model-selected hook interface) works seamlessly
     const seenRequests: number[] = [];
@@ -890,10 +893,10 @@ describe('M3-3 sticker library: classification, collection policy, eviction, sel
       clock,
     });
     cleanups.push(() => customLib.stop());
+    activeLibrary = customLib;
     await customLib.start();
 
     await pushSticker('E4', '/4.png');
-    await customLib.flush();
     expect(seenRequests.length).toBeGreaterThanOrEqual(1);
     expect(await store.getSticker(h4)).not.toBeNull();
     expect(await store.getSticker(h1)).toBeNull();
