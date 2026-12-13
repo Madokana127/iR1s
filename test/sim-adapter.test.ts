@@ -1137,4 +1137,52 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
       await adapter.stop();
     }
   });
+
+  it('b41.100: isolates auto IDs per instance with the same fixed clock while keeping explicit IDs and anti-collision', async () => {
+    const clock = new ManualClock(1_000);
+    const outputsA: string[] = [];
+    const adapterA = new SimAdapter({
+      groupId: 'g-uuid',
+      showMessageIndex: true,
+      clock,
+      enableStdin: false,
+      output: (line) => outputsA.push(line),
+    });
+    const adapterB = new SimAdapter({
+      groupId: 'g-uuid',
+      clock,
+      enableStdin: false,
+      output: () => undefined,
+    });
+    const prefixOf = (id: string): string => id.slice(0, id.lastIndexOf('-'));
+    await adapterA.start();
+    await adapterB.start();
+    try {
+      const firstA = await adapterA.pushInputLine('[uid:u1] 甲: 自动');
+      await adapterA.replayScript([
+        { text: '剧本', delayMs: 0 },
+        { messageId: 'explicit-1', text: '显式', delayMs: 0 },
+      ]);
+      const outA = await adapterA.sendGroupMessage('g-uuid', {
+        replyTo: 'explicit-1',
+        segments: [{ type: 'text', text: '出站' }],
+      });
+      expect(firstA?.messageId).toMatch(/^sim-auto-.+-1$/);
+      expect(outA.messageId).toBe(`${prefixOf(firstA!.messageId)}-3`);
+      expect(outputsA[0]).toContain('[#4]');
+      expect(outputsA[0]).toContain('[reply:explicit-1]');
+
+      const firstB = await adapterB.pushInputLine('[uid:u1] 甲: B');
+      const prefixB = prefixOf(firstB!.messageId);
+      expect(prefixB).not.toBe(prefixOf(firstA!.messageId));
+      await adapterB.replayScript([{ messageId: `${prefixB}-2`, text: '防撞', delayMs: 0 }]);
+      const outB = await adapterB.sendGroupMessage('g-uuid', {
+        segments: [{ type: 'text', text: '出站B' }],
+      });
+      expect(outB.messageId).toBe(`${prefixB}-3`);
+    } finally {
+      await adapterA.stop();
+      await adapterB.stop();
+    }
+  });
 });

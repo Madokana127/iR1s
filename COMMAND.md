@@ -107,6 +107,8 @@ ir1s sim --llm --config ./config.local.yaml --group sim-group-1 --script example
 | `[reply:#编号]` 或 `[reply:MSG_ID]`          | 引用历史消息                                                               |
 | `[img:路径或URL]` / `[sticker:路径或URL]`    | 附带图片或表情包                                                           |
 
+`sim --llm` 每次启动都会为未指定 `messageId` 的交互与剧本消息生成带随机运行标识的 `sim-auto-...` 自动 ID，复用同一 `dataDir` 与群号重复回放时新消息仍会入库并正常进入门控，同时沿用该目录内的历史记录与预算统计。若剧本条目显式指定了固定 `messageId`，同群同 ID 默认幂等去重跳过并仅在开启 `--verbose` 或 `debug` 级别日志时输出脱敏提示，若携带更高 `revision` 则按消息更新处理。如需从零隔离历史、状态与预算进行测试，请为每次实验设置不同的 `IR1S_DATA_DIR` 或 `store.dataDir`。
+
 退出：`Ctrl+C`（优雅停止；连按两次强制退出）或发送 EOF（`Ctrl+D` / `Ctrl+Z`）。
 
 ### `run`：连续运行机器人运行时

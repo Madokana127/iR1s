@@ -655,6 +655,187 @@ humanize:
       temp.cleanup();
     }
   });
+
+  it('b41.100: persists sim auto IDs across restarts on same temp dataDir and group while logging explicit duplicates only in verbose/debug', async () => {
+    const temp = createTempDir();
+    try {
+      const dataDir = path.join(temp.dir, 'persist-sim-data');
+      mkdirSync(dataDir, { recursive: true });
+      const legacy = await SqliteStore.open({ path: path.join(dataDir, `${APP_SLUG}.db`) });
+      try {
+        await legacy.insertMessage({
+          platform: 'sim',
+          groupId: 'g-persist-sim',
+          messageId: 'sim-auto-1',
+          sender: { userId: 'u-legacy', nickname: '旧人' },
+          timestamp: BASE_TIME - 10_000,
+          segments: [{ type: 'text', text: '旧消息' }],
+          isSelf: false,
+        });
+      } finally {
+        await legacy.close();
+      }
+
+      const dupEntries = [
+        {
+          messageId: 'explicit-replay-1',
+          userId: 'u-dup-secret',
+          nickname: '乙',
+          text: '绝密重复正文',
+          delayMs: 0,
+        },
+        {
+          messageId: 'sim-auto-1',
+          userId: 'u-legacy-secret',
+          nickname: '旧人',
+          text: '绝密旧ID正文',
+          delayMs: 0,
+        },
+      ] as const;
+      const runs = [
+        {
+          tag: 'default',
+          verbose: false,
+          level: 'info',
+          format: 'pretty',
+          replies: ['今天天气真好', '晚饭准备吃饺子'],
+        },
+        {
+          tag: 'pretty-verbose',
+          verbose: true,
+          level: 'info',
+          format: 'pretty',
+          replies: ['图书馆新到小说'],
+        },
+        {
+          tag: 'json-debug',
+          verbose: false,
+          level: 'debug',
+          format: 'json',
+          replies: ['周末打算去爬山'],
+        },
+      ] as const;
+      const seenAutoIds = new Set<string>(['sim-auto-1']);
+      for (const item of runs) {
+        const senderId = `u-auto-${item.tag}`;
+        const clock = new ManualClock(BASE_TIME);
+        const logs: string[] = [];
+        const outputs: string[] = [];
+        const adapter = new SimAdapter({
+          groupId: 'g-persist-sim',
+          botNickname: DEFAULT_PERSONA.name,
+          clock,
+          enableStdin: false,
+          output: (line) => outputs.push(line),
+        });
+        const llm = new FakeLlmClient((_req, callIndex) => ({
+          text: '',
+          toolCalls: [
+            {
+              id: `c_${item.tag}_${callIndex}`,
+              name: 'send_messages',
+              arguments: { messages: [{ text: item.replies[callIndex - 1] ?? '临时补充回复' }] },
+            },
+          ],
+          stopReason: 'tool_use',
+        }));
+        let runtime: BotRuntime | undefined;
+        try {
+          runtime = await BotRuntime.create({
+            config: buildTestConfig(dataDir, {
+              groups: { allowlist: ['g-persist-sim'] },
+              logging: { level: item.level, format: item.format, timestamp: 'time' },
+              behavior: { ...createDefaultBehaviorConfig(), mentionDebounceMs: 0, cooldownMs: 0 },
+              humanize: {
+                ...createDefaultHumanizeConfig(),
+                firstDelayBaseMs: 0,
+                firstDelayPerCharMs: 0,
+                firstDelayMaxMs: 0,
+              },
+            }),
+            adapter,
+            llmClient: llm,
+            clock,
+            random: () => 0.99,
+            verbose: item.verbose,
+            logWriter: (line) => logs.push(line),
+          });
+          await runtime.start();
+          if (item.tag === 'default') {
+            await adapter.pushInputLine(`[uid:${senderId}] 甲: @bot 首轮交互`);
+            await runtime.waitForSessionsIdle();
+            await adapter.replayScript([
+              {
+                messageId: 'explicit-replay-1',
+                nickname: '乙',
+                text: `@${DEFAULT_PERSONA.name} 显式首轮`,
+                delayMs: 0,
+              },
+              ...dupEntries,
+            ]);
+          } else if (item.tag === 'pretty-verbose') {
+            await adapter.replayScript([
+              ...dupEntries,
+              {
+                userId: senderId,
+                nickname: '丁',
+                text: `@${DEFAULT_PERSONA.name} 剧本`,
+                delayMs: 0,
+              },
+            ]);
+          } else {
+            await adapter.replayScript([...dupEntries]);
+            await adapter.pushInputLine(`[uid:${senderId}] 丙: @bot 交互`);
+          }
+          await runtime.flushEvents();
+          await runtime.waitForSessionsIdle();
+
+          const stored = await runtime.store.recentMessages('g-persist-sim', 50, 'sim');
+          const autoMsg = stored.find((msg) => !msg.isSelf && msg.sender.userId === senderId);
+          expect(autoMsg).toBeDefined();
+          expect(autoMsg?.messageId).toMatch(/^sim-auto-/);
+          expect(seenAutoIds.has(autoMsg!.messageId)).toBe(false);
+          seenAutoIds.add(autoMsg!.messageId);
+
+          expect(llm.requests).toHaveLength(item.tag === 'default' ? 2 : 1);
+          expect(outputs).toHaveLength(item.tag === 'default' ? 2 : 1);
+          if (item.tag === 'default') {
+            expect(logs.some((line) => line.includes('重复'))).toBe(false);
+          } else if (item.tag === 'pretty-verbose') {
+            const dupLines = logs.filter(
+              (line) => line.includes('[verbose][gate][g-persist-sim]') && line.includes('重复'),
+            );
+            expect(dupLines).toHaveLength(2);
+            expect(dupLines.join('\n')).not.toMatch(
+              /绝密重复正文|绝密旧ID正文|explicit-replay-1|sim-auto-1|u-dup-secret|u-legacy-secret/,
+            );
+          } else {
+            const dupJson = logs
+              .map((line) => JSON.parse(line) as Record<string, unknown>)
+              .filter(
+                (record) =>
+                  record['component'] === 'gate_decision' &&
+                  (record['data'] as Record<string, unknown> | undefined)?.['reason'] ===
+                    'duplicate_message',
+              );
+            expect(dupJson).toHaveLength(2);
+            expect(dupJson[0]?.['level']).toBe('debug');
+            expect(String(dupJson[0]?.['message'])).toMatch(/重复/);
+            expect(JSON.stringify(dupJson)).not.toMatch(
+              /绝密重复正文|绝密旧ID正文|explicit-replay-1|sim-auto-1|u-dup-secret|u-legacy-secret/,
+            );
+            expect(stored.filter((msg) => msg.isSelf)).toHaveLength(4);
+            expect(stored.filter((msg) => !msg.isSelf)).toHaveLength(5);
+          }
+        } finally {
+          await runtime?.stop();
+          await adapter.stop();
+        }
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
 });
 
 describe('b41.32 runtime regressions (Review Fix M)', () => {

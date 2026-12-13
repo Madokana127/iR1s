@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createInterface, type Interface as ReadlineInterface } from 'node:readline';
 import {
   RejectedError,
@@ -165,6 +166,7 @@ export class SimAdapter implements PlatformAdapter {
   private readonly queuedSendOutcomes: SimSendOutcome[] = [];
 
   private state: SimAdapterState = 'idle';
+  private readonly runId = randomUUID();
   private messageSeq = 0;
   private lastEventAtMs: number | null = null;
   private abortController: AbortController | null = null;
@@ -1207,7 +1209,7 @@ export class SimAdapter implements PlatformAdapter {
     let candidate: string;
     do {
       this.messageSeq += 1;
-      candidate = `sim-auto-${this.messageSeq}`;
+      candidate = `sim-auto-${this.runId}-${this.messageSeq}`;
     } while (this.usedMessageIds.has(candidate));
     this.usedMessageIds.add(candidate);
     return candidate;

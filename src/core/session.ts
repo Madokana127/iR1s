@@ -1358,6 +1358,23 @@ export class GroupSession {
       if (updatedExisting) {
         this.contextMutationEpoch += 1;
         await this.handleMessageUpdatedInStore(message.messageId);
+        return;
+      }
+      if (
+        this.platform === 'sim' &&
+        message.isHistoryBackfill !== true &&
+        !message.isSelf &&
+        message.sender.userId !== this.selfUserId &&
+        message.recalled !== true
+      ) {
+        this.emitLog({
+          kind: 'gate_decision',
+          detail: '重复推送跳过',
+          data: {
+            action: 'skip',
+            reason: 'duplicate_message',
+          },
+        });
       }
       return;
     }

@@ -354,6 +354,59 @@ describe('GroupSession & GroupSessionManager (M1-5)', () => {
     }
   });
 
+  it('b41.100: logs Chinese debug diagnostic only for real sim inbound duplicates without body or ids', async () => {
+    const harness = await createHarness({
+      llmHandler: () => makeToolReplyResponse(['收到']),
+      mentionDebounceMs: 0,
+    });
+    try {
+      const target = makeMessage({
+        messageId: 'dup-target-secret',
+        sender: { userId: 'u-dup-secret', nickname: '秘密群友' },
+        segments: [
+          { type: 'at', userId: 'sim-bot' },
+          { type: 'text', text: '绝密重复正文' },
+        ],
+      });
+      await harness.session.handleEvent({ type: 'message.created', message: target });
+      await harness.session.handleEvent({ type: 'message.created', message: target });
+      await harness.clock.advanceBy(500);
+      await harness.session.waitForTurnIdle();
+
+      const selfMsg = makeMessage({
+        messageId: 'self-uid-dup',
+        isSelf: false,
+        sender: { userId: 'sim-bot', nickname: 'iR1s' },
+      });
+      const histMsg = makeMessage({ messageId: 'hist-dup-1', isHistoryBackfill: true });
+      await harness.session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({ messageId: 'dup-target-secret', revision: 2 }),
+      });
+      await harness.session.handleEvent({
+        type: 'message.updated',
+        platform: 'sim',
+        groupId: 'g-1',
+        messageId: 'dup-target-secret',
+        segments: [{ type: 'text', text: '更新' }],
+        revision: 3,
+        timestamp: BASE_TIME + 100,
+      });
+      for (const msg of [selfMsg, selfMsg, histMsg, histMsg]) {
+        await harness.session.handleEvent({ type: 'message.created', message: msg });
+      }
+
+      const dupLogs = harness.logs.filter(
+        (entry) => entry.kind === 'gate_decision' && entry.data?.['reason'] === 'duplicate_message',
+      );
+      expect(dupLogs).toHaveLength(1);
+      expect(dupLogs[0]?.detail).toMatch(/重复/);
+      expect(JSON.stringify(dupLogs[0])).not.toMatch(/绝密重复正文|dup-target-secret|u-dup-secret/);
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it('does not cancel model call during thinking; replans once if threshold/mention arrives during thinking', async () => {
     let resolveFirstCall!: (res: LlmChatResponse) => void;
     let firstAborted = false;
