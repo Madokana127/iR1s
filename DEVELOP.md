@@ -1,6 +1,6 @@
 # iR1s 开发者指南
 
-> 相关文档：[README.md](README.md) · [COMMAND.md](COMMAND.md) · [DETAIL.md](DETAIL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+> 相关文档：[README.md](README.md) · [COMMAND.md](COMMAND.md) · [DETAIL.md](DETAIL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [协作与验收](docs/agent-workflow.md)
 
 本文面向参与开发、调试、打包与实机验收的开发者，覆盖环境准备、五项门禁、离线/联调脚本、源码目录结构、本地 `.tgz` 打包及 Windows / macOS 含空格路径验证步骤。
 
@@ -38,6 +38,8 @@ npx tsx src/cli/bin.ts --help   # 同上，直接执行入口文件
 ```
 
 ### 测试纪律与本地端口控制
+
+使用多角色工作流时，开发者自测和独立验收必须指向同一份交付内容。冻结快照、只读复审、变异验证和交接规则见[协作与验收](docs/agent-workflow.md)。直接贡献代码不需要安装团队的终端或状态栏工具。
 
 - **纯离线与可注入**：自动测试只允许使用合成数据、假时钟（`ManualClock` / `SimClock`）、假模型与本地假服务端，禁止 `sleep`、禁止联网、禁止读取 `config.local.yaml`。
 - **避免频繁循环全量测试**：全量 `npm test` 会使用本地回环临时端口；在调试单个模块时，优先运行单文件测试，避免短时间内连续跑全量测试耗尽 `TIME_WAIT` 端口池（详见 [`docs/test-port-usage.md`](docs/test-port-usage.md)）：
@@ -92,6 +94,8 @@ npx tsx src/cli/bin.ts run --config config.local.yaml --verbose
 - 管理员调试：在 `admin.users` 中配置 `{ platform: sim, userId: sim-admin-1 }` 后，在终端输入 `[uid:sim-admin-1] 管理员: @bot /mute` 等即可验证确定性管理指令。
 - 退出：`Ctrl+C` 优雅退出并落盘（连按两次强制退出），或发送 EOF（`Ctrl+D` / `Ctrl+Z`）。
 
+**重复回放先区分版本与状态。** `v0.1.0` 发布包早于源码修复 `fb0eeab`。用该包在同一群复用数据目录时，自动消息 ID 可能与上轮冲突，出现有入站回显却没进入门控的情况。修复后的源码会为自动 ID 加入运行标识；剧本显式指定的同群同 ID 仍会去重，可用 `--verbose` 查看 `duplicate_message`。要比较两套参数，请分别指定空的 `store.dataDir` 或 `IR1S_DATA_DIR`，避免继承历史和预算；无需删除原数据库。
+
 ### 3.3 使用合成反馈评估成本与回复体验
 
 在调整发言节奏或预算配置时，不直接改动仓库默认行为或预设，而是通过以下两步合成评估对比效果：
@@ -102,6 +106,17 @@ npx tsx src/cli/bin.ts run --config config.local.yaml --verbose
    - **体验观测**：结合 `[verbose][gate]` 触发原因与 `[verbose][responder]` 决定，检查是否对无关话题保持沉默、点名响应是否及时，以及 `humanize.*` 断句、打字延迟和引用/`@` 比例是否自然；调优仅保留在本地配置或实例目录中，不修改代码默认预设。
 
 已核对的 `scripts/calibrate-gate.ts` 固定种子合成实测（以「活跃群 (460条/时)」场景为例）：`quiet` / `normal` / `lively` 三档每小时门控调用数分别为 `15` / `34` / `44` 次，点名回复均为 `11` 次，`quiet` 档出现 `1` 次过期丢弃。若实际运行中觉得主动插话过频或预算较紧，可由管理员在该群执行 `/activity quiet` 切换并对比调用与体验变化，需要恢复时再执行 `/activity normal`（保持默认行为不改代码预设）。注：以上仅为离线固定种子模拟结果，不代表实际模型付费开销或真实群聊反馈。
+
+### 3.4 如何解读群聊参与策略的验证结果
+
+| 验证方式               | 能回答的问题                                         | 不能替代的证据               |
+| ---------------------- | ---------------------------------------------------- | ---------------------------- |
+| 离线门控校准           | 固定负载下触发次数和等待时间如何变化？               | 回答是否合适、平台是否送达   |
+| 有标注的合成回放       | 在同一批可比机会中，漏答、误插话和接续各有几次？     | 真实用户体验、真实模型效果   |
+| 旁路对照（开发中）     | 两套门控在相同机会上的决定是否一致？额外开销多少？   | 未标注流量的正确率、回复质量 |
+| 用户启动的真实群聊长测 | 三个群是否都有样本？收发、重连、资源与预算是否稳定？ | 平台实际渲染仍需人工观察     |
+
+回放先核对两侧评估的是不是同一批机会。未标注、缺失、重复和无法判断要分别报告，不能当作沉默；覆盖不完整时不报告整体改善幅度。实测分别记录发送计划、只读拦截和平台确认发送数。**只读仅禁止向群里发消息**，并不禁止落库、联网或模型计费。长测不属于自动测试，须由用户单独启动。参见[当前里程碑及样本分母](docs/qq-bot-plan.md#4-里程碑)。
 
 ## 4. 源码目录结构
 
@@ -210,7 +225,7 @@ Get-ChildItem -Force '.\demo bot'
 3. **剧本回放**：输出包含 3 条演示回复与 `[sim] 剧本回放完成`，紧随其后的退出码为 `0`。
 4. **目录骨架**：`init-bot` 生成的 `./demo bot` 目录包含 `config.yaml`、`persona.md`、`extensions.yaml`、`data/` 与 `secrets/`。
 
-> **当前验证状态**：Linux（WSL2）与原生 Windows PowerShell 已完成实机验证；**macOS 终端目前尚未在 Mac 实机完成验收**（切勿把 Linux 或 Windows 的验证结果算作 Mac 已验）。临时目录仅用于验收试跑，长期使用请在持久目录安装，并把 bot 数据目录存放在 `node_modules` 之外。
+> **当前验证状态**：Linux（WSL2）与原生 Windows PowerShell 已完成实机验证。macOS 已收到 `sim --llm` 运行反馈，但缺少完整的包校验、含空格路径安装及离线冒烟记录；不能用 CI 或其他平台的结果替代。临时目录仅用于验收试跑，长期使用请在持久目录安装，并把 bot 数据目录存放在 `node_modules` 之外。
 
 ### 5.5 自动化打包与安装 smoke 脚本
 

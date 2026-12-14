@@ -58,31 +58,12 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 <!-- END BEADS INTEGRATION -->
 
 
-## Build & Test
+## 项目约定：iR1s（`ir1s`）
 
-Requires Node `^24.0.0 || >=26.0.0`. The default PATH in herdr agent panes may resolve to Node 22; in an agent shell run `export PATH="$FNM_MULTISHELL_PATH/bin:$PATH"` first.
+`AGENTS.md` 与 `CLAUDE.md` 的本节手动同步。先读[协作与验收](docs/agent-workflow.md)，开发与打包见[开发指南](DEVELOP.md)，阶段结论见[项目计划](docs/qq-bot-plan.md#4-里程碑)。
 
-```bash
-npm install
-npm run typecheck      # tsc --noEmit
-npm run lint           # eslint
-npm test               # vitest run
-npm run build          # tsc -p tsconfig.build.json -> dist/
-npm run format:check   # prettier --check
-npx tsx src/cli/bin.ts doctor   # environment self-check (Node, node:sqlite, FTS5, config, dataDir, LLM)
-```
-
-## Architecture Overview
-
-`iR1s` (package and CLI command `ir1s`) is a standalone TypeScript/Node tool that lets an LLM join QQ group chats: read all messages (including images and stickers), speak on its own initiative, sound human, and offer a few useful functions. Plan, research and decisions: `docs/qq-bot-plan.md`.
-
-Layers: platform adapters (`src/adapters`: OneBot 11 personal account via the LLBot protocol endpoint first, official QQ Bot later, plus a simulated group for tests) → unified event model (`src/core`) → SQLite store (`src/store`) → conversation core (zero-cost speak gate, then a single-model loop) → LLM providers (`src/llm`: OpenAI-compatible and Anthropic). We do not implement the QQ protocol ourselves; the protocol endpoint is an external, replaceable process.
-
-## Conventions & Patterns
-
-- Code, comments and identifiers in English; docs and user-facing text in Chinese.
-- Strict TypeScript, ESM, minimal dependencies. `node:sqlite` sits behind a `Store` interface so it can be swapped.
-- Must work on Windows and macOS: no shell-specific npm scripts (`rm -rf`, `cp`), paths via `node:path`.
-- Never copy GPL/AGPL code (MaiBot, AstrBot, ...); take ideas only.
-- Work split: orchestrator (Claude Code) plans and accepts; worker (Pi) writes code and tests; reviewer (Pi) reviews. No commit or push without the user's permission.
-- Do not modify tool configs (`.beads`, `.claude`, `.codex`, `.cursor`, `.agents`) as part of feature work.
+- **架构**：独立 TypeScript / Node.js 工具。`sim` 和官方 `qqbot`（默认只读）接入统一事件模型，经群会话、门控、应答器和发送调度处理。`Store` 封装 `node:sqlite`；`src/llm` 封装 OpenAI 兼容与 Anthropic 提供方。LLBot / OneBot 无限期暂停。
+- **分工**：`conductor` 规划、派工、验收和关单；`executant` 写代码与测试；`critic` 只读复审冻结快照；`tuner` 仅在独立副本执行门禁、变异与还原。通过 Herdr 协作时先独立检查环境，再独立查询角色；每条命令分开执行。遇到实际权限拦截立即停工报告，不绕过。
+- **工程**：严格 TypeScript、ESM、精简依赖。代码、注释、标识符与提交信息用英文，文档与用户提示用中文。兼容 Windows 和 macOS，路径用 `node:path`，npm scripts 不依赖特定 Shell。禁止复制 GPL/AGPL 源码。
+- **验证**：Node `^24.0.0 || >=26.0.0`。Herdr 中使用 fnm 时先执行 `export PATH="$FNM_MULTISHELL_PATH/bin:$PATH"`。安装依赖后运行 `npm run typecheck`、`npm run lint`、`npm run format:check`、`npm run build`、`npm test`。自动测试仅用合成数据、假模型和本地假服务。真实群聊长测由用户另行启动。
+- **边界**：禁止读取、搜索、打印或暂存 `config.local.yaml`、密钥及真实群数据。不得修改 `.beads`、`.claude`、`.codex`、`.cursor`、`.agents` 等工具配置。提交、推送和 Dolt 远端同步各需用户明确授权；子角色不得关单、提交、推送或执行 `rm -rf`。
