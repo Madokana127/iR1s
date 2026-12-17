@@ -5,6 +5,7 @@ import { createDefaultSendConfig, type SendConfig } from '../../src/config/index
 import { RejectedError, UnknownOutcomeError } from '../../src/core/adapter.js';
 import type { OutgoingMessage } from '../../src/core/events.js';
 import { DailySendLedger, SendScheduler } from '../../src/core/send.js';
+import { SqliteStore } from '../../src/store/index.js';
 
 function makeSendConfig(overrides: Partial<SendConfig> = {}): SendConfig {
   return {
@@ -2222,6 +2223,77 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
       }
     } finally {
       await store.close();
+    }
+  });
+
+  it('M7-3 pre-dispatch hooks: cancels cleanly without consuming daily/minute quota and rechecks when inbound arrives during async daily slot reservation', async () => {
+    const clock = new ManualClock(1_765_000_000_000);
+    const rawStore = await SqliteStore.open({ path: ':memory:' });
+    let dirty = false;
+    let hookTrips = 0;
+    const store = {
+      ...rawStore,
+      insertMessage: rawStore.insertMessage.bind(rawStore),
+      recallMessage: rawStore.recallMessage.bind(rawStore),
+      updateMessage: rawStore.updateMessage.bind(rawStore),
+      recentMessages: rawStore.recentMessages.bind(rawStore),
+      getMessage: rawStore.getMessage.bind(rawStore),
+      searchText: rawStore.searchText.bind(rawStore),
+      upsertMedia: rawStore.upsertMedia.bind(rawStore),
+      getMedia: rawStore.getMedia.bind(rawStore),
+      getDailySendCount: rawStore.getDailySendCount.bind(rawStore),
+      refundDailySendSlot: rawStore.refundDailySendSlot.bind(rawStore),
+      tryConsumeDailySendSlot: async (
+        params: Parameters<typeof rawStore.tryConsumeDailySendSlot>[0],
+      ) => {
+        const res = await rawStore.tryConsumeDailySendSlot(params);
+        if (hookTrips === 1) {
+          dirty = true;
+        }
+        return res;
+      },
+      close: rawStore.close.bind(rawStore),
+    };
+    try {
+      const sent: OutgoingMessage[] = [];
+      const ledger = new DailySendLedger({ store, limit: 10, clock });
+      const scheduler = new SendScheduler({
+        adapter: {
+          platform: 'sim',
+          selfUserId: 'bot-1',
+          sendGroupMessage: (_gid, msg) => {
+            sent.push(msg);
+            return Promise.resolve({ messageId: `sent-${sent.length}` });
+          },
+        },
+        config: makeSendConfig({ accountPerMinute: 1, groupPerMinute: 1 }),
+        clock,
+        dailySendLedger: ledger,
+      });
+
+      const handle = scheduler.submitPlan({
+        groupId: 'g-1',
+        segments: [{ message: { segments: [{ type: 'text', text: 'stale reply' }] } }],
+        needsPreDispatchRecheck: () => dirty,
+        beforeDispatchCheck: () => {
+          hookTrips += 1;
+          if (hookTrips >= 2) {
+            dirty = false;
+            return Promise.resolve(false);
+          }
+          return Promise.resolve(true);
+        },
+      });
+
+      const res = await handle.done;
+      expect(hookTrips).toBe(2);
+      expect(res.status).toBe('cancelled');
+      expect(sent).toHaveLength(0);
+      expect((await ledger.getStatus()).sentCount).toBe(0);
+      expect(scheduler.getQuotaStatus('g-1').accountUsedInWindow).toBe(0);
+      scheduler.stop();
+    } finally {
+      await rawStore.close();
     }
   });
 });

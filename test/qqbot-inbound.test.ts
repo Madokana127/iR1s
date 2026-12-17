@@ -22,6 +22,7 @@ import {
   parseQqbotTimestampMs,
   sanitizeAttachmentFilename,
 } from '../src/adapters/qqbot/index.js';
+import { parseQqbotTimestampDetailed } from '../src/adapters/qqbot/inbound.js';
 import { ManualClock } from '../src/adapters/sim/clock.js';
 import { APP_SLUG, DEFAULT_QQBOT_CONFIG, loadConfig } from '../src/config/index.js';
 import { RejectedError, type AdapterEvent } from '../src/core/adapter.js';
@@ -1229,6 +1230,41 @@ describe('QQ Bot M5-2 read-only inbound mapping & passive credential pool', () =
     ).toBe(now);
     expect(tsWarnings).toHaveLength(2);
 
+    expect(parseQqbotTimestampDetailed(secTs, now)).toEqual({
+      timestampMs: secTs * 1000,
+      isFallback: false,
+    });
+    expect(parseQqbotTimestampDetailed(undefined, now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'missing',
+    });
+    expect(parseQqbotTimestampDetailed('   ', now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'missing',
+    });
+    expect(parseQqbotTimestampDetailed(0, now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'invalid',
+    });
+    expect(parseQqbotTimestampDetailed('not-a-timestamp', now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'invalid',
+    });
+    expect(parseQqbotTimestampDetailed('1970-01-01T00:00:00Z', now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'invalid',
+    });
+    expect(parseQqbotTimestampDetailed('2099-01-01T00:00:00Z', now)).toEqual({
+      timestampMs: now,
+      isFallback: true,
+      fallbackReason: 'drift',
+    });
+
     // 4. Malformed author / non-string content combinations
     expect(
       normalizeQqbotGroupMessageEvent({
@@ -1469,5 +1505,199 @@ describe('QQ Bot M5-2 read-only inbound mapping & passive credential pool', () =
         imageAttachmentCount: 2,
       }),
     ).toBe(false);
+  });
+
+  it('b41.103: expands <@id> mentions inside external_reply quote previews, exposes READY selfDisplayName, and restricts getMemberInfo to bounded same-group live gateway speakers', async () => {
+    const fakeEnv = await startFakeQqbotEnv();
+    const clock = new ManualClock(1_765_000_000_000);
+    const events: AdapterEvent[] = [];
+
+    const adapter = new QqbotAdapter({
+      appId: 'FAKE_APP_ID',
+      clientSecretForTests: 'FAKE_SECRET',
+      readAllMessages: true,
+      clock,
+      unsafeApiBaseUrlForTests: fakeEnv.apiBaseUrl,
+      recentMemberMaxPerGroup: 2,
+      recentMemberMaxGroups: 2,
+      recentMemberTtlMs: 10_000,
+    });
+    const waitForEvent = async (
+      predicate: () => boolean,
+      label: string,
+      timeoutMs = 3_000,
+    ): Promise<void> => {
+      if (predicate()) {
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          unsubWait();
+          reject(new Error(`Timeout waiting for ${label}`));
+        }, timeoutMs);
+        const unsubWait = adapter.onEvent(() => {
+          if (predicate()) {
+            clearTimeout(timer);
+            unsubWait();
+            resolve();
+          }
+        });
+      });
+    };
+    const unsub = adapter.onEvent((ev) => {
+      events.push(ev);
+    });
+
+    try {
+      await adapter.start();
+      // READY username 'FakeBot' -> exposed dynamically via selfDisplayName
+      expect(adapter.selfDisplayName).toBe('FakeBot');
+
+      // Group G1 receives live speaker events for GAME_BOT and ALICE, plus an external quote expanding <@...> mentions
+      fakeEnv.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'M_GAME_SPEAK',
+          group_openid: 'G1',
+          msg_idx: 'IDX_GAME_SPEAK',
+          timestamp: '2025-12-11T10:00:00+08:00',
+          content: '今天签到成功啦',
+          author: { member_openid: 'GAME_BOT', username: '游戏助手', bot: true },
+        },
+        2,
+      );
+      fakeEnv.pushDispatch(
+        'GROUP_AT_MESSAGE_CREATE',
+        {
+          id: 'M_QUOTE_INVITE',
+          group_openid: 'G1',
+          msg_idx: 'IDX_QUOTE_INVITE',
+          timestamp: '2025-12-11T10:00:05+08:00',
+          content: '<@FAKE_BOT_READY_ID> 你也签一个',
+          author: { member_openid: 'ALICE', username: 'Alice' },
+          mentions: [
+            { id: 'FAKE_BOT_READY_ID', username: 'FakeBot', is_you: true },
+            {
+              id: 'MENTION_ONLY_STRANGER',
+              member_openid: 'MENTION_ONLY_STRANGER',
+              username: '路人',
+            },
+          ],
+          message_scene: {
+            ext: ['ref_msg_idx=IDX_EXTERNAL_OLD'],
+          },
+          msg_elements: [
+            {
+              type: 1,
+              parallel_message: {
+                text: '<@GAME_BOT> 签到 并提醒 <@FAKE_BOT_READY_ID>',
+                mentions: [{ member_openid: 'GAME_BOT', username: '游戏助手' }],
+              },
+            },
+          ],
+        },
+        3,
+      );
+
+      await waitForEvent(
+        () =>
+          events.some(
+            (e) => e.type === 'message.created' && e.message.messageId === 'M_GAME_SPEAK',
+          ) &&
+          events.some(
+            (e) => e.type === 'message.created' && e.message.messageId === 'M_QUOTE_INVITE',
+          ),
+        'M_GAME_SPEAK and M_QUOTE_INVITE',
+      );
+
+      const msgEvents = events.filter((e) => e.type === 'message.created');
+      expect(msgEvents.length).toBeGreaterThanOrEqual(2);
+      const quoteMsg = msgEvents.find((e) => e.message.messageId === 'M_QUOTE_INVITE')?.message;
+      expect(quoteMsg).toBeDefined();
+      const extReplySeg = quoteMsg?.segments.find(
+        (s) => s.type === 'unknown' && s.originalType === 'external_reply',
+      );
+      expect(extReplySeg?.type === 'unknown' ? extReplySeg.raw : undefined).toMatchObject({
+        segmentRaw: {
+          preview: '@游戏助手 签到 并提醒 @你',
+        },
+      });
+
+      // Zero extra HTTP GET calls for getMemberInfo; verified strictly from live gateway speakers in same group
+      const callsBeforeLookup = fakeEnv.httpCalls.length;
+      const gameInfo = await adapter.getMemberInfo('G1', 'GAME_BOT');
+      const aliceInfo = await adapter.getMemberInfo('G1', 'ALICE');
+      const mentionOnlyInfo = await adapter.getMemberInfo('G1', 'MENTION_ONLY_STRANGER');
+      const crossGroupInfo = await adapter.getMemberInfo('G2', 'GAME_BOT');
+      expect(fakeEnv.httpCalls.length).toBe(callsBeforeLookup);
+
+      expect(gameInfo).toMatchObject({ groupId: 'G1', userId: 'GAME_BOT', nickname: '游戏助手' });
+      expect(aliceInfo).toMatchObject({ groupId: 'G1', userId: 'ALICE', nickname: 'Alice' });
+      expect(mentionOnlyInfo).toBeNull();
+      expect(crossGroupInfo).toBeNull();
+
+      // Bounded per-group LRU (maxPerGroup=2): adding a 3rd speaker in G1 evicts oldest (GAME_BOT)
+      fakeEnv.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'M_BOB_SPEAK',
+          group_openid: 'G1',
+          msg_idx: 'IDX_BOB',
+          timestamp: '2025-12-11T10:00:08+08:00',
+          content: '来了',
+          author: { member_openid: 'BOB', username: 'Bob' },
+        },
+        4,
+      );
+      await waitForEvent(
+        () =>
+          events.some((e) => e.type === 'message.created' && e.message.messageId === 'M_BOB_SPEAK'),
+        'M_BOB_SPEAK',
+      );
+      expect(await adapter.getMemberInfo('G1', 'GAME_BOT')).toBeNull();
+      expect(await adapter.getMemberInfo('G1', 'ALICE')).not.toBeNull();
+      expect(await adapter.getMemberInfo('G1', 'BOB')).not.toBeNull();
+
+      // GROUP_DEL_ROBOT clears that group's speaker cache
+      fakeEnv.pushDispatch(
+        'GROUP_DEL_ROBOT',
+        {
+          group_openid: 'G1',
+          timestamp: Date.now(),
+          op_member_openid: 'ADMIN',
+        },
+        5,
+      );
+      await waitForEvent(
+        () => events.some((e) => e.type === 'group.sendabilityChanged' && e.groupId === 'G1'),
+        'GROUP_DEL_ROBOT G1',
+      );
+      expect(await adapter.getMemberInfo('G1', 'ALICE')).toBeNull();
+      expect(await adapter.getMemberInfo('G1', 'BOB')).toBeNull();
+
+      // TTL expiration clears stale entries
+      fakeEnv.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'M_TTL_TEST',
+          group_openid: 'G3',
+          timestamp: '2025-12-11T10:00:09+08:00',
+          content: '测试 TTL',
+          author: { member_openid: 'CAROL', username: 'Carol' },
+        },
+        6,
+      );
+      await waitForEvent(
+        () =>
+          events.some((e) => e.type === 'message.created' && e.message.messageId === 'M_TTL_TEST'),
+        'M_TTL_TEST',
+      );
+      expect(await adapter.getMemberInfo('G3', 'CAROL')).not.toBeNull();
+      await clock.advanceBy(10_001);
+      expect(await adapter.getMemberInfo('G3', 'CAROL')).toBeNull();
+    } finally {
+      unsub();
+      await adapter.stop();
+    }
   });
 });

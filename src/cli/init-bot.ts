@@ -215,8 +215,10 @@ qqbot:
   # secretEnv: QQBOT_APP_SECRET
   intents: 33554432
   sandbox: false
-  # 严格默认只读：只有显式设为 true 且 groups.allowlist 非空才允许真实发送
+  # 严格默认只读：只有显式设为 true 且（groups.allowlist 非空 或 qqbot.allowAllGroups: true）才允许真实发送
   allowSend: false
+  # 仅官方 QQ Bot 生效的全群动态接入开关（默认 false；与非空 groups.allowlist 互斥）
+  allowAllGroups: false
   readAllMessages: false
   sendMode: passive-only
   maxPassiveRepliesPerMsg: 5
@@ -242,6 +244,12 @@ export function renderBotPersonaTemplate(): string {
 
 - 哈哈确实，今天这事挺离谱的
 - 我刚看到，前面聊到哪了？
+
+## 兴趣
+
+- 技术: 编程, 代码, bug, 部署, AI
+- 二次元: 动画, 漫画, 游戏, 新番
+- 接梗: 哈哈, 笑死, 梗, 离谱
 
 ## 禁忌
 

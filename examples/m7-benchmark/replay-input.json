@@ -1,0 +1,401 @@
+{
+  "version": 1,
+  "benchmark": "m7-offline-synthetic-v1",
+  "baseTimestampMs": 1765000000000,
+  "scenarios": [
+    {
+      "id": "sc-01",
+      "title": "合成场景 1",
+      "categories": ["synthetic"],
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-001",
+          "sender": { "userId": "u-bot", "nickname": "小橘" },
+          "isSelf": true,
+          "segments": [{ "type": "text", "text": "阿甲，你电脑蓝屏重装也没用，用的什么系统？" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 1000,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-002",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "阿丙，今晚火锅还去吗？我想先把位订了" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 2000,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-003",
+          "sender": { "userId": "u-bing", "nickname": "丙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "去啊，六点半老地方见" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 3500,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-004",
+          "sender": { "userId": "u-bing", "nickname": "丙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "会不会只是内存条松了？" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 5000,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-005",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "replyToMessageId": "alpha-001",
+          "segments": [{ "type": "text", "text": "Mac，重启也没用" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 6500,
+          "platform": "sim",
+          "groupId": "grp-alpha",
+          "messageId": "alpha-006",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "那我现在只能重装了吗？" }]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-01",
+          "scenarioId": "sc-01",
+          "atMs": 1600,
+          "target": { "groupId": "grp-alpha", "messageId": "alpha-002", "userId": "u-yi" }
+        },
+        {
+          "id": "dp-02",
+          "scenarioId": "sc-01",
+          "atMs": 4200,
+          "target": { "groupId": "grp-alpha", "messageId": "alpha-004", "userId": "u-bing" }
+        },
+        {
+          "id": "dp-03",
+          "scenarioId": "sc-01",
+          "atMs": 5800,
+          "target": { "groupId": "grp-alpha", "messageId": "alpha-005", "userId": "u-jia" }
+        },
+        {
+          "id": "dp-04",
+          "scenarioId": "sc-01",
+          "atMs": 7200,
+          "target": { "groupId": "grp-alpha", "messageId": "alpha-006", "userId": "u-jia" }
+        }
+      ]
+    },
+    {
+      "id": "sc-02",
+      "title": "合成场景 2",
+      "categories": ["synthetic"],
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-beta",
+          "messageId": "beta-001",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "中午吃啥完全没想法" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 1500,
+          "platform": "sim",
+          "groupId": "grp-beta",
+          "messageId": "beta-002",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 周五团建改到几点了？" }
+          ]
+        },
+        {
+          "kind": "message",
+          "atMs": 2600,
+          "platform": "sim",
+          "groupId": "grp-beta",
+          "messageId": "beta-003",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "我带了饭，不用算我" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 3800,
+          "platform": "sim",
+          "groupId": "grp-beta",
+          "messageId": "beta-004",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 还有集合地点也改成东门了吗？" }
+          ]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-05",
+          "scenarioId": "sc-02",
+          "atMs": 2200,
+          "target": { "groupId": "grp-beta", "messageId": "beta-002", "userId": "u-yi" }
+        },
+        {
+          "id": "dp-06",
+          "scenarioId": "sc-02",
+          "atMs": 3200,
+          "target": { "groupId": "grp-beta", "messageId": "beta-003", "userId": "u-jia" }
+        },
+        {
+          "id": "dp-07",
+          "scenarioId": "sc-02",
+          "atMs": 4500,
+          "target": { "groupId": "grp-beta", "messageId": "beta-004", "userId": "u-yi" }
+        }
+      ]
+    },
+    {
+      "id": "sc-03",
+      "title": "合成场景 3",
+      "categories": ["synthetic"],
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-study",
+          "messageId": "study-001",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " pnpm 提示 Node 版本不兼容，怎么解决呀？" }
+          ]
+        },
+        {
+          "kind": "message",
+          "atMs": 1200,
+          "platform": "sim",
+          "groupId": "grp-study",
+          "messageId": "study-002",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "升级 Node 24 就行，我昨天刚遇到过" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 2000,
+          "platform": "sim",
+          "groupId": "grp-study",
+          "messageId": "study-003",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "好的，我先升级，谢谢" }]
+        },
+        {
+          "kind": "message",
+          "atMs": 8000,
+          "platform": "sim",
+          "groupId": "grp-study",
+          "messageId": "study-004",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 升级完要清 pnpm 缓存吗？" }
+          ]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-08",
+          "scenarioId": "sc-03",
+          "atMs": 3500,
+          "target": { "groupId": "grp-study", "messageId": "study-001", "userId": "u-jia" }
+        },
+        {
+          "id": "dp-09",
+          "scenarioId": "sc-03",
+          "atMs": 8600,
+          "target": { "groupId": "grp-study", "messageId": "study-004", "userId": "u-jia" }
+        }
+      ]
+    },
+    {
+      "id": "sc-04",
+      "title": "合成场景 4",
+      "categories": ["synthetic"],
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-retract",
+          "messageId": "retract-001",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 帮我记一下明早八点的提醒" }
+          ]
+        },
+        {
+          "kind": "recall",
+          "atMs": 600,
+          "platform": "sim",
+          "groupId": "grp-retract",
+          "messageId": "retract-001",
+          "recalledBy": "u-jia"
+        },
+        {
+          "kind": "message",
+          "atMs": 3000,
+          "platform": "sim",
+          "groupId": "grp-retract",
+          "messageId": "retract-002",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 食堂今天几点关门？" }
+          ]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-10",
+          "scenarioId": "sc-04",
+          "atMs": 1500,
+          "target": { "groupId": "grp-retract", "messageId": "retract-001", "userId": "u-jia" }
+        },
+        {
+          "id": "dp-11",
+          "scenarioId": "sc-04",
+          "atMs": 3700,
+          "target": { "groupId": "grp-retract", "messageId": "retract-002", "userId": "u-yi" }
+        }
+      ]
+    },
+    {
+      "id": "sc-05",
+      "title": "合成场景 5",
+      "categories": ["synthetic"],
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-gamma",
+          "messageId": "gamma-001",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-bot", "name": "小橘" },
+            { "type": "text", "text": " 周末爬山几点集合？" }
+          ]
+        },
+        {
+          "kind": "message",
+          "atMs": 800,
+          "platform": "sim",
+          "groupId": "grp-delta",
+          "messageId": "delta-001",
+          "sender": { "userId": "u-jia", "nickname": "甲" },
+          "isSelf": false,
+          "segments": [
+            { "type": "at", "userId": "u-yi", "name": "乙" },
+            { "type": "text", "text": " 周末加班改到周六了吗？" }
+          ]
+        },
+        {
+          "kind": "message",
+          "atMs": 1500,
+          "platform": "sim",
+          "groupId": "grp-delta",
+          "messageId": "delta-002",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "对，改到周六上午了" }]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-12",
+          "scenarioId": "sc-05",
+          "atMs": 1900,
+          "target": { "groupId": "grp-gamma", "messageId": "gamma-001", "userId": "u-jia" }
+        },
+        {
+          "id": "dp-13",
+          "scenarioId": "sc-05",
+          "atMs": 2600,
+          "target": { "groupId": "grp-delta", "messageId": "delta-001", "userId": "u-jia" }
+        }
+      ]
+    },
+    {
+      "id": "sc-06",
+      "title": "合成场景 6",
+      "categories": ["synthetic"],
+      "persona": {
+        "name": "小橘",
+        "interests": ["动画", "新番", "游戏"],
+        "taboos": ["不要自称 AI 或机器人助手", "不要写长篇客服式回答"]
+      },
+      "events": [
+        {
+          "kind": "message",
+          "atMs": 0,
+          "platform": "sim",
+          "groupId": "grp-hobby",
+          "messageId": "hobby-001",
+          "sender": { "userId": "u-yi", "nickname": "乙" },
+          "isSelf": false,
+          "segments": [
+            { "type": "text", "text": "有人在追新番《星港物语》吗？昨晚那集好想找人聊聊" }
+          ]
+        },
+        {
+          "kind": "message",
+          "atMs": 2200,
+          "platform": "sim",
+          "groupId": "grp-hobby",
+          "messageId": "hobby-002",
+          "sender": { "userId": "u-bing", "nickname": "丙" },
+          "isSelf": false,
+          "segments": [{ "type": "text", "text": "顺便问下，个税年度汇算的专项附加扣除怎么填？" }]
+        }
+      ],
+      "decisionPoints": [
+        {
+          "id": "dp-14",
+          "scenarioId": "sc-06",
+          "atMs": 1700,
+          "target": { "groupId": "grp-hobby", "messageId": "hobby-001", "userId": "u-yi" }
+        },
+        {
+          "id": "dp-15",
+          "scenarioId": "sc-06",
+          "atMs": 3000,
+          "target": { "groupId": "grp-hobby", "messageId": "hobby-002", "userId": "u-bing" }
+        }
+      ]
+    }
+  ]
+}

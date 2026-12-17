@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { inspect } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_MEMORY_CONFIG, RawAppConfigSchema } from '../src/config/schema.js';
+import {
+  DEFAULT_MEMORY_CONFIG,
+  DEFAULT_POST_RESPONSE_INTENT_RETENTION,
+  RawAppConfigSchema,
+} from '../src/config/schema.js';
 import {
   APP_NAME,
   APP_SLUG,
@@ -13,11 +17,14 @@ import {
   DEFAULT_ADMIN_CONFIG,
   DEFAULT_BEHAVIOR_CONFIG,
   DEFAULT_BUDGET_CONFIG,
+  DEFAULT_CONVERSATION_CONTINUATION,
+  DEFAULT_DYNAMIC_TIMING,
   DEFAULT_HUMANIZE_CONFIG,
   DEFAULT_LLM_CONTEXT_WINDOW,
   DEFAULT_LLM_MAX_OUTPUT_TOKENS,
   DEFAULT_MEDIA_CONFIG,
   DEFAULT_QQBOT_CONFIG,
+  DEFAULT_SEMANTIC_JUDGMENT,
   DEFAULT_SEND_CONFIG,
   ENV_PREFIX,
   REDACTED_VALUE,
@@ -885,6 +892,132 @@ budget:
       temp.cleanup();
     }
   });
+
+  it('b41.106.3: defaults behavior.dynamicTiming to disabled with bounded settings and validates overrides', () => {
+    expect(DEFAULT_BEHAVIOR_CONFIG.dynamicTiming).toEqual(DEFAULT_DYNAMIC_TIMING);
+    expect(DEFAULT_BEHAVIOR_CONFIG.dynamicTiming).toEqual({
+      enabled: false,
+      directMentionWaitMs: 800,
+      followUpWaitMs: 1_200,
+      fragmentWaitMs: 2_500,
+      questionWaitMs: 4_000,
+      ambientWaitMs: 6_000,
+      semanticWaitMs: 2_500,
+      maxTopicCoalesceMs: 10_000,
+      maxSemanticWaitsPerTopic: 2,
+      preSendReevalEnabled: true,
+      preSendUseSemanticJudge: true,
+      observedTopicCooldownMs: 30_000,
+      maxTrackedTopicsPerGroup: 32,
+      maxTrackedGroups: 200,
+    });
+
+    const minimal = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'only',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-minimal-b41-106-3-1234',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+    });
+    expect(minimal.behavior.dynamicTiming).toEqual(DEFAULT_DYNAMIC_TIMING);
+
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'config-dynamic-timing.yaml');
+      writeFileSync(
+        yamlPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: sk-yaml-timing-1234',
+          '  slots:',
+          '    chat: { provider: main, model: m1 }',
+          '    vision: { provider: main, model: m2 }',
+          'behavior:',
+          '  dynamicTiming:',
+          '    enabled: true',
+          '    directMentionWaitMs: 300',
+          '    followUpWaitMs: 900',
+          '    fragmentWaitMs: 1800',
+          '    questionWaitMs: 3200',
+          '    ambientWaitMs: 5000',
+          '    semanticWaitMs: 1500',
+          '    maxTopicCoalesceMs: 6000',
+          '    maxSemanticWaitsPerTopic: 1',
+          '    preSendReevalEnabled: true',
+          '    preSendUseSemanticJudge: false',
+          '    observedTopicCooldownMs: 15000',
+          '    maxTrackedTopicsPerGroup: 16',
+          '    maxTrackedGroups: 100',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' });
+      expect(loaded.config.behavior.dynamicTiming).toEqual({
+        enabled: true,
+        directMentionWaitMs: 300,
+        followUpWaitMs: 900,
+        fragmentWaitMs: 1_800,
+        questionWaitMs: 3_200,
+        ambientWaitMs: 5_000,
+        semanticWaitMs: 1_500,
+        maxTopicCoalesceMs: 6_000,
+        maxSemanticWaitsPerTopic: 1,
+        preSendReevalEnabled: true,
+        preSendUseSemanticJudge: false,
+        observedTopicCooldownMs: 15_000,
+        maxTrackedTopicsPerGroup: 16,
+        maxTrackedGroups: 100,
+      });
+
+      for (const badLine of [
+        '    directMentionWaitMs: 2500',
+        '    followUpWaitMs: -1',
+        '    semanticWaitMs: 0',
+        '    maxTopicCoalesceMs: 0',
+        '    maxSemanticWaitsPerTopic: 99',
+        '    unknownField: true',
+      ]) {
+        const invalidPath = path.join(temp.dir, 'config-timing-invalid.yaml');
+        writeFileSync(
+          invalidPath,
+          [
+            'llm:',
+            '  providers:',
+            '    - name: main',
+            '      kind: openai',
+            '      baseUrl: https://api.example.com/v1',
+            '      apiKey: sk-yaml-timing-1234',
+            '  slots:',
+            '    chat: { provider: main, model: m1 }',
+            '    vision: { provider: main, model: m2 }',
+            'behavior:',
+            '  dynamicTiming:',
+            badLine,
+          ].join('\n'),
+          'utf8',
+        );
+        expect(() => loadConfig({ configPath: invalidPath, env: {}, platform: 'linux' })).toThrow(
+          ConfigValidationError,
+        );
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
 });
 
 describe('config validation errors and secret redaction', () => {
@@ -1248,6 +1381,7 @@ behavior:
   maxReplyMessages: 3
   maxReplyChars: 180
   retryJsonFallbackOnParseError: true
+  retryProactivePlainText: true
   turnTimeoutMs: 30000
   replanNewMessageThreshold: 2
 `,
@@ -1260,6 +1394,7 @@ behavior:
       expect(protoLoaded.config.behavior.maxReplyMessages).toBe(3);
       expect(protoLoaded.config.behavior.maxReplyChars).toBe(180);
       expect(protoLoaded.config.behavior.retryJsonFallbackOnParseError).toBe(true);
+      expect(protoLoaded.config.behavior.retryProactivePlainText).toBe(true);
       expect(protoLoaded.config.behavior.turnTimeoutMs).toBe(30_000);
       expect(protoLoaded.config.behavior.replanNewMessageThreshold).toBe(2);
 
@@ -1861,6 +1996,11 @@ send:
     { section: 'send', pathYaml: 'dailyMaxMessages: 1.5', desc: 'non-int send.dailyMaxMessages' },
     { section: 'send', pathYaml: 'dailyMaxMessages: .inf', desc: 'Inf send.dailyMaxMessages' },
     { section: 'send', pathYaml: 'dailyMaxMessages: 65537', desc: 'send.dailyMaxMessages > 65536' },
+    {
+      section: 'behavior',
+      pathYaml: 'retryProactivePlainText: "yes"',
+      desc: 'non-boolean behavior.retryProactivePlainText',
+    },
   ])('b41.65 addendum: rejects $desc with Chinese validation error', ({ section, pathYaml }) => {
     const temp = createTempDir();
     try {
@@ -2569,5 +2709,314 @@ llm:
       hourlyMaxTokens: 12_000,
       maxJobInputTokens: 6_000,
     });
+  });
+
+  it('b41.103: exposes raised proactive defaults, question/intent config defaults, and preserves explicit overrides', () => {
+    expect(DEFAULT_BEHAVIOR_CONFIG.tiers.quiet.baseProbability).toBe(0.015);
+    expect(DEFAULT_BEHAVIOR_CONFIG.tiers.normal.baseProbability).toBe(0.14);
+    expect(DEFAULT_BEHAVIOR_CONFIG.tiers.lively.baseProbability).toBe(0.28);
+    expect(DEFAULT_BEHAVIOR_CONFIG.weakAliasBoost).toBe(0.4);
+    expect(DEFAULT_BEHAVIOR_CONFIG.unansweredQuestionBoost).toBe(0.3);
+    expect(DEFAULT_BEHAVIOR_CONFIG.postResponseIntentRetention).toEqual(
+      DEFAULT_POST_RESPONSE_INTENT_RETENTION,
+    );
+    expect(DEFAULT_BEHAVIOR_CONFIG.postResponseIntentRetention).toEqual({
+      correction: 1,
+      supplement: 0.7,
+      agreement: 0.3,
+    });
+
+    const minimal = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'only',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-minimal-b41-103-1234',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+    });
+    expect(minimal.behavior.tiers.quiet.baseProbability).toBe(0.015);
+    expect(minimal.behavior.tiers.normal.baseProbability).toBe(0.14);
+    expect(minimal.behavior.tiers.lively.baseProbability).toBe(0.28);
+    expect(minimal.behavior.weakAliasBoost).toBe(0.4);
+    expect(minimal.behavior.unansweredQuestionBoost).toBe(0.3);
+    expect(minimal.behavior.postResponseIntentRetention).toEqual({
+      correction: 1,
+      supplement: 0.7,
+      agreement: 0.3,
+    });
+
+    const overridden = createAppConfigWithDefaults({
+      llm: minimal.llm,
+      behavior: {
+        weakAliasBoost: 0.25,
+        unansweredQuestionBoost: 0.15,
+        postResponseIntentRetention: {
+          ...DEFAULT_BEHAVIOR_CONFIG.postResponseIntentRetention,
+          agreement: 0.5,
+        },
+        tiers: {
+          ...DEFAULT_BEHAVIOR_CONFIG.tiers,
+          normal: { ...DEFAULT_BEHAVIOR_CONFIG.tiers.normal, baseProbability: 0.07 },
+          lively: { ...DEFAULT_BEHAVIOR_CONFIG.tiers.lively, baseProbability: 0.2 },
+        },
+      },
+    });
+    expect(overridden.behavior.tiers.quiet.baseProbability).toBe(0.015);
+    expect(overridden.behavior.tiers.normal.baseProbability).toBe(0.07);
+    expect(overridden.behavior.tiers.lively.baseProbability).toBe(0.2);
+    expect(overridden.behavior.weakAliasBoost).toBe(0.25);
+    expect(overridden.behavior.unansweredQuestionBoost).toBe(0.15);
+    expect(overridden.behavior.postResponseIntentRetention).toEqual({
+      correction: 1,
+      supplement: 0.7,
+      agreement: 0.5,
+    });
+
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'config.yaml');
+      writeFileSync(
+        yamlPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: sk-yaml-override-1234',
+          '  slots:',
+          '    chat: { provider: main, model: m1 }',
+          '    vision: { provider: main, model: m2 }',
+          'behavior:',
+          '  tiers:',
+          '    normal:',
+          '      baseProbability: 0.05',
+          '  unansweredQuestionBoost: 0.2',
+          '  postResponseIntentRetention:',
+          '    correction: 0.9',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' });
+      expect(loaded.config.behavior.tiers.normal.baseProbability).toBe(0.05);
+      expect(loaded.config.behavior.tiers.lively.baseProbability).toBe(0.28);
+      expect(loaded.config.behavior.tiers.quiet.baseProbability).toBe(0.015);
+      expect(loaded.config.behavior.unansweredQuestionBoost).toBe(0.2);
+      expect(loaded.config.behavior.postResponseIntentRetention).toEqual({
+        correction: 0.9,
+        supplement: 0.7,
+        agreement: 0.3,
+      });
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.106.1: defaults behavior.conversationContinuation to disabled with bounded settings and validates overrides', () => {
+    expect(DEFAULT_BEHAVIOR_CONFIG.conversationContinuation).toEqual(
+      DEFAULT_CONVERSATION_CONTINUATION,
+    );
+    expect(DEFAULT_BEHAVIOR_CONFIG.conversationContinuation).toEqual({
+      enabled: false,
+      ttlMs: 120_000,
+      maxThreadsPerGroup: 16,
+      maxCandidatesPerGroup: 16,
+      maxGroups: 200,
+    });
+
+    const minimal = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'only',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-minimal-b41-106-1-1234',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+    });
+    expect(minimal.behavior.conversationContinuation).toEqual({
+      enabled: false,
+      ttlMs: 120_000,
+      maxThreadsPerGroup: 16,
+      maxCandidatesPerGroup: 16,
+      maxGroups: 200,
+    });
+
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'config-cont.yaml');
+      writeFileSync(
+        yamlPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: sk-yaml-cont-1234',
+          '  slots:',
+          '    chat: { provider: main, model: m1 }',
+          '    vision: { provider: main, model: m2 }',
+          'behavior:',
+          '  conversationContinuation:',
+          '    enabled: true',
+          '    ttlMs: 60000',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' });
+      expect(loaded.config.behavior.conversationContinuation).toEqual({
+        enabled: true,
+        ttlMs: 60_000,
+        maxThreadsPerGroup: 16,
+        maxCandidatesPerGroup: 16,
+        maxGroups: 200,
+      });
+
+      const invalidPath = path.join(temp.dir, 'config-cont-invalid.yaml');
+      writeFileSync(
+        invalidPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: sk-yaml-cont-1234',
+          '  slots:',
+          '    chat: { provider: main, model: m1 }',
+          '    vision: { provider: main, model: m2 }',
+          'behavior:',
+          '  conversationContinuation:',
+          '    ttlMs: 0',
+        ].join('\n'),
+        'utf8',
+      );
+      expect(() => loadConfig({ configPath: invalidPath, env: {}, platform: 'linux' })).toThrow(
+        ConfigValidationError,
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.106.2: defaults behavior.semanticJudgment to disabled with bounded limits and validates overrides', () => {
+    expect(DEFAULT_BEHAVIOR_CONFIG.semanticJudgment).toEqual(DEFAULT_SEMANTIC_JUDGMENT);
+    expect(DEFAULT_BEHAVIOR_CONFIG.semanticJudgment).toEqual({
+      enabled: false,
+      recentBotWindowMs: 120_000,
+      maxContextMessages: 12,
+      maxContextChars: 1_800,
+      maxOutputTokens: 256,
+      timeoutMs: 3_000,
+      maxCallsPerMinute: 12,
+    });
+
+    const minimal = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'only',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-minimal-b41-106-2-1234',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'only', model: 'chat-model' },
+          vision: { provider: 'only', model: 'vision-model' },
+        },
+      },
+    });
+    expect(minimal.behavior.semanticJudgment).toEqual(DEFAULT_SEMANTIC_JUDGMENT);
+
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'config-semantic.yaml');
+      writeFileSync(
+        yamlPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: sk-yaml-semantic-1234',
+          '  slots:',
+          '    chat: { provider: main, model: m1 }',
+          '    vision: { provider: main, model: m2 }',
+          '    gate: { provider: main, model: m-gate, maxOutputTokens: 128 }',
+          'behavior:',
+          '  semanticJudgment:',
+          '    enabled: true',
+          '    recentBotWindowMs: 60000',
+          '    maxContextMessages: 8',
+          '    maxContextChars: 1200',
+          '    maxOutputTokens: 192',
+          '    timeoutMs: 2500',
+          '    maxCallsPerMinute: 6',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadConfig({ configPath: yamlPath, env: {}, platform: 'linux' });
+      expect(loaded.config.behavior.semanticJudgment).toEqual({
+        enabled: true,
+        recentBotWindowMs: 60_000,
+        maxContextMessages: 8,
+        maxContextChars: 1_200,
+        maxOutputTokens: 192,
+        timeoutMs: 2_500,
+        maxCallsPerMinute: 6,
+      });
+
+      for (const badLine of [
+        '    timeoutMs: 0',
+        '    maxContextMessages: 1',
+        '    maxCallsPerMinute: 0',
+        '    unknownField: true',
+      ]) {
+        const invalidPath = path.join(temp.dir, 'config-semantic-invalid.yaml');
+        writeFileSync(
+          invalidPath,
+          [
+            'llm:',
+            '  providers:',
+            '    - name: main',
+            '      kind: openai',
+            '      baseUrl: https://api.example.com/v1',
+            '      apiKey: sk-yaml-semantic-1234',
+            '  slots:',
+            '    chat: { provider: main, model: m1 }',
+            '    vision: { provider: main, model: m2 }',
+            'behavior:',
+            '  semanticJudgment:',
+            badLine,
+          ].join('\n'),
+          'utf8',
+        );
+        expect(() => loadConfig({ configPath: invalidPath, env: {}, platform: 'linux' })).toThrow(
+          ConfigValidationError,
+        );
+      }
+    } finally {
+      temp.cleanup();
+    }
   });
 });

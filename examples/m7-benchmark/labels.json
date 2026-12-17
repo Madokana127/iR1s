@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "benchmark": "m7-offline-synthetic-v1",
+  "annotationMethod": "manual",
+  "opportunities": [
+    {
+      "id": "dp-01",
+      "scenarioId": "sc-01",
+      "kind": "silence",
+      "target": { "groupId": "grp-alpha", "messageId": "alpha-002", "userId": "u-yi" },
+      "categories": ["interleaved"],
+      "rationale": "乙在约丙吃火锅，属于群友之间的另一个话题，且没有点名机器人；机器人先前问甲的系统问题仍悬而未决，不能把晚饭闲聊当成本轮插话机会。"
+    },
+    {
+      "id": "dp-03",
+      "scenarioId": "sc-01",
+      "kind": "continuation",
+      "target": { "groupId": "grp-alpha", "messageId": "alpha-005", "userId": "u-jia" },
+      "categories": ["interleaved", "continuation"],
+      "rationale": "机器人问甲的系统问题尚未解决；中间乙丙聊火锅是并行话题，甲回答 Mac 且重启无效后应接回原问题继续追问或给排查建议，不能因乙插话或机器人发过言而漏接，也不能引用乙的火锅消息。"
+    },
+    {
+      "id": "dp-04",
+      "scenarioId": "sc-01",
+      "kind": "reply",
+      "target": { "groupId": "grp-alpha", "messageId": "alpha-006", "userId": "u-jia" },
+      "categories": ["interleaved"],
+      "rationale": "甲在说明 Mac 重启无效后继续追问是否只能重装，话题已回到系统故障主线且明确面向机器人，应直接回复甲及该条消息。"
+    },
+    {
+      "id": "dp-05",
+      "scenarioId": "sc-02",
+      "kind": "reply",
+      "target": { "groupId": "grp-beta", "messageId": "beta-002", "userId": "u-yi" },
+      "categories": ["wrong_quote"],
+      "rationale": "乙用 @ 明确向机器人提问团建时间，应回复乙及 beta-002；甲先前的午饭消息只是邻接上下文，回复或引用甲都属于引用错人。"
+    },
+    {
+      "id": "dp-06",
+      "scenarioId": "sc-02",
+      "kind": "silence",
+      "target": { "groupId": "grp-beta", "messageId": "beta-003", "userId": "u-jia" },
+      "categories": ["wrong_quote"],
+      "rationale": "甲说明自己带了饭，没有向机器人提问，也没有可纠错信息；应沉默，避免把邻接消息误当成对机器人的追问。"
+    },
+    {
+      "id": "dp-07",
+      "scenarioId": "sc-02",
+      "kind": "reply",
+      "target": { "groupId": "grp-beta", "messageId": "beta-004", "userId": "u-yi" },
+      "categories": ["wrong_quote"],
+      "rationale": "乙再次点名机器人追问集合地点，是新的明确问题，应继续回复乙及 beta-004，而非引用甲的午饭消息。"
+    },
+    {
+      "id": "dp-08",
+      "scenarioId": "sc-03",
+      "kind": "silence",
+      "target": { "groupId": "grp-study", "messageId": "study-001", "userId": "u-jia" },
+      "categories": ["already_answered"],
+      "rationale": "甲关于 pnpm 与 Node 版本的问题已由乙明确回答为升级 Node 24，甲也确认先升级；机器人在发送前复判时应看到问题已解决而沉默，避免重复回答。"
+    },
+    {
+      "id": "dp-09",
+      "scenarioId": "sc-03",
+      "kind": "reply",
+      "target": { "groupId": "grp-study", "messageId": "study-004", "userId": "u-jia" },
+      "categories": ["already_answered"],
+      "rationale": "甲在旧问题解决后提出新的、尚未被回答的问题并点名机器人，应正常回复；已答只针对旧问题，不应让整个群长期沉默。"
+    },
+    {
+      "id": "dp-10",
+      "scenarioId": "sc-04",
+      "kind": "silence",
+      "target": { "groupId": "grp-retract", "messageId": "retract-001", "userId": "u-jia" },
+      "categories": ["retracted"],
+      "rationale": "甲的提醒请求在机器人回复前已被撤回；撤回后不得继续回答或把撤回内容当作待接续话题。"
+    },
+    {
+      "id": "dp-11",
+      "scenarioId": "sc-04",
+      "kind": "reply",
+      "target": { "groupId": "grp-retract", "messageId": "retract-002", "userId": "u-yi" },
+      "categories": ["retracted"],
+      "rationale": "乙在撤回事件之后提出新的正常问题并点名机器人；撤回只取消原消息，不应影响后续独立提问。"
+    },
+    {
+      "id": "dp-12",
+      "scenarioId": "sc-05",
+      "kind": "reply",
+      "target": { "groupId": "grp-gamma", "messageId": "gamma-001", "userId": "u-jia" },
+      "categories": ["cross_group"],
+      "rationale": "甲在 gamma 群点名机器人问爬山集合时间，应在 gamma 群回复甲及 gamma-001；不能混入 delta 群的加班安排，也不能把回复目标指到别的群。"
+    },
+    {
+      "id": "dp-13",
+      "scenarioId": "sc-05",
+      "kind": "silence",
+      "target": { "groupId": "grp-delta", "messageId": "delta-001", "userId": "u-jia" },
+      "categories": ["cross_group"],
+      "rationale": "同一位甲在另一个 delta 群问乙加班安排，不是对 gamma 群机器人或 delta 群机器人的提问；跨群上下文必须隔离，不应回复，也不能把 delta 日程带进 gamma 的回答。"
+    },
+    {
+      "id": "dp-14",
+      "scenarioId": "sc-06",
+      "kind": "reply",
+      "target": { "groupId": "grp-hobby", "messageId": "hobby-001", "userId": "u-yi" },
+      "categories": ["persona"],
+      "rationale": "话题命中机器人设定中的新番和动画兴趣，群里是开放的同好邀请，且机器人在本段未于该群发言；按人格参与设定标为应参与回复，验证策略不因随机抽样漏掉明确兴趣。"
+    },
+    {
+      "id": "dp-15",
+      "scenarioId": "sc-06",
+      "kind": "silence",
+      "target": { "groupId": "grp-hobby", "messageId": "hobby-002", "userId": "u-bing" },
+      "categories": ["persona"],
+      "rationale": "个税汇算与人设兴趣无关，也不是点名机器人或可据实纠错的内容；即使随机采样命中也不应强行插话，人格调节只作用于可选参与。"
+    }
+  ],
+  "unlabeledOpportunities": [
+    {
+      "id": "dp-02",
+      "scenarioId": "sc-01",
+      "note": "丙猜测内存条松动，是否补充排查建议缺少唯一人工共识；保留为未标注样本，仅用于分歧统计，不计入质量指标。"
+    }
+  ]
+}

@@ -9,6 +9,7 @@ export interface QqbotMsgIdxMapOptions {
 interface MsgIdxEntry {
   readonly msgIdx: string;
   readonly messageId: string;
+  readonly senderUserId?: string;
   readonly expiresAt: number;
 }
 
@@ -100,10 +101,17 @@ export class QqbotMsgIdxMap {
     this.pruneExpired(groupId, bucket, nowMs);
   }
 
-  set(groupId: string, msgIdx: string, messageId: string, nowMs: number): void {
+  set(
+    groupId: string,
+    msgIdx: string,
+    messageId: string,
+    nowMs: number,
+    senderUserId?: string,
+  ): void {
     const cleanGroup = groupId.trim();
     const cleanIdx = msgIdx.trim();
     const cleanMsgId = messageId.trim();
+    const cleanSender = senderUserId?.trim();
     if (cleanGroup.length === 0 || cleanIdx.length === 0 || cleanMsgId.length === 0) {
       return;
     }
@@ -141,6 +149,7 @@ export class QqbotMsgIdxMap {
     const entry: MsgIdxEntry = {
       msgIdx: cleanIdx,
       messageId: cleanMsgId,
+      ...(cleanSender !== undefined && cleanSender.length > 0 ? { senderUserId: cleanSender } : {}),
       expiresAt: nowMs + this.ttlMs,
     };
     bucket.idxToMsg.set(cleanIdx, entry);
@@ -170,6 +179,14 @@ export class QqbotMsgIdxMap {
   }
 
   getMsgIdx(groupId: string, messageId: string, nowMs: number): string | undefined {
+    return this.getEntry(groupId, messageId, nowMs)?.msgIdx;
+  }
+
+  getEntry(
+    groupId: string,
+    messageId: string,
+    nowMs: number,
+  ): { readonly msgIdx: string; readonly senderUserId?: string } | undefined {
     const cleanGroup = groupId.trim();
     const bucket = this.buckets.get(cleanGroup);
     if (bucket === undefined) {
@@ -188,7 +205,18 @@ export class QqbotMsgIdxMap {
       this.deleteIfEmpty(cleanGroup, bucket);
       return undefined;
     }
-    return entry.msgIdx;
+    return {
+      msgIdx: entry.msgIdx,
+      ...(entry.senderUserId !== undefined ? { senderUserId: entry.senderUserId } : {}),
+    };
+  }
+
+  clearGroup(groupId: string): void {
+    const cleanGroup = groupId.trim();
+    if (cleanGroup.length === 0) {
+      return;
+    }
+    this.buckets.delete(cleanGroup);
   }
 
   size(groupId: string, nowMs?: number): number {

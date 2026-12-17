@@ -129,6 +129,21 @@ async function startMockServer(handler: MockServerHandler): Promise<MockServerHa
   return shared.setHandler(handler);
 }
 
+async function withIsolatedMockServer(
+  handler: MockServerHandler,
+  run: (server: MockServerHandle, controller: AbortController) => Promise<void>,
+): Promise<void> {
+  const instance = await createSharedMockServer();
+  const server = instance.setHandler(handler);
+  const controller = new AbortController();
+  try {
+    await run(server, controller);
+  } finally {
+    controller.abort();
+    await instance.shutdown();
+  }
+}
+
 afterEach(async () => {
   while (activeServers.length > 0) {
     const handle = activeServers.pop();
@@ -514,6 +529,49 @@ describe('AnthropicClient', () => {
 });
 
 describe('Retry, timeout, cancellation, error classification, and slot factory', () => {
+  const rateLimitHandler: MockServerHandler = (_req, res) => {
+    res.writeHead(429, { 'Content-Type': 'application/json' });
+    res.end('{"error":{"message":"slow down"}}');
+  };
+
+  function trackChatPromise(promise: Promise<unknown>): {
+    readonly outcome: Promise<unknown>;
+    readonly settled: () => boolean;
+  } {
+    let settled = false;
+    const outcome = promise
+      .then(
+        () => undefined,
+        (err: unknown) => err,
+      )
+      .finally(() => {
+        settled = true;
+      });
+    return { outcome, settled: () => settled };
+  }
+
+  function expectLlmFailure(
+    caught: unknown,
+    expected: {
+      readonly category: string;
+      readonly attempts: number;
+      readonly attemptRecords: readonly unknown[];
+      readonly messagePart: string;
+    },
+  ): void {
+    expect(caught).toBeInstanceOf(LlmError);
+    const err = caught as LlmError;
+    expect(err.category).toBe(expected.category);
+    expect(err.retryable).toBe(false);
+    expect(err.attempts).toBe(expected.attempts);
+    expect(err.attemptRecords).toEqual(expected.attemptRecords);
+    expect(err.message).toContain(expected.messagePart);
+  }
+
+  async function flushCheckPhase(): Promise<void> {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
   it('retries 429 with jittered exponential backoff and succeeds on subsequent attempt', async () => {
     const server = await startMockServer((_req, res, attempt) => {
       if (attempt < 3) {
@@ -617,75 +675,238 @@ describe('Retry, timeout, cancellation, error classification, and slot factory',
     expect(server.requests).toHaveLength(3);
   });
 
-  it('classifies request timeout and supports AbortSignal cancellation', async () => {
-    const hangingServer = await startMockServer(() => {
-      // Never respond to trigger timeout or caller cancellation
-    });
-
-    const timeoutClient = new OpenAiCompatibleClient(
-      makeProvider({ baseUrl: hangingServer.baseUrl }),
-      'gpt-4o-mini',
-      { timeoutMs: 40 },
-    );
-
-    let timeoutErr: unknown;
-    try {
-      await timeoutClient.chat({ messages: [{ role: 'user', content: 'hello' }] });
-    } catch (err: unknown) {
-      timeoutErr = err;
-    }
-    expect(timeoutErr).toBeInstanceOf(LlmError);
-    expect((timeoutErr as LlmError).category).toBe('timeout');
-
-    const abortController = new AbortController();
-    const cancelClient = new OpenAiCompatibleClient(
-      makeProvider({ baseUrl: hangingServer.baseUrl }),
-      'gpt-4o-mini',
-      { timeoutMs: 5000 },
-    );
-
-    setTimeout(() => abortController.abort(), 20);
-    let cancelErr: unknown;
-    try {
-      await cancelClient.chat({
-        messages: [{ role: 'user', content: 'hello' }],
-        signal: abortController.signal,
-      });
-    } catch (err: unknown) {
-      cancelErr = err;
-    }
-    expect(cancelErr).toBeInstanceOf(LlmError);
-    expect((cancelErr as LlmError).category).toBe('cancelled');
-
-    // Verify cancellation during retry backoff aborts immediately without another request
-    const retryServer = await startMockServer((_req, res) => {
-      res.writeHead(429, { 'Content-Type': 'application/json' });
-      res.end('{"error":{"message":"slow down"}}');
-    });
-    const backoffController = new AbortController();
-    const backoffClient = new OpenAiCompatibleClient(
-      makeProvider({ baseUrl: retryServer.baseUrl }),
+  it('classifies request timeout while a request is pending without retrying', async () => {
+    let fetchCalls = 0;
+    let sleepCalls = 0;
+    let abortedWhilePending = false;
+    const fetchFn: typeof fetch = (_input, init) => {
+      fetchCalls += 1;
+      const pending = Promise.withResolvers<Response>();
+      const signal = init?.signal;
+      if (signal === null || signal === undefined) {
+        pending.reject(new Error('missing request signal'));
+        return pending.promise;
+      }
+      const rejectOnAbort = (): void => {
+        abortedWhilePending = signal.aborted;
+        pending.reject(new Error('request signal aborted'));
+      };
+      if (signal.aborted) {
+        rejectOnAbort();
+      } else {
+        signal.addEventListener('abort', rejectOnAbort, { once: true });
+      }
+      return pending.promise;
+    };
+    const client = new OpenAiCompatibleClient(
+      makeProvider({ baseUrl: 'https://llm.test.invalid/v1' }),
       'gpt-4o-mini',
       {
+        timeoutMs: 25,
         retry: {
           maxRetries: 3,
           baseDelayMs: 5000,
+          sleep: () => {
+            sleepCalls += 1;
+            return Promise.resolve();
+          },
         },
+        fetchFn,
       },
     );
-    setTimeout(() => backoffController.abort(), 20);
-    let backoffCancelErr: unknown;
-    try {
-      await backoffClient.chat({
-        messages: [{ role: 'user', content: 'hello' }],
-        signal: backoffController.signal,
+    const tracked = trackChatPromise(
+      client.chat({ messages: [{ role: 'user', content: 'hello' }] }),
+    );
+    const caught = await tracked.outcome;
+    expect(fetchCalls).toBe(1);
+    expect(sleepCalls).toBe(0);
+    expect(abortedWhilePending).toBe(true);
+    expectLlmFailure(caught, {
+      category: 'timeout',
+      attempts: 1,
+      attemptRecords: [{ attempt: 1, outcome: 'timeout', usage: 'unknown' }],
+      messagePart: 'timed out after 25ms',
+    });
+  });
+
+  it('cancels an in-flight request after the mock server receives it without retrying', async () => {
+    const requestReceived = Promise.withResolvers<void>();
+    await withIsolatedMockServer(
+      () => {
+        requestReceived.resolve();
+      },
+      async (server, controller) => {
+        expect(server.requests).toHaveLength(0);
+        let fetchCalls = 0;
+        const fetchFn: typeof fetch = (input, init) => {
+          fetchCalls += 1;
+          return fetch(input, init);
+        };
+        const client = new OpenAiCompatibleClient(
+          makeProvider({ baseUrl: server.baseUrl }),
+          'gpt-4o-mini',
+          {
+            timeoutMs: 5000,
+            retry: { maxRetries: 3, baseDelayMs: 5000 },
+            fetchFn,
+          },
+        );
+        const tracked = trackChatPromise(
+          client.chat({
+            messages: [{ role: 'user', content: 'hello' }],
+            signal: controller.signal,
+          }),
+        );
+
+        await requestReceived.promise;
+        expect(server.requests).toHaveLength(1);
+        expect(fetchCalls).toBe(1);
+        expect(tracked.settled()).toBe(false);
+        controller.abort();
+        const caught = await tracked.outcome;
+        expectLlmFailure(caught, {
+          category: 'cancelled',
+          attempts: 1,
+          attemptRecords: [{ attempt: 1, outcome: 'cancelled', usage: 'unknown' }],
+          messagePart: 'cancelled by caller',
+        });
+        await flushCheckPhase();
+        expect(server.requests).toHaveLength(1);
+        expect(fetchCalls).toBe(1);
+      },
+    );
+  });
+
+  it('cancels during retry backoff after a 429 response without dispatching a retry', async () => {
+    await withIsolatedMockServer(rateLimitHandler, async (server, controller) => {
+      expect(server.requests).toHaveLength(0);
+      const backoffStarted = Promise.withResolvers<{
+        readonly delayMs: number;
+        readonly signal: AbortSignal | undefined;
+      }>();
+      let fetchCalls = 0;
+      let sleepCalls = 0;
+      let retryHookCalls = 0;
+      const fetchFn: typeof fetch = (input, init) => {
+        fetchCalls += 1;
+        return fetch(input, init);
+      };
+      const client = new OpenAiCompatibleClient(
+        makeProvider({ baseUrl: server.baseUrl }),
+        'gpt-4o-mini',
+        {
+          timeoutMs: 5000,
+          retry: {
+            maxRetries: 3,
+            baseDelayMs: 5000,
+            maxDelayMs: 10_000,
+            random: () => 0.5,
+            sleep: (ms, signal) => {
+              sleepCalls += 1;
+              backoffStarted.resolve({ delayMs: ms, signal });
+              const pending = Promise.withResolvers<void>();
+              if (signal === undefined) {
+                pending.reject(new Error('missing abort signal'));
+                return pending.promise;
+              }
+              if (signal.aborted) {
+                pending.reject(new Error('aborted'));
+                return pending.promise;
+              }
+              signal.addEventListener('abort', () => pending.reject(new Error('aborted')), {
+                once: true,
+              });
+              return pending.promise;
+            },
+          },
+          fetchFn,
+        },
+      );
+      const tracked = trackChatPromise(
+        client.chat({
+          messages: [{ role: 'user', content: 'hello' }],
+          signal: controller.signal,
+          onBeforeRetryAttempt: () => {
+            retryHookCalls += 1;
+          },
+        }),
+      );
+
+      const backoff = await backoffStarted.promise;
+      expect(server.requests).toHaveLength(1);
+      expect(fetchCalls).toBe(1);
+      expect(sleepCalls).toBe(1);
+      expect(backoff.delayMs).toBe(3750);
+      expect(backoff.signal).toBe(controller.signal);
+      expect(tracked.settled()).toBe(false);
+      expect(retryHookCalls).toBe(0);
+      controller.abort();
+      const caught = await tracked.outcome;
+      expectLlmFailure(caught, {
+        category: 'cancelled',
+        attempts: 1,
+        attemptRecords: [{ attempt: 1, outcome: 'failed', statusCode: 429, usage: 'unknown' }],
+        messagePart: 'cancelled during retry backoff',
       });
-    } catch (err: unknown) {
-      backoffCancelErr = err;
-    }
-    expect(backoffCancelErr).toBeInstanceOf(LlmError);
-    expect((backoffCancelErr as LlmError).category).toBe('cancelled');
-    expect(retryServer.requests).toHaveLength(1);
+      expect(retryHookCalls).toBe(0);
+      expect(sleepCalls).toBe(1);
+      await flushCheckPhase();
+      expect(server.requests).toHaveLength(1);
+      expect(fetchCalls).toBe(1);
+    });
+  });
+
+  it('cancels after a 429 response using default retry backoff without retrying', async () => {
+    await withIsolatedMockServer(rateLimitHandler, async (server, controller) => {
+      expect(server.requests).toHaveLength(0);
+      let fetchCalls = 0;
+      let retryHookCalls = 0;
+      const fetchFn: typeof fetch = async (input, init) => {
+        fetchCalls += 1;
+        const response = await fetch(input, init);
+        const bodyText = await response.text();
+        const wrappedResponse = new Response(bodyText, {
+          status: response.status,
+          statusText: response.statusText,
+          headers: response.headers,
+        });
+        setImmediate(() => {
+          controller.abort();
+        });
+        return wrappedResponse;
+      };
+      const client = new OpenAiCompatibleClient(
+        makeProvider({ baseUrl: server.baseUrl }),
+        'gpt-4o-mini',
+        {
+          timeoutMs: 5000,
+          retry: { maxRetries: 3, baseDelayMs: 5000 },
+          fetchFn,
+        },
+      );
+      const caught = await trackChatPromise(
+        client.chat({
+          messages: [{ role: 'user', content: 'hello' }],
+          signal: controller.signal,
+          onBeforeRetryAttempt: () => {
+            retryHookCalls += 1;
+          },
+        }),
+      ).outcome;
+
+      expect(fetchCalls).toBe(1);
+      expect(server.requests).toHaveLength(1);
+      expectLlmFailure(caught, {
+        category: 'cancelled',
+        attempts: 1,
+        attemptRecords: [{ attempt: 1, outcome: 'failed', statusCode: 429, usage: 'unknown' }],
+        messagePart: 'cancelled during retry backoff',
+      });
+      expect(retryHookCalls).toBe(0);
+      await flushCheckPhase();
+      expect(server.requests).toHaveLength(1);
+      expect(fetchCalls).toBe(1);
+    });
   });
 
   it('creates clients by configured slot (chat, vision, gate)', () => {

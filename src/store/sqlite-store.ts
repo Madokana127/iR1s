@@ -30,11 +30,14 @@ import {
   type EnrichStickerMetadataInput,
   type ExtensionApprovalRecord,
   type ForgetMemberMemoryResult,
+  type GetGroupSessionGenerationParams,
   type GetGroupStateParams,
   type GetGroupSummaryParams,
   type GetMediaAppearanceStatsOptions,
+  type GetMessageInSessionParams,
   type GetMessageMediaParams,
   type GetMessageParams,
+  type GroupSessionGenerationRecord,
   type GroupStateActivityOverride,
   type GroupStateRecord,
   type GroupStateSendabilityStatus,
@@ -54,12 +57,15 @@ import {
   type MessageWithId,
   type RecallMessageParams,
   type RecallMessageResult,
+  type RecentMessagesInSessionParams,
   type ReconcileStaleBudgetParams,
   type ReconcileStaleBudgetResult,
   type RecordExtensionApprovalParams,
   type RefundDailySendSlotParams,
   type ReserveBudgetParams,
   type ReserveBudgetResult,
+  type ResetGroupSessionParams,
+  type ResetGroupSessionResult,
   type SearchTextOptions,
   type SettleBudgetParams,
   type StickerLibraryStats,
@@ -216,6 +222,38 @@ function requireNumber(row: Record<string, SQLOutputValue>, field: string): numb
   throw new Error(`Expected numeric column "${field}", got ${typeof value}`);
 }
 
+function normalizeStoredPersonaVersion(
+  isSelf: boolean,
+  personaVersion: string | undefined,
+): string | null {
+  if (!isSelf || personaVersion === undefined) {
+    return null;
+  }
+  const trimmed = personaVersion.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeExplicitSelfGeneration(
+  isSelf: boolean,
+  sessionGeneration: number | undefined,
+): number | null {
+  if (!isSelf || sessionGeneration === undefined) {
+    return null;
+  }
+  return requireSafeNonNegativeInteger(sessionGeneration, 'sessionGeneration');
+}
+
+function normalizeOptionalResetMessageId(resetMessageId: string | undefined): string | null {
+  if (resetMessageId === undefined) {
+    return null;
+  }
+  const trimmed = resetMessageId.trim();
+  if (trimmed.length === 0) {
+    throw new RangeError('resetMessageId must be a non-empty string');
+  }
+  return trimmed;
+}
+
 function rowToChatMessage(row: Record<string, SQLOutputValue>): ChatMessage {
   const rawPlatform = requireString(row, 'platform');
   if (!isPlatform(rawPlatform)) {
@@ -239,6 +277,22 @@ function rowToChatMessage(row: Record<string, SQLOutputValue>): ChatMessage {
 
   const replyTo = optionalString(row, 'reply_to');
   const isSelfValue = requireNumber(row, 'is_self');
+  const isSelf = isSelfValue !== 0;
+  const personaVersion = normalizeStoredPersonaVersion(
+    isSelf,
+    optionalString(row, 'persona_version') ?? undefined,
+  );
+  const sessionGenerationRaw = row['session_generation'];
+  const sessionGeneration =
+    typeof sessionGenerationRaw === 'number' &&
+    Number.isSafeInteger(sessionGenerationRaw) &&
+    sessionGenerationRaw >= 0
+      ? sessionGenerationRaw
+      : typeof sessionGenerationRaw === 'bigint' &&
+          sessionGenerationRaw >= 0n &&
+          sessionGenerationRaw <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(sessionGenerationRaw)
+        : 0;
   const revision = requireNumber(row, 'revision');
   const recalledValue = requireNumber(row, 'recalled');
   const recalled = recalledValue !== 0;
@@ -259,7 +313,9 @@ function rowToChatMessage(row: Record<string, SQLOutputValue>): ChatMessage {
     timestamp: requireNumber(row, 'timestamp'),
     segments: deserializeSegments(requireString(row, 'segments_json')),
     ...(replyTo !== null ? { replyToMessageId: replyTo } : {}),
-    isSelf: isSelfValue !== 0,
+    isSelf,
+    ...(personaVersion !== null ? { personaVersion } : {}),
+    ...(sessionGeneration > 0 ? { sessionGeneration } : {}),
     ...(revision > 1 || recalled ? { revision } : {}),
     ...(recalled ? { recalled: true } : {}),
     ...(recalled && recalledAt !== undefined ? { recalledAt } : {}),
@@ -609,11 +665,24 @@ export class SqliteStore implements Store {
         if (!Number.isSafeInteger(revision) || revision < 1) {
           throw new RangeError(`message.revision must be a safe integer >= 1, got: ${revision}`);
         }
+        const personaVersion = normalizeStoredPersonaVersion(
+          message.isSelf,
+          message.personaVersion,
+        );
+        const currentGeneration = this.readCurrentGroupGeneration(
+          message.platform,
+          message.groupId,
+        );
+        const explicitSelfGeneration = normalizeExplicitSelfGeneration(
+          message.isSelf,
+          message.sessionGeneration,
+        );
+        const targetSessionGeneration = explicitSelfGeneration ?? currentGeneration;
 
         const existing = this.db
           .prepare(
             `
-            SELECT revision, recalled, has_created
+            SELECT revision, recalled, has_created, is_self, persona_version, session_generation
             FROM messages
             WHERE platform = ? AND group_id = ? AND message_id = ?
           `,
@@ -637,12 +706,14 @@ export class SqliteStore implements Store {
                 text_plain,
                 reply_to,
                 is_self,
+                persona_version,
+                session_generation,
                 revision,
                 recalled,
                 recalled_at,
                 recalled_by,
                 has_created
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
             `,
             )
             .run(
@@ -658,6 +729,8 @@ export class SqliteStore implements Store {
               textPlain,
               replyTo,
               message.isSelf ? 1 : 0,
+              personaVersion,
+              targetSessionGeneration,
               revision,
               recalled ? 1 : 0,
               recalled ? (message.recalledAt ?? message.timestamp) : null,
@@ -670,6 +743,25 @@ export class SqliteStore implements Store {
         const existingRevision = requireNumber(existing, 'revision');
         const existingRecalled = requireNumber(existing, 'recalled') !== 0;
         const existingHasCreated = requireNumber(existing, 'has_created') !== 0;
+        const existingIsSelf = requireNumber(existing, 'is_self') !== 0;
+        const existingPersonaVersion = normalizeStoredPersonaVersion(
+          existingIsSelf,
+          optionalString(existing, 'persona_version') ?? undefined,
+        );
+        const existingSessionGeneration = requireSafeNonNegativeInteger(
+          requireNumber(existing, 'session_generation'),
+          'session_generation',
+        );
+        const mergedPlaceholderGeneration =
+          explicitSelfGeneration !== null
+            ? Math.min(existingSessionGeneration, explicitSelfGeneration)
+            : existingSessionGeneration;
+        const loweredExistingSelfGeneration =
+          existingIsSelf &&
+          explicitSelfGeneration !== null &&
+          explicitSelfGeneration < existingSessionGeneration
+            ? explicitSelfGeneration
+            : existingSessionGeneration;
 
         if (existingRecalled) {
           if (!existingHasCreated) {
@@ -685,6 +777,8 @@ export class SqliteStore implements Store {
                   sender_is_bot = ?,
                   timestamp = ?,
                   is_self = ?,
+                  persona_version = ?,
+                  session_generation = ?,
                   revision = ?,
                   has_created = 1
                 WHERE platform = ? AND group_id = ? AND message_id = ? AND recalled = 1
@@ -697,10 +791,29 @@ export class SqliteStore implements Store {
                 normalizedSender.isBot === true ? 1 : 0,
                 message.timestamp,
                 message.isSelf ? 1 : 0,
+                personaVersion,
+                mergedPlaceholderGeneration,
                 mergedRevision,
                 message.platform,
                 message.groupId,
                 message.messageId,
+              );
+          } else if (loweredExistingSelfGeneration < existingSessionGeneration) {
+            this.db
+              .prepare(
+                `
+                UPDATE messages
+                SET session_generation = ?
+                WHERE platform = ? AND group_id = ? AND message_id = ?
+                  AND is_self = 1 AND session_generation > ?
+              `,
+              )
+              .run(
+                loweredExistingSelfGeneration,
+                message.platform,
+                message.groupId,
+                message.messageId,
+                loweredExistingSelfGeneration,
               );
           }
           return { inserted: false, status: 'duplicate' };
@@ -708,6 +821,9 @@ export class SqliteStore implements Store {
 
         if (recalled) {
           const nextRevision = Math.max(existingRevision, revision);
+          const recalledSessionGeneration = !existingHasCreated
+            ? mergedPlaceholderGeneration
+            : loweredExistingSelfGeneration;
           this.db
             .prepare(
               `
@@ -716,6 +832,7 @@ export class SqliteStore implements Store {
                 segments_json = '[]',
                 text_plain = '',
                 reply_to = NULL,
+                session_generation = ?,
                 recalled = 1,
                 recalled_at = ?,
                 recalled_by = ?,
@@ -725,6 +842,7 @@ export class SqliteStore implements Store {
             `,
             )
             .run(
+              recalledSessionGeneration,
               message.recalledAt ?? message.timestamp,
               message.recalledBy ?? null,
               nextRevision,
@@ -751,6 +869,8 @@ export class SqliteStore implements Store {
                   text_plain = ?,
                   reply_to = ?,
                   is_self = ?,
+                  persona_version = ?,
+                  session_generation = ?,
                   revision = ?,
                   has_created = 1
                 WHERE platform = ? AND group_id = ? AND message_id = ? AND recalled = 0
@@ -766,6 +886,8 @@ export class SqliteStore implements Store {
                 textPlain,
                 replyTo,
                 message.isSelf ? 1 : 0,
+                personaVersion,
+                mergedPlaceholderGeneration,
                 revision,
                 message.platform,
                 message.groupId,
@@ -783,6 +905,8 @@ export class SqliteStore implements Store {
                   sender_is_bot = ?,
                   timestamp = ?,
                   is_self = ?,
+                  persona_version = ?,
+                  session_generation = ?,
                   has_created = 1
                 WHERE platform = ? AND group_id = ? AND message_id = ? AND recalled = 0
               `,
@@ -794,6 +918,8 @@ export class SqliteStore implements Store {
                 normalizedSender.isBot === true ? 1 : 0,
                 message.timestamp,
                 message.isSelf ? 1 : 0,
+                personaVersion,
+                mergedPlaceholderGeneration,
                 message.platform,
                 message.groupId,
                 message.messageId,
@@ -803,6 +929,9 @@ export class SqliteStore implements Store {
         }
 
         if (revision > existingRevision) {
+          const mergedPersonaVersion = existingIsSelf
+            ? (existingPersonaVersion ?? personaVersion)
+            : null;
           this.db
             .prepare(
               `
@@ -811,7 +940,9 @@ export class SqliteStore implements Store {
                 segments_json = ?,
                 text_plain = ?,
                 reply_to = ?,
-                revision = ?
+                revision = ?,
+                persona_version = ?,
+                session_generation = ?
               WHERE platform = ? AND group_id = ? AND message_id = ? AND recalled = 0
             `,
             )
@@ -820,11 +951,40 @@ export class SqliteStore implements Store {
               textPlain,
               replyTo,
               revision,
+              mergedPersonaVersion,
+              loweredExistingSelfGeneration,
               message.platform,
               message.groupId,
               message.messageId,
             );
           return { inserted: false, status: 'duplicate', updated: true, revision };
+        }
+
+        const nextDuplicatePersonaVersion =
+          existingIsSelf && existingPersonaVersion === null && personaVersion !== null
+            ? personaVersion
+            : existingPersonaVersion;
+        if (
+          existingIsSelf &&
+          (nextDuplicatePersonaVersion !== existingPersonaVersion ||
+            loweredExistingSelfGeneration < existingSessionGeneration)
+        ) {
+          this.db
+            .prepare(
+              `
+              UPDATE messages
+              SET persona_version = ?, session_generation = ?
+              WHERE platform = ? AND group_id = ? AND message_id = ?
+                AND is_self = 1 AND recalled = 0
+            `,
+            )
+            .run(
+              nextDuplicatePersonaVersion,
+              loweredExistingSelfGeneration,
+              message.platform,
+              message.groupId,
+              message.messageId,
+            );
         }
 
         return { inserted: false, status: 'duplicate' };
@@ -847,6 +1007,10 @@ export class SqliteStore implements Store {
           .get(params.platform, params.groupId, params.messageId);
 
         if (existing === undefined) {
+          const currentGeneration = this.readCurrentGroupGeneration(
+            params.platform,
+            params.groupId,
+          );
           this.db
             .prepare(
               `
@@ -862,12 +1026,13 @@ export class SqliteStore implements Store {
                 text_plain,
                 reply_to,
                 is_self,
+                session_generation,
                 revision,
                 recalled,
                 recalled_at,
                 recalled_by,
                 has_created
-              ) VALUES (?, ?, ?, '', '', NULL, ?, '[]', '', NULL, 0, 2, 1, ?, ?, 0)
+              ) VALUES (?, ?, ?, '', '', NULL, ?, '[]', '', NULL, 0, ?, 2, 1, ?, ?, 0)
             `,
             )
             .run(
@@ -875,6 +1040,7 @@ export class SqliteStore implements Store {
               params.groupId,
               params.messageId,
               recalledAt,
+              currentGeneration,
               recalledAt,
               params.operatorId ?? null,
             );
@@ -942,6 +1108,10 @@ export class SqliteStore implements Store {
           .get(params.platform, params.groupId, params.messageId);
 
         if (existing === undefined) {
+          const currentGeneration = this.readCurrentGroupGeneration(
+            params.platform,
+            params.groupId,
+          );
           this.db
             .prepare(
               `
@@ -957,12 +1127,13 @@ export class SqliteStore implements Store {
                 text_plain,
                 reply_to,
                 is_self,
+                session_generation,
                 revision,
                 recalled,
                 recalled_at,
                 recalled_by,
                 has_created
-              ) VALUES (?, ?, ?, '', '', NULL, ?, ?, ?, ?, 0, ?, 0, NULL, NULL, 0)
+              ) VALUES (?, ?, ?, '', '', NULL, ?, ?, ?, ?, 0, ?, ?, 0, NULL, NULL, 0)
             `,
             )
             .run(
@@ -973,6 +1144,7 @@ export class SqliteStore implements Store {
               segmentsJson,
               textPlain,
               replyTo,
+              currentGeneration,
               params.revision,
             );
           return { status: 'updated', updated: true, revision: params.revision };
@@ -1031,7 +1203,7 @@ export class SqliteStore implements Store {
                 `
                 SELECT
                   platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
-                  timestamp, segments_json, reply_to, is_self,
+                  timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
                   revision, recalled, recalled_at, recalled_by
                 FROM messages
                 WHERE group_id = ? AND platform = ?
@@ -1045,7 +1217,7 @@ export class SqliteStore implements Store {
                 `
                 SELECT
                   platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
-                  timestamp, segments_json, reply_to, is_self,
+                  timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
                   revision, recalled, recalled_at, recalled_by
                 FROM messages
                 WHERE group_id = ?
@@ -1067,7 +1239,7 @@ export class SqliteStore implements Store {
           `
           SELECT
             platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
-            timestamp, segments_json, reply_to, is_self,
+            timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
             revision, recalled, recalled_at, recalled_by
           FROM messages
           WHERE platform = ? AND group_id = ? AND message_id = ?
@@ -1075,6 +1247,60 @@ export class SqliteStore implements Store {
         )
         .get(params.platform, params.groupId, params.messageId);
 
+      return row !== undefined ? rowToChatMessage(row) : null;
+    });
+  }
+
+  recentMessagesInSession(params: RecentMessagesInSessionParams): Promise<ChatMessage[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      if (!Number.isInteger(params.limit) || params.limit < 0) {
+        throw new RangeError(`limit must be a non-negative integer, got: ${params.limit}`);
+      }
+      const targetGeneration =
+        params.sessionGeneration !== undefined
+          ? requireSafeNonNegativeInteger(params.sessionGeneration, 'sessionGeneration')
+          : this.readCurrentGroupGeneration(params.platform, params.groupId);
+      if (params.limit === 0) {
+        return [];
+      }
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
+            timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
+            revision, recalled, recalled_at, recalled_by
+          FROM messages
+          WHERE platform = ? AND group_id = ? AND session_generation = ?
+          ORDER BY timestamp DESC, id DESC
+          LIMIT ?
+        `,
+        )
+        .all(params.platform, params.groupId, targetGeneration, params.limit);
+      return rows.map((row) => rowToChatMessage(row)).reverse();
+    });
+  }
+
+  getMessageInSession(params: GetMessageInSessionParams): Promise<ChatMessage | null> {
+    return asPromise(() => {
+      this.assertOpen();
+      const targetGeneration =
+        params.sessionGeneration !== undefined
+          ? requireSafeNonNegativeInteger(params.sessionGeneration, 'sessionGeneration')
+          : this.readCurrentGroupGeneration(params.platform, params.groupId);
+      const row = this.db
+        .prepare(
+          `
+          SELECT
+            platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
+            timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
+            revision, recalled, recalled_at, recalled_by
+          FROM messages
+          WHERE platform = ? AND group_id = ? AND message_id = ? AND session_generation = ?
+        `,
+        )
+        .get(params.platform, params.groupId, params.messageId, targetGeneration);
       return row !== undefined ? rowToChatMessage(row) : null;
     });
   }
@@ -1138,7 +1364,7 @@ export class SqliteStore implements Store {
       const sql = `
         SELECT
           m.platform, m.group_id, m.message_id, m.sender_id, m.sender_name, m.sender_card, m.sender_is_bot,
-          m.timestamp, m.segments_json, m.reply_to, m.is_self,
+          m.timestamp, m.segments_json, m.reply_to, m.is_self, m.persona_version, m.session_generation,
           m.revision, m.recalled, m.recalled_at, m.recalled_by
         ${fromClause}
         WHERE ${whereClauses.join(' AND ')}
@@ -2231,6 +2457,148 @@ export class SqliteStore implements Store {
     );
   }
 
+  getGroupSessionGeneration(
+    params: GetGroupSessionGenerationParams,
+  ): Promise<GroupSessionGenerationRecord> {
+    return asPromise(() => {
+      this.assertOpen();
+      const row = this.db
+        .prepare(
+          `
+          SELECT platform, group_id, generation, last_reset_message_id, updated_at
+          FROM group_session_generations
+          WHERE platform = ? AND group_id = ?
+        `,
+        )
+        .get(params.platform, params.groupId);
+      if (row === undefined) {
+        return {
+          platform: params.platform,
+          groupId: params.groupId,
+          generation: 0,
+          lastResetMessageId: null,
+          updatedAt: null,
+        };
+      }
+      const rawPlatform = requireString(row, 'platform');
+      if (!isPlatform(rawPlatform)) {
+        throw new Error(`Invalid platform in group_session_generations: ${rawPlatform}`);
+      }
+      return {
+        platform: rawPlatform,
+        groupId: requireString(row, 'group_id'),
+        generation: requireSafeNonNegativeInteger(requireNumber(row, 'generation'), 'generation'),
+        lastResetMessageId: optionalString(row, 'last_reset_message_id'),
+        updatedAt: requireSafeNonNegativeInteger(requireNumber(row, 'updated_at'), 'updated_at'),
+      };
+    });
+  }
+
+  resetGroupSession(params: ResetGroupSessionParams): Promise<ResetGroupSessionResult> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const normalizedResetMessageId = normalizeOptionalResetMessageId(params.resetMessageId);
+        const updatedAt = requireSafeNonNegativeInteger(
+          params.updatedAt ?? Date.now(),
+          'updatedAt',
+        );
+        const existing = this.db
+          .prepare(
+            `
+            SELECT generation, last_reset_message_id, updated_at
+            FROM group_session_generations
+            WHERE platform = ? AND group_id = ?
+          `,
+          )
+          .get(params.platform, params.groupId);
+        const previousGeneration =
+          existing !== undefined
+            ? requireSafeNonNegativeInteger(requireNumber(existing, 'generation'), 'generation')
+            : 0;
+        const currentLastResetMessageId =
+          existing !== undefined ? optionalString(existing, 'last_reset_message_id') : null;
+        const currentUpdatedAt =
+          existing !== undefined
+            ? requireSafeNonNegativeInteger(requireNumber(existing, 'updated_at'), 'updated_at')
+            : updatedAt;
+
+        if (normalizedResetMessageId !== null) {
+          const existingReset = this.db
+            .prepare(
+              `
+              SELECT generation
+              FROM group_session_resets
+              WHERE platform = ? AND group_id = ? AND message_id = ?
+            `,
+            )
+            .get(params.platform, params.groupId, normalizedResetMessageId);
+          if (
+            existingReset !== undefined ||
+            currentLastResetMessageId === normalizedResetMessageId
+          ) {
+            return {
+              platform: params.platform,
+              groupId: params.groupId,
+              previousGeneration,
+              generation: previousGeneration,
+              advanced: false,
+              lastResetMessageId: currentLastResetMessageId,
+              updatedAt: currentUpdatedAt,
+            };
+          }
+        }
+
+        const nextGeneration = previousGeneration + 1;
+        if (!Number.isSafeInteger(nextGeneration)) {
+          throw new RangeError('group session generation overflow');
+        }
+        const nextLastResetMessageId = normalizedResetMessageId ?? currentLastResetMessageId;
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO group_session_generations (
+              platform, group_id, generation, last_reset_message_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(platform, group_id) DO UPDATE SET
+              generation = excluded.generation,
+              last_reset_message_id = excluded.last_reset_message_id,
+              updated_at = excluded.updated_at
+          `,
+          )
+          .run(params.platform, params.groupId, nextGeneration, nextLastResetMessageId, updatedAt);
+
+        if (normalizedResetMessageId !== null) {
+          this.db
+            .prepare(
+              `
+              INSERT INTO group_session_resets (
+                platform, group_id, message_id, generation, created_at
+              ) VALUES (?, ?, ?, ?, ?)
+            `,
+            )
+            .run(
+              params.platform,
+              params.groupId,
+              normalizedResetMessageId,
+              nextGeneration,
+              updatedAt,
+            );
+        }
+
+        return {
+          platform: params.platform,
+          groupId: params.groupId,
+          previousGeneration,
+          generation: nextGeneration,
+          advanced: true,
+          lastResetMessageId: nextLastResetMessageId,
+          updatedAt,
+        };
+      }),
+    );
+  }
+
   getDailySendCount(dayKey: string): Promise<number> {
     return asPromise(() => {
       this.assertOpen();
@@ -2843,7 +3211,7 @@ export class SqliteStore implements Store {
           `
           SELECT
             id, platform, group_id, message_id, sender_id, sender_name, sender_card, sender_is_bot,
-            timestamp, segments_json, reply_to, is_self,
+            timestamp, segments_json, reply_to, is_self, persona_version, session_generation,
             revision, recalled, recalled_at, recalled_by
           FROM messages
           WHERE platform = ? AND group_id = ? AND id > ?
@@ -2884,6 +3252,22 @@ export class SqliteStore implements Store {
     if (this.closed) {
       throw new Error('SqliteStore is already closed');
     }
+  }
+
+  private readCurrentGroupGeneration(platform: Platform, groupId: string): number {
+    const row = this.db
+      .prepare(
+        `
+        SELECT generation
+        FROM group_session_generations
+        WHERE platform = ? AND group_id = ?
+      `,
+      )
+      .get(platform, groupId);
+    if (row === undefined) {
+      return 0;
+    }
+    return requireSafeNonNegativeInteger(requireNumber(row, 'generation'), 'generation');
   }
 
   private withWriteTransaction<T>(fn: () => T): T {

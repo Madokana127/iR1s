@@ -92,7 +92,7 @@ export interface RunCommandOptions {
 }
 
 const KNOWN_STARTUP_ERROR_HINT_PATTERN =
-  /(?:请检查\s*(?:AppID|AppSecret|网络|配置|权限)|getAppAccessToken|数据目录|dataDir|groups\.allowlist|qqbot\.appId|qqbot\.enabled|secretEnv|secretFile|AppSecret)/;
+  /(?:请检查\s*(?:AppID|AppSecret|网络|配置|权限)|getAppAccessToken|数据目录|dataDir|groups\.allowlist|qqbot\.appId|qqbot\.enabled|qqbot\.allowAllGroups|secretEnv|secretFile|AppSecret)/;
 
 function formatRunErrorForLog(
   error: unknown,
@@ -188,7 +188,8 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
     return 1;
   }
 
-  if (config.groups.allowlist.length === 0) {
+  const qqbotAllowAllGroups = effectiveAdapterKind === 'qqbot' && config.qqbot.allowAllGroups;
+  if (config.groups.allowlist.length === 0 && !qqbotAllowAllGroups) {
     if (effectiveAdapterKind === 'qqbot') {
       errorOut(
         [
@@ -268,7 +269,9 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
   } else if (options.adapter === undefined && effectiveAdapterKind === 'qqbot') {
     if (options.groupId !== undefined) {
       errorOut(
-        '[run] --group 参数仅适用于 sim 适配器；qqbot 适配器请通过 groups.allowlist 配置允许的 group_openid',
+        qqbotAllowAllGroups
+          ? '[run] --group 参数仅适用于 sim 适配器；qqbot 已开启 allowAllGroups=true，将动态接纳网关已见有效群'
+          : '[run] --group 参数仅适用于 sim 适配器；qqbot 适配器请通过 groups.allowlist 配置允许的 group_openid',
       );
       return 1;
     }
@@ -416,17 +419,23 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
       return stopFailed ? 1 : 0;
     }
 
-    const allowlistSummary =
-      runtime.allowedGroups.length > 0
-        ? runtime.allowedGroups
-            .map((id) => redactGroupIdForLog(runtime.adapter.platform, id, effectiveShowContent))
+    const activeGroups = runtime.getAllowedGroups();
+    const allowlistSummary = qqbotAllowAllGroups
+      ? '全群动态接入(allowAllGroups=true, 仅网关已见有效群)'
+      : activeGroups.length > 0
+        ? activeGroups
+            .map((groupEntry) =>
+              redactGroupIdForLog(runtime.adapter.platform, groupEntry, effectiveShowContent),
+            )
             .join(', ')
         : '(空)';
     const botSuffix = loadedBotDir !== null ? ` | bot目录=${loadedBotDir}` : '';
     const groupPart =
       runtime.adapter.platform === 'sim'
         ? ` | 群=${groupId}`
-        : ` | 白名单群数=${runtime.allowedGroups.length}`;
+        : qqbotAllowAllGroups
+          ? ' | 群范围=全群动态接入(allowAllGroups=true)'
+          : ` | 白名单群数=${activeGroups.length}`;
     info(
       `[run] 正在启动运行时 | 适配器=${runtime.adapter.platform}${groupPart}${runtime.adapter.platform === 'qqbot' ? ` | appId=${config.qqbot.appId}` : ''}...`,
     );
@@ -458,7 +467,9 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
           `[run][qqbot] ⚠️  【警告：可发送模式已开启】allowSend=true | sendMode=${config.qqbot.sendMode} | maxPassiveRepliesPerMsg=${config.qqbot.maxPassiveRepliesPerMsg}`,
         );
         info(
-          '[run][qqbot] 将向白名单群发送消息；请确认首次真实验证发送已逐项同意，且已完成模型备案与内容过滤合规要求！',
+          qqbotAllowAllGroups
+            ? '[run][qqbot] 将向网关已见且有效的群发送消息（qqbot.allowAllGroups=true）；请确认首次真实验证发送已逐项同意，且已完成模型备案与内容过滤合规要求！'
+            : '[run][qqbot] 将向白名单群发送消息；请确认首次真实验证发送已逐项同意，且已完成模型备案与内容过滤合规要求！',
         );
         info('================================================================');
       } else {
@@ -467,9 +478,14 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
         );
       }
       info(
-        `[run][qqbot] 参数摘要 | appId=${config.qqbot.appId} | AppSecret来源=${secretSourceLabel} | 白名单(group_openid)=[${allowlistSummary}] | 订阅intents=${intentsSummary} | readAllMessages=${config.qqbot.readAllMessages} | sandbox=${config.qqbot.sandbox}`,
+        qqbotAllowAllGroups
+          ? `[run][qqbot] 参数摘要 | appId=${config.qqbot.appId} | AppSecret来源=${secretSourceLabel} | 群接入=全群动态接入(allowAllGroups=true) | 订阅intents=${intentsSummary} | readAllMessages=${config.qqbot.readAllMessages} | sandbox=${config.qqbot.sandbox}`
+          : `[run][qqbot] 参数摘要 | appId=${config.qqbot.appId} | AppSecret来源=${secretSourceLabel} | 白名单(group_openid)=[${allowlistSummary}] | 订阅intents=${intentsSummary} | readAllMessages=${config.qqbot.readAllMessages} | sandbox=${config.qqbot.sandbox}`,
       );
-      if (runtime.allowedGroups.some((id) => /^\d{5,15}$/.test(id))) {
+      if (
+        !qqbotAllowAllGroups &&
+        activeGroups.some((groupEntry) => /^\d{5,15}$/.test(groupEntry))
+      ) {
         info(
           `[run][qqbot] ⚠️  警告: groups.allowlist 含纯数字 ID，疑似数字 QQ 群号；官方 QQ Bot 白名单必须填写 group_openid（可用 ${APP_SLUG} qqbot-probe --app-id ${config.qqbot.appId || '<AppID>'} --secret-file <密钥文件> --list-groups 获取）`,
         );
@@ -479,7 +495,9 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
       ? ` | verbose=开启(${showContent ? '含完整正文/openid ⚠️' : '已脱敏'})`
       : '';
     info(
-      `[run] 已启动运行时 | 适配器=${runtime.adapter.platform}${groupPart} | 当前生效白名单: ${allowlistSummary} | 人设=${runtime.persona.name} | 模型=${runtime.llmClient.model}${botSuffix} | 配置=${loadedConfigPath ?? '传入/环境变量'}${verboseSummary}`,
+      qqbotAllowAllGroups
+        ? `[run] 已启动运行时 | 适配器=${runtime.adapter.platform}${groupPart} | 群策略: ${allowlistSummary} | 人设=${runtime.persona.name} | 模型=${runtime.llmClient.model}${botSuffix} | 配置=${loadedConfigPath ?? '传入/环境变量'}${verboseSummary}`
+        : `[run] 已启动运行时 | 适配器=${runtime.adapter.platform}${groupPart} | 当前生效白名单: ${allowlistSummary} | 人设=${runtime.persona.name} | 模型=${runtime.llmClient.model}${botSuffix} | 配置=${loadedConfigPath ?? '传入/环境变量'}${verboseSummary}`,
     );
 
     if (!stopped) {

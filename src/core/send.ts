@@ -112,6 +112,18 @@ export interface SendPlanInput {
    * adapter send so invalidated/recalled plans never dispatch stale segments.
    */
   readonly validatePlan?: (context?: { readonly idempotencyKey?: string }) => boolean;
+  /**
+   * Optional async pre-dispatch hook invoked right before reserving send quota and calling
+   * `adapter.sendGroupMessage` so M7-3 can evaluate same-topic messages arriving while queued.
+   */
+  readonly beforeDispatchCheck?: (context?: {
+    readonly idempotencyKey?: string;
+  }) => Promise<boolean>;
+  /**
+   * Optional synchronous dirty check evaluated after async daily-slot reservation to detect
+   * messages that arrived during quota reservation and trigger a fresh `beforeDispatchCheck`.
+   */
+  readonly needsPreDispatchRecheck?: () => boolean;
   /** Callback invoked if an abandoned/timed-out adapter send eventually settles later. */
   readonly onLateSegmentSettlement?: (settlement: LateSegmentSettlement) => void;
 }
@@ -438,6 +450,10 @@ interface ActivePlanEntry {
   readonly abandonController: AbortController;
   readonly passiveToken?: string;
   readonly validatePlan?: (context?: { readonly idempotencyKey?: string }) => boolean;
+  readonly beforeDispatchCheck?: (context?: {
+    readonly idempotencyKey?: string;
+  }) => Promise<boolean>;
+  readonly needsPreDispatchRecheck?: () => boolean;
   abortMode: 'none' | 'cancelled' | 'discarded_stale';
   abortReason?: string;
   abandoned: boolean;
@@ -564,16 +580,16 @@ export class SendScheduler {
     return this.dailySendLedger;
   }
 
-  countSegmentSubMessages(message: OutgoingMessage): number {
-    return this.estimateSubMessageCount(message) ?? 1;
+  countSegmentSubMessages(message: OutgoingMessage, groupId?: string): number {
+    return this.estimateSubMessageCount(message, groupId) ?? 1;
   }
 
-  private estimateSubMessageCount(message: OutgoingMessage): number | undefined {
+  private estimateSubMessageCount(message: OutgoingMessage, groupId?: string): number | undefined {
     if (this.adapter.countOutboundSubMessages === undefined) {
       return undefined;
     }
     try {
-      const raw = this.adapter.countOutboundSubMessages(message);
+      const raw = this.adapter.countOutboundSubMessages(message, groupId);
       return normalizeSlotCount(raw, 0);
     } catch {
       return 0;
@@ -639,6 +655,12 @@ export class SendScheduler {
       abandonController: new AbortController(),
       ...(input.passiveToken !== undefined ? { passiveToken: input.passiveToken } : {}),
       ...(input.validatePlan !== undefined ? { validatePlan: input.validatePlan } : {}),
+      ...(input.beforeDispatchCheck !== undefined
+        ? { beforeDispatchCheck: input.beforeDispatchCheck }
+        : {}),
+      ...(input.needsPreDispatchRecheck !== undefined
+        ? { needsPreDispatchRecheck: input.needsPreDispatchRecheck }
+        : {}),
       abortMode: 'none',
       abandoned: false,
       settled: false,
@@ -1166,9 +1188,85 @@ export class SendScheduler {
       const groupFull = groupBucket.length >= this.config.groupPerMinute;
 
       if (!accountFull && !groupFull) {
+        if (entry.beforeDispatchCheck !== undefined) {
+          let preOk: boolean;
+          try {
+            preOk = await entry.beforeDispatchCheck({ idempotencyKey });
+          } catch {
+            preOk = false;
+          }
+          if (!preOk) {
+            if (entry.abortMode === 'none') {
+              entry.abortMode = 'cancelled';
+              entry.abortReason = entry.abortReason ?? 'pre_send_cancelled';
+            }
+            const skipReason = this.resolveAbortSkipReason(entry);
+            fillRemainingSkipped(segmentIndex, skipReason, nonSettledSegmentDelivered);
+            return {
+              ready: false,
+              result: {
+                planId: entry.planId,
+                groupId: entry.groupId,
+                status: skipReason,
+                sentCount,
+                totalCount,
+                deliveredCount: nonSettledPlanDelivered,
+                segments: outcomes,
+                ...(entry.abortReason !== undefined ? { failureReason: entry.abortReason } : {}),
+              },
+            };
+          }
+          if (!this.isPlanValid(entry, idempotencyKey)) {
+            const skipReason = this.resolveAbortSkipReason(entry);
+            fillRemainingSkipped(segmentIndex, skipReason, nonSettledSegmentDelivered);
+            return {
+              ready: false,
+              result: {
+                planId: entry.planId,
+                groupId: entry.groupId,
+                status: skipReason,
+                sentCount,
+                totalCount,
+                deliveredCount: nonSettledPlanDelivered,
+                segments: outcomes,
+                ...(entry.abortReason !== undefined ? { failureReason: entry.abortReason } : {}),
+              },
+            };
+          }
+          const postCheckNow = this.clock.now();
+          if (postCheckNow >= entry.expiresAtMs) {
+            fillRemainingSkipped(segmentIndex, 'discarded_stale', nonSettledSegmentDelivered);
+            return {
+              ready: false,
+              result: {
+                planId: entry.planId,
+                groupId: entry.groupId,
+                status: hasAnyDelivery ? 'partial' : 'discarded_stale',
+                sentCount,
+                totalCount,
+                deliveredCount: nonSettledPlanDelivered,
+                segments: outcomes,
+                failureReason: 'expired',
+              },
+            };
+          }
+          if (this.pausedUntilMs !== null && postCheckNow < this.pausedUntilMs) {
+            continue;
+          }
+          pruneSlidingWindow(this.accountTimestamps, postCheckNow);
+          pruneSlidingWindow(groupBucket, postCheckNow);
+          if (
+            this.accountTimestamps.length >= accountLimit ||
+            groupBucket.length >= this.config.groupPerMinute
+          ) {
+            continue;
+          }
+        }
+
+        const slotNowMs = this.clock.now();
         // Reserve global daily send slot(s) atomically across concurrent groups BEFORE consuming per-minute slots.
         const dailySlot = await this.dailySendLedger.tryConsumeSlot({
-          nowMs,
+          nowMs: slotNowMs,
           platform: this.adapter.platform,
           groupId: entry.groupId,
           count: slotsToReserve,
@@ -1228,12 +1326,17 @@ export class SendScheduler {
             },
           };
         }
+        if (entry.needsPreDispatchRecheck?.() === true) {
+          await this.dailySendLedger.refundSlot(dailySlot.dayKey, this.clock.now(), slotsToReserve);
+          continue;
+        }
         // Consume quota slot synchronously before yielding to adapter call
-        this.accountTimestamps.push(nowMs);
-        groupBucket.push(nowMs);
+        const dispatchNowMs = this.clock.now();
+        this.accountTimestamps.push(dispatchNowMs);
+        groupBucket.push(dispatchNowMs);
         return {
           ready: true,
-          sendNowMs: nowMs,
+          sendNowMs: dispatchNowMs,
           dailySlotDayKey: dailySlot.dayKey,
           reservedDailySlots: slotsToReserve,
           ...(cred.token !== undefined ? { passiveToken: cred.token } : {}),
@@ -1392,7 +1495,9 @@ export class SendScheduler {
     const firstIdempotencyKey = firstSeg?.message.idempotencyKey ?? `${entry.planId}:0`;
     const firstPassiveToken = firstSeg?.message.passiveToken ?? entry.passiveToken;
     const firstEstimatedCount =
-      firstSeg !== undefined ? this.estimateSubMessageCount(firstSeg.message) : undefined;
+      firstSeg !== undefined
+        ? this.estimateSubMessageCount(firstSeg.message, entry.groupId)
+        : undefined;
     const firstRequiredPassiveUses =
       firstEstimatedCount !== undefined ? Math.max(1, firstEstimatedCount) : 1;
     const initialPolicy = this.readSendPolicy(entry.groupId, {
@@ -1446,7 +1551,7 @@ export class SendScheduler {
         continue;
       }
       const idempotencyKey = planned.message.idempotencyKey ?? `${entry.planId}:${i}`;
-      const estimatedTotal = this.estimateSubMessageCount(planned.message);
+      const estimatedTotal = this.estimateSubMessageCount(planned.message, entry.groupId);
       let confirmedInSegment = 0;
       let retainedUncertainInSegment = 0;
 

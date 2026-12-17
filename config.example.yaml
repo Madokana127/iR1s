@@ -75,7 +75,8 @@ store:
   dataDir: null
 
 groups:
-  # 允许机器人参与的群白名单（默认空列表，表示默认拒绝所有群；run 启动必须至少配置一个群）
+  # 允许机器人参与的群白名单（默认空列表，表示默认拒绝所有群；run 启动通常必须至少配置一个群；
+  # 仅官方 qqbot 在显式配置 qqbot.allowAllGroups: true 时可留空）
   # 注意：adapter 为 qqbot 时必须填写 group_openid（不是数字 QQ 群号），可通过以下命令只读获取：
   #   ir1s qqbot-probe --app-id <AppID> --secret-file <密钥文件> --list-groups
   allowlist: []
@@ -93,7 +94,7 @@ persona:
 behavior:
   # 默认群活跃度档位：quiet（基本只回应点名）| normal（适度闲聊）| lively（较活跃）
   activity: normal
-  # 显式呼唤别名列表（仅作弱信号，需满足词边界；不依赖昵称/群名片）
+  # 显式呼唤别名列表（会自动合并非通用人设名/文件名，以及已核实的平台显示名/群名片，需满足词边界）
   aliases: []
   # 忽略的黑名单用户 ID 列表（填写稳定 userId，不要填昵称）
   blacklistUserIds: []
@@ -124,6 +125,8 @@ behavior:
   maxReplyChars: 200
   # 被点名且 tools 模式首次返回 parse_error 时，是否允许唯一一次重试切到 json 模式（默认关闭）
   retryJsonFallbackOnParseError: false
+  # 非点名主动触发回合首次返回 plain_text_ignored 时，是否允许同协议最多纠正重试 1 次（默认关闭；独立沉默标记如 [SILENT] 不重试）
+  retryProactivePlainText: false
   # 单轮对话总截止时间（毫秒，覆盖模型调用、重试与退避）
   turnTimeoutMs: 45000
   # 停止会话时等待本地排队任务收尾的最长时限（毫秒，超时后强制放弃未完成等待）
@@ -150,8 +153,87 @@ behavior:
   cooldownProbabilityFactor: 0.2
   # 被 @ 或被引用时的最大防抖合并等待时间（毫秒，上限 2000）
   mentionDebounceMs: 800
-  # 命中显式别名弱信号时叠加的概率增量（0~1）
-  weakAliasBoost: 0.15
+  # 命中别名弱信号时叠加的概率增量（0~1）
+  weakAliasBoost: 0.4
+  # 窗口结束时仍无人回答的普通人类问题叠加的概率增量（0~1，quiet 档不加成）
+  unansweredQuestionBoost: 0.3
+  # 接话场景按模型意图做二次保留采样（缺失/未知意图默认按 agreement 档留存；普通非接话、点名/别名/未答问题豁免）
+  postResponseIntentRetention:
+    correction: 1
+    supplement: 0.7
+    agreement: 0.3
+  # M7-4 人格参与（默认关闭；人格兴趣与近期发言占比仅调节可选参与概率，不影响点名/强延续/硬保护/事实判断与模型沉默）
+  personaParticipation:
+    # 是否启用（默认 false；关闭时完全保持既有概率与二次留存独立采样等旧行为）
+    enabled: false
+    # 每命中一个人格兴趣，可选参与概率乘以 (1 + interestBoost * 命中数)，受 maxInterestMultiplier 上限约束
+    interestBoost: 0.5
+    # 兴趣加成倍率上限（1..5，默认 2；设为 1 即不提升）
+    maxInterestMultiplier: 2
+    # 近期群内发言占比统计窗口（毫秒，默认 300000，范围 10000..1800000；占比=机器人近期发言/(机器人+真人)）
+    speechShareWindowMs: 300000
+    # 发言占比超过该阈值后开始线性衰减（0..1，默认 0.35）
+    speechShareThreshold: 0.35
+    # 发言占比达到 100% 时的最低概率衰减系数（0..1，默认 0.2）
+    minSpeechShareFactor: 0.2
+  # M7-1 对话延续与未答问题归属（默认关闭；保留原有默认行为，按平台和群隔离且有界过期）
+  conversationContinuation:
+    # 是否启用短期对话延续与未答问题显式归属（默认 false）
+    enabled: false
+    # 已发出问话与候选项的短期过期时间（毫秒，默认 120000ms，最小 1000，不支持 0）
+    ttlMs: 120000
+    # 每群最多保留的未答机器人问话追踪数（默认 16）
+    maxThreadsPerGroup: 16
+    # 每群最多保留的歧义延续候选项数（默认 16，供后续语义判断）
+    maxCandidatesPerGroup: 16
+    # 全局最多缓存的群状态数量（默认 200，超出按过期/LRU 淘汰）
+    maxGroups: 200
+  # M7-2 语义参与判断（默认关闭；仅对弱延续候选、歧义别名/代词提及或谈论/质疑场景按同群合并窗口判断，优先使用 llm.slots.gate，省略时回退 chat）
+  semanticJudgment:
+    # 是否启用语义参与判断（默认 false；关闭时零额外模型调用）
+    enabled: false
+    # 近期机器人交互观察窗口（毫秒，默认 120000ms，最小 1000）
+    recentBotWindowMs: 120000
+    # 每次送入判断器的最大同群消息条数（默认 12，范围 2..30）
+    maxContextMessages: 12
+    # 每次送入判断器的上下文最大字符数（默认 1800，范围 200..8000）
+    maxContextChars: 1800
+    # 判断器单次最大输出 token（默认 256，范围 64..1024；受槽位 maxOutputTokens 上限约束）
+    maxOutputTokens: 256
+    # 单次判断请求超时时间（毫秒，默认 3000，范围 100..30000；超时后失败结算且不额外发言）
+    timeoutMs: 3000
+    # 每群每分钟最多允许的语义判断调用次数（默认 12，范围 1..120）
+    maxCallsPerMinute: 12
+  # M7-3 动态接话时机与发送前复判（默认关闭；按话题独立防抖合并并保留首次候选硬截止，支持语义 wait、排队/发送前同话题复判及最多 1 次纠错/补充重规划）
+  dynamicTiming:
+    # 是否启用动态接话时机与发送前复判（默认 false；关闭时完全保持既有单窗口与重规划行为）
+    enabled: false
+    # 被点名（@/引用）话题等待时长（毫秒，默认 800，范围 0..2000）
+    directMentionWaitMs: 800
+    # 追问/对话延续话题等待时长（毫秒，默认 1200，范围 0..60000）
+    followUpWaitMs: 1200
+    # 同人连续碎片等待时长（毫秒，默认 2500，范围 0..60000）
+    fragmentWaitMs: 2500
+    # 普通人类提问话题等待时长（毫秒，默认 4000，范围 0..120000）
+    questionWaitMs: 4000
+    # 旁听闲聊话题等待时长（毫秒，默认 6000，范围 0..120000）
+    ambientWaitMs: 6000
+    # 语义判断返回 wait 时的单次等待时长（毫秒，默认 2500，范围 100..60000）
+    semanticWaitMs: 2500
+    # 单话题合并等待硬截止上限（毫秒，自该话题首次候选起算，默认 10000，范围 100..300000，不支持 0）
+    maxTopicCoalesceMs: 10000
+    # 单话题机会最多允许语义 wait 次数（默认 2，范围 0..10）
+    maxSemanticWaitsPerTopic: 2
+    # 是否在生成后、打字与发送调度排队期间复判同话题新消息（默认 true）
+    preSendReevalEnabled: true
+    # 发送前复判在 semanticJudgment 同时开启时是否调用门控模型判别新消息关系与补纠需求（默认 true）
+    preSendUseSemanticJudge: true
+    # 已解答/话题结束/观察状态对同话题尾声附和的冷却去重窗口（毫秒，默认 30000，范围 0..600000）
+    observedTopicCooldownMs: 30000
+    # 单群内存中最多跟踪的活跃/近期话题数量上限（默认 32，范围 1..200）
+    maxTrackedTopicsPerGroup: 32
+    # 全局最多跟踪话题状态的群数量上限（默认 200，范围 1..100000）
+    maxTrackedGroups: 200
   # 短时复读检测的时间窗口（毫秒，0 表示关闭）
   repeatWindowMs: 60000
   # 同一内容在窗口内重复达到该次数后抑制触发（最小 2）
@@ -185,14 +267,32 @@ behavior:
       maxCoalesceMs: 5000
     normal:
       allowNonMention: true
-      baseProbability: 0.07
+      baseProbability: 0.14
       debounceMs: 4500
       maxCoalesceMs: 9000
     lively:
       allowNonMention: true
-      baseProbability: 0.14
+      baseProbability: 0.28
       debounceMs: 6000
       maxCoalesceMs: 12000
+
+# M7-5c 长测旁路影子对照（默认关闭；仅从真实入站事件旁路观察候选 M7 决策）
+# 不发送消息、不调用模型/外部工具、不写持久记忆或主存储，不消耗主策略预算/随机数/时序。
+shadowComparison:
+  # 主开关（默认 false；设为 true 显式启用，改为 false 即一键回退）
+  enabled: false
+  # 最多同时跟踪的群数量（默认 3；超出后新群事件计入过载丢弃，不影响主路径）
+  maxGroups: 3
+  # 每群保留的近期消息查找条数上限（默认 64，范围 8..256）
+  maxTrackedMessagesPerGroup: 64
+  # 每群保留的待对齐机会上限（默认 128，范围 8..512）
+  maxOpportunitiesPerGroup: 128
+  # 每群候选动态窗口/延续线程上限（默认 8，范围 1..32）
+  maxPendingWindowsPerGroup: 8
+  # 每群每分钟最多接收的影子入站事件数（默认 120，范围 1..1000）
+  maxInboundEventsPerMinute: 120
+  # 单次事件最多推进的候选窗口结算步数（默认 8，范围 1..32）
+  maxFlushStepsPerEvent: 8
 
 budget:
   # 全局每日 token 总上限（所有群与所有尝试共用，默认 5000000）
@@ -287,8 +387,11 @@ qqbot:
   intents: 33554432
   # 沙箱环境开关预留（默认 false）
   sandbox: false
-  # 严格只读开关：默认 false（禁止发送任何消息）；需人工显式设为 true 且群在 groups.allowlist 才允许发消息
+  # 严格只读开关：默认 false（禁止发送任何消息）；需人工显式设为 true 且（群在 groups.allowlist 或 qqbot.allowAllGroups: true）才允许发消息
   allowSend: false
+  # 仅官方 qqbot 生效的显式全群动态接入开关：默认 false（关闭）；与非空 groups.allowlist 互斥；
+  # 开启后仅接纳 QQ 网关已见且有效的真实群事件，移除群停止发送，不可向未见或伪造 group_openid 发送
+  allowAllGroups: false
   # 声明测试群是否已由群主开启“接收所有消息”（默认 false）
   readAllMessages: false
   # 发送策略：passive-only（默认，仅被动回复）| free（允许在凭证耗尽时主动发言，需群主开启主动开关）
@@ -450,6 +553,7 @@ tools:
 #   IR1S_QQBOT_INTENTS                   覆盖 qqbot.intents
 #   IR1S_QQBOT_SANDBOX                   覆盖 qqbot.sandbox (true | false)
 #   IR1S_QQBOT_ALLOW_SEND                覆盖 qqbot.allowSend (true | false)
+#   IR1S_QQBOT_ALLOW_ALL_GROUPS          覆盖 qqbot.allowAllGroups (true | false，与非空 groups.allowlist 互斥)
 #   IR1S_QQBOT_READ_ALL_MESSAGES         覆盖 qqbot.readAllMessages (true | false)
 #   IR1S_QQBOT_SEND_MODE                 覆盖 qqbot.sendMode (passive-only | free)
 #   IR1S_QQBOT_MAX_PASSIVE_REPLIES_PER_MSG 覆盖 qqbot.maxPassiveRepliesPerMsg

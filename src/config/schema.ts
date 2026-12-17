@@ -161,14 +161,14 @@ export const DEFAULT_QUIET_TIER = {
 
 export const DEFAULT_NORMAL_TIER = {
   allowNonMention: true,
-  baseProbability: 0.07,
+  baseProbability: 0.14,
   debounceMs: 4500,
   maxCoalesceMs: 9000,
 } as const;
 
 export const DEFAULT_LIVELY_TIER = {
   allowNonMention: true,
-  baseProbability: 0.14,
+  baseProbability: 0.28,
   debounceMs: 6000,
   maxCoalesceMs: 12_000,
 } as const;
@@ -235,11 +235,15 @@ function boundedIntSchema(options: {
   unitHint: string;
 }) {
   const { label, min, max, defaultValue, unitHint } = options;
+  const minMessage =
+    min <= 0
+      ? `${label}必须为 >= ${min} 的整数（${unitHint}，不支持负数）`
+      : `${label}必须为 >= ${min} 的整数（${unitHint}，不支持 0 或负数）`;
   return z
     .number({ error: `${label}必须为有限整数（${unitHint}）` })
     .refine(Number.isFinite, `${label}必须为有限整数（不允许 NaN/Infinity）`)
     .int(`${label}必须为整数（不允许小数）`)
-    .min(min, `${label}必须为 >= ${min} 的整数（${unitHint}，不支持 0 或负数）`)
+    .min(min, minMessage)
     .max(max, `${label}不能超过 ${max}`)
     .default(defaultValue);
 }
@@ -393,6 +397,265 @@ export const SpeakerReplyLoopBreakerSchema = z
   .default({ ...DEFAULT_SPEAKER_REPLY_LOOP_BREAKER });
 export type SpeakerReplyLoopBreakerConfig = z.infer<typeof SpeakerReplyLoopBreakerSchema>;
 
+export const DEFAULT_POST_RESPONSE_INTENT_RETENTION = {
+  correction: 1,
+  supplement: 0.7,
+  agreement: 0.3,
+} as const;
+
+export const PostResponseIntentRetentionSchema = z
+  .strictObject({
+    correction: z.number().min(0).max(1).default(DEFAULT_POST_RESPONSE_INTENT_RETENTION.correction),
+    supplement: z.number().min(0).max(1).default(DEFAULT_POST_RESPONSE_INTENT_RETENTION.supplement),
+    agreement: z.number().min(0).max(1).default(DEFAULT_POST_RESPONSE_INTENT_RETENTION.agreement),
+  })
+  .default({ ...DEFAULT_POST_RESPONSE_INTENT_RETENTION });
+export type PostResponseIntentRetentionConfig = z.infer<typeof PostResponseIntentRetentionSchema>;
+
+export const DEFAULT_PERSONA_PARTICIPATION = {
+  enabled: false,
+  interestBoost: 0.5,
+  maxInterestMultiplier: 2,
+  speechShareWindowMs: 300_000,
+  speechShareThreshold: 0.35,
+  minSpeechShareFactor: 0.2,
+} as const;
+
+export const PersonaParticipationSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_PERSONA_PARTICIPATION.enabled),
+    interestBoost: z.number().min(0).max(2).default(DEFAULT_PERSONA_PARTICIPATION.interestBoost),
+    maxInterestMultiplier: z
+      .number()
+      .min(1)
+      .max(5)
+      .default(DEFAULT_PERSONA_PARTICIPATION.maxInterestMultiplier),
+    speechShareWindowMs: boundedIntSchema({
+      label: 'behavior.personaParticipation.speechShareWindowMs',
+      min: 10_000,
+      max: 1_800_000,
+      defaultValue: DEFAULT_PERSONA_PARTICIPATION.speechShareWindowMs,
+      unitHint: '毫秒',
+    }),
+    speechShareThreshold: z
+      .number()
+      .min(0)
+      .max(1)
+      .default(DEFAULT_PERSONA_PARTICIPATION.speechShareThreshold),
+    minSpeechShareFactor: z
+      .number()
+      .min(0)
+      .max(1)
+      .default(DEFAULT_PERSONA_PARTICIPATION.minSpeechShareFactor),
+  })
+  .default({ ...DEFAULT_PERSONA_PARTICIPATION });
+export type PersonaParticipationConfig = z.infer<typeof PersonaParticipationSchema>;
+
+export const DEFAULT_CONVERSATION_CONTINUATION = {
+  enabled: false,
+  ttlMs: 120_000,
+  maxThreadsPerGroup: 16,
+  maxCandidatesPerGroup: 16,
+  maxGroups: 200,
+} as const;
+
+export const ConversationContinuationSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_CONVERSATION_CONTINUATION.enabled),
+    ttlMs: boundedIntSchema({
+      label: 'behavior.conversationContinuation.ttlMs',
+      min: 1_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_CONVERSATION_CONTINUATION.ttlMs,
+      unitHint: '毫秒',
+    }),
+    maxThreadsPerGroup: boundedIntSchema({
+      label: 'behavior.conversationContinuation.maxThreadsPerGroup',
+      min: 1,
+      max: 200,
+      defaultValue: DEFAULT_CONVERSATION_CONTINUATION.maxThreadsPerGroup,
+      unitHint: '条/群',
+    }),
+    maxCandidatesPerGroup: boundedIntSchema({
+      label: 'behavior.conversationContinuation.maxCandidatesPerGroup',
+      min: 1,
+      max: 200,
+      defaultValue: DEFAULT_CONVERSATION_CONTINUATION.maxCandidatesPerGroup,
+      unitHint: '条/群',
+    }),
+    maxGroups: boundedIntSchema({
+      label: 'behavior.conversationContinuation.maxGroups',
+      min: 1,
+      max: 100_000,
+      defaultValue: DEFAULT_CONVERSATION_CONTINUATION.maxGroups,
+      unitHint: '群',
+    }),
+  })
+  .default({ ...DEFAULT_CONVERSATION_CONTINUATION });
+export type ConversationContinuationConfig = z.infer<typeof ConversationContinuationSchema>;
+
+export const DEFAULT_SEMANTIC_JUDGMENT = {
+  enabled: false,
+  recentBotWindowMs: 120_000,
+  maxContextMessages: 12,
+  maxContextChars: 1_800,
+  maxOutputTokens: 256,
+  timeoutMs: 3_000,
+  maxCallsPerMinute: 12,
+} as const;
+
+export const SemanticJudgmentSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_SEMANTIC_JUDGMENT.enabled),
+    recentBotWindowMs: boundedIntSchema({
+      label: 'behavior.semanticJudgment.recentBotWindowMs',
+      min: 1_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.recentBotWindowMs,
+      unitHint: '毫秒',
+    }),
+    maxContextMessages: boundedIntSchema({
+      label: 'behavior.semanticJudgment.maxContextMessages',
+      min: 2,
+      max: 30,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.maxContextMessages,
+      unitHint: '条',
+    }),
+    maxContextChars: boundedIntSchema({
+      label: 'behavior.semanticJudgment.maxContextChars',
+      min: 200,
+      max: 8_000,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.maxContextChars,
+      unitHint: '字符',
+    }),
+    maxOutputTokens: boundedIntSchema({
+      label: 'behavior.semanticJudgment.maxOutputTokens',
+      min: 64,
+      max: 1_024,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.maxOutputTokens,
+      unitHint: 'token',
+    }),
+    timeoutMs: boundedIntSchema({
+      label: 'behavior.semanticJudgment.timeoutMs',
+      min: 100,
+      max: 30_000,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.timeoutMs,
+      unitHint: '毫秒',
+    }),
+    maxCallsPerMinute: boundedIntSchema({
+      label: 'behavior.semanticJudgment.maxCallsPerMinute',
+      min: 1,
+      max: 120,
+      defaultValue: DEFAULT_SEMANTIC_JUDGMENT.maxCallsPerMinute,
+      unitHint: '次/分钟',
+    }),
+  })
+  .default({ ...DEFAULT_SEMANTIC_JUDGMENT });
+export type SemanticJudgmentConfig = z.infer<typeof SemanticJudgmentSchema>;
+
+export const DEFAULT_DYNAMIC_TIMING = {
+  enabled: false,
+  directMentionWaitMs: 800,
+  followUpWaitMs: 1_200,
+  fragmentWaitMs: 2_500,
+  questionWaitMs: 4_000,
+  ambientWaitMs: 6_000,
+  semanticWaitMs: 2_500,
+  maxTopicCoalesceMs: 10_000,
+  maxSemanticWaitsPerTopic: 2,
+  preSendReevalEnabled: true,
+  preSendUseSemanticJudge: true,
+  observedTopicCooldownMs: 30_000,
+  maxTrackedTopicsPerGroup: 32,
+  maxTrackedGroups: 200,
+} as const;
+
+export const DynamicTimingSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_DYNAMIC_TIMING.enabled),
+    directMentionWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.directMentionWaitMs',
+      min: 0,
+      max: 2_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.directMentionWaitMs,
+      unitHint: '毫秒',
+    }),
+    followUpWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.followUpWaitMs',
+      min: 0,
+      max: 60_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.followUpWaitMs,
+      unitHint: '毫秒',
+    }),
+    fragmentWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.fragmentWaitMs',
+      min: 0,
+      max: 60_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.fragmentWaitMs,
+      unitHint: '毫秒',
+    }),
+    questionWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.questionWaitMs',
+      min: 0,
+      max: 120_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.questionWaitMs,
+      unitHint: '毫秒',
+    }),
+    ambientWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.ambientWaitMs',
+      min: 0,
+      max: 120_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.ambientWaitMs,
+      unitHint: '毫秒',
+    }),
+    semanticWaitMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.semanticWaitMs',
+      min: 100,
+      max: 60_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.semanticWaitMs,
+      unitHint: '毫秒',
+    }),
+    maxTopicCoalesceMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.maxTopicCoalesceMs',
+      min: 100,
+      max: 300_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.maxTopicCoalesceMs,
+      unitHint: '毫秒',
+    }),
+    maxSemanticWaitsPerTopic: boundedIntSchema({
+      label: 'behavior.dynamicTiming.maxSemanticWaitsPerTopic',
+      min: 0,
+      max: 10,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.maxSemanticWaitsPerTopic,
+      unitHint: '次/话题',
+    }),
+    preSendReevalEnabled: z.boolean().default(DEFAULT_DYNAMIC_TIMING.preSendReevalEnabled),
+    preSendUseSemanticJudge: z.boolean().default(DEFAULT_DYNAMIC_TIMING.preSendUseSemanticJudge),
+    observedTopicCooldownMs: boundedIntSchema({
+      label: 'behavior.dynamicTiming.observedTopicCooldownMs',
+      min: 0,
+      max: 600_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.observedTopicCooldownMs,
+      unitHint: '毫秒',
+    }),
+    maxTrackedTopicsPerGroup: boundedIntSchema({
+      label: 'behavior.dynamicTiming.maxTrackedTopicsPerGroup',
+      min: 1,
+      max: 200,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.maxTrackedTopicsPerGroup,
+      unitHint: '个/群',
+    }),
+    maxTrackedGroups: boundedIntSchema({
+      label: 'behavior.dynamicTiming.maxTrackedGroups',
+      min: 1,
+      max: 100_000,
+      defaultValue: DEFAULT_DYNAMIC_TIMING.maxTrackedGroups,
+      unitHint: '群',
+    }),
+  })
+  .default({ ...DEFAULT_DYNAMIC_TIMING });
+export type DynamicTimingConfig = z.infer<typeof DynamicTimingSchema>;
+
 export const DEFAULT_BEHAVIOR_CONFIG = {
   activity: 'normal' as const,
   aliases: [] as string[],
@@ -408,6 +671,7 @@ export const DEFAULT_BEHAVIOR_CONFIG = {
   maxReplyMessages: 4,
   maxReplyChars: 200,
   retryJsonFallbackOnParseError: false,
+  retryProactivePlainText: false,
   turnTimeoutMs: 45_000,
   stopTimeoutMs: 2_000,
   runtimeStopTimeoutMs: 5_000,
@@ -421,7 +685,13 @@ export const DEFAULT_BEHAVIOR_CONFIG = {
   cooldownMs: 30_000,
   cooldownProbabilityFactor: 0.2,
   mentionDebounceMs: 800,
-  weakAliasBoost: 0.15,
+  weakAliasBoost: 0.4,
+  unansweredQuestionBoost: 0.3,
+  postResponseIntentRetention: { ...DEFAULT_POST_RESPONSE_INTENT_RETENTION },
+  personaParticipation: { ...DEFAULT_PERSONA_PARTICIPATION },
+  conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
+  semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
+  dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
   repeatWindowMs: 60_000,
   repeatThreshold: 3,
   mentionQuota: { ...DEFAULT_MENTION_QUOTA },
@@ -449,6 +719,7 @@ export function createDefaultBehaviorConfig(): BehaviorConfig {
     maxReplyMessages: DEFAULT_BEHAVIOR_CONFIG.maxReplyMessages,
     maxReplyChars: DEFAULT_BEHAVIOR_CONFIG.maxReplyChars,
     retryJsonFallbackOnParseError: DEFAULT_BEHAVIOR_CONFIG.retryJsonFallbackOnParseError,
+    retryProactivePlainText: DEFAULT_BEHAVIOR_CONFIG.retryProactivePlainText,
     turnTimeoutMs: DEFAULT_BEHAVIOR_CONFIG.turnTimeoutMs,
     stopTimeoutMs: DEFAULT_BEHAVIOR_CONFIG.stopTimeoutMs,
     runtimeStopTimeoutMs: DEFAULT_BEHAVIOR_CONFIG.runtimeStopTimeoutMs,
@@ -463,6 +734,12 @@ export function createDefaultBehaviorConfig(): BehaviorConfig {
     cooldownProbabilityFactor: DEFAULT_BEHAVIOR_CONFIG.cooldownProbabilityFactor,
     mentionDebounceMs: DEFAULT_BEHAVIOR_CONFIG.mentionDebounceMs,
     weakAliasBoost: DEFAULT_BEHAVIOR_CONFIG.weakAliasBoost,
+    unansweredQuestionBoost: DEFAULT_BEHAVIOR_CONFIG.unansweredQuestionBoost,
+    postResponseIntentRetention: { ...DEFAULT_POST_RESPONSE_INTENT_RETENTION },
+    personaParticipation: { ...DEFAULT_PERSONA_PARTICIPATION },
+    conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
+    semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
+    dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
     repeatWindowMs: DEFAULT_BEHAVIOR_CONFIG.repeatWindowMs,
     repeatThreshold: DEFAULT_BEHAVIOR_CONFIG.repeatThreshold,
     mentionQuota: { ...DEFAULT_MENTION_QUOTA },
@@ -536,6 +813,7 @@ export const BehaviorConfigSchema = z
     retryJsonFallbackOnParseError: z
       .boolean()
       .default(DEFAULT_BEHAVIOR_CONFIG.retryJsonFallbackOnParseError),
+    retryProactivePlainText: z.boolean().default(DEFAULT_BEHAVIOR_CONFIG.retryProactivePlainText),
     turnTimeoutMs: z
       .number()
       .int()
@@ -606,6 +884,16 @@ export const BehaviorConfigSchema = z
       .max(2000)
       .default(DEFAULT_BEHAVIOR_CONFIG.mentionDebounceMs),
     weakAliasBoost: z.number().min(0).max(1).default(DEFAULT_BEHAVIOR_CONFIG.weakAliasBoost),
+    unansweredQuestionBoost: z
+      .number()
+      .min(0)
+      .max(1)
+      .default(DEFAULT_BEHAVIOR_CONFIG.unansweredQuestionBoost),
+    postResponseIntentRetention: PostResponseIntentRetentionSchema,
+    personaParticipation: PersonaParticipationSchema,
+    conversationContinuation: ConversationContinuationSchema,
+    semanticJudgment: SemanticJudgmentSchema,
+    dynamicTiming: DynamicTimingSchema,
     repeatWindowMs: z
       .number()
       .int()
@@ -991,6 +1279,7 @@ export const DEFAULT_QQBOT_CONFIG = {
   intents: QQBOT_INTENT_GROUP_AND_C2C_EVENT,
   sandbox: false,
   allowSend: false,
+  allowAllGroups: false,
   readAllMessages: false,
   sendMode: 'passive-only' as const,
   maxPassiveRepliesPerMsg: 5,
@@ -1025,6 +1314,7 @@ export const QqbotConfigSchema = z
     intents: z.number().int().min(0).max(0x7fffffff).default(DEFAULT_QQBOT_CONFIG.intents),
     sandbox: z.boolean().default(DEFAULT_QQBOT_CONFIG.sandbox),
     allowSend: z.boolean().default(DEFAULT_QQBOT_CONFIG.allowSend),
+    allowAllGroups: z.boolean().default(DEFAULT_QQBOT_CONFIG.allowAllGroups),
     readAllMessages: z.boolean().default(DEFAULT_QQBOT_CONFIG.readAllMessages),
     sendMode: QqbotSendModeSchema.default(DEFAULT_QQBOT_CONFIG.sendMode),
     maxPassiveRepliesPerMsg: z
@@ -1636,6 +1926,65 @@ export const SearchConfigSchema = z
   });
 export type SearchConfig = z.infer<typeof SearchConfigSchema>;
 
+export const DEFAULT_SHADOW_COMPARISON_CONFIG = {
+  enabled: false,
+  maxGroups: 3,
+  maxTrackedMessagesPerGroup: 64,
+  maxOpportunitiesPerGroup: 128,
+  maxPendingWindowsPerGroup: 8,
+  maxInboundEventsPerMinute: 120,
+  maxFlushStepsPerEvent: 8,
+} as const;
+
+export const ShadowComparisonConfigSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_SHADOW_COMPARISON_CONFIG.enabled),
+    maxGroups: boundedIntSchema({
+      label: 'shadowComparison.maxGroups',
+      min: 1,
+      max: 10,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxGroups,
+      unitHint: '群',
+    }),
+    maxTrackedMessagesPerGroup: boundedIntSchema({
+      label: 'shadowComparison.maxTrackedMessagesPerGroup',
+      min: 8,
+      max: 256,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxTrackedMessagesPerGroup,
+      unitHint: '条/群',
+    }),
+    maxOpportunitiesPerGroup: boundedIntSchema({
+      label: 'shadowComparison.maxOpportunitiesPerGroup',
+      min: 8,
+      max: 512,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxOpportunitiesPerGroup,
+      unitHint: '个/群',
+    }),
+    maxPendingWindowsPerGroup: boundedIntSchema({
+      label: 'shadowComparison.maxPendingWindowsPerGroup',
+      min: 1,
+      max: 32,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxPendingWindowsPerGroup,
+      unitHint: '个/群',
+    }),
+    maxInboundEventsPerMinute: boundedIntSchema({
+      label: 'shadowComparison.maxInboundEventsPerMinute',
+      min: 1,
+      max: 1_000,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxInboundEventsPerMinute,
+      unitHint: '条/分钟/群',
+    }),
+    maxFlushStepsPerEvent: boundedIntSchema({
+      label: 'shadowComparison.maxFlushStepsPerEvent',
+      min: 1,
+      max: 32,
+      defaultValue: DEFAULT_SHADOW_COMPARISON_CONFIG.maxFlushStepsPerEvent,
+      unitHint: '步/事件',
+    }),
+  })
+  .default({ ...DEFAULT_SHADOW_COMPARISON_CONFIG });
+export type ShadowComparisonConfig = z.infer<typeof ShadowComparisonConfigSchema>;
+
 export const RawAppConfigSchema = z
   .strictObject({
     adapter: AdapterKindSchema.default(DEFAULT_ADAPTER_KIND),
@@ -1658,6 +2007,7 @@ export const RawAppConfigSchema = z
     tools: ToolsConfigSchema,
     memory: MemoryConfigSchema,
     search: SearchConfigSchema.optional(),
+    shadowComparison: ShadowComparisonConfigSchema,
   })
   .superRefine((data, ctx) => {
     const providerNames = new Set<string>();
@@ -1755,12 +2105,20 @@ export const RawAppConfigSchema = z
       }
     });
 
-    if (data.qqbot.allowSend && data.groups.allowlist.length === 0) {
+    if (data.qqbot.allowAllGroups && data.groups.allowlist.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['qqbot', 'allowAllGroups'],
+        message: 'qqbot.allowAllGroups 与非空 groups.allowlist 互斥，不能同时配置',
+      });
+    }
+
+    if (data.qqbot.allowSend && !data.qqbot.allowAllGroups && data.groups.allowlist.length === 0) {
       ctx.addIssue({
         code: 'custom',
         path: ['qqbot', 'allowSend'],
         message:
-          '启用 qqbot.allowSend 时必须在 groups.allowlist 中至少配置一个群 group_openid（可用 ir1s qqbot-probe --list-groups 获取）',
+          '启用 qqbot.allowSend 时必须在 groups.allowlist 中至少配置一个群 group_openid，或显式开启 qqbot.allowAllGroups（可用 ir1s qqbot-probe --list-groups 获取）',
       });
     }
   });
@@ -1831,6 +2189,7 @@ export interface AppConfig {
   memory: MemoryConfig;
   /** Absent means the web search tool is disabled. */
   search?: SearchConfig;
+  shadowComparison: ShadowComparisonConfig;
 }
 
 export interface LlmSlotInput {
@@ -1860,7 +2219,7 @@ export interface CreateAppConfigOptions {
   groups?: Partial<GroupsConfig>;
   logging?: Partial<LoggingConfig>;
   persona?: Partial<PersonaConfig>;
-  behavior?: Partial<BehaviorConfig>;
+  behavior?: BehaviorConfigOverrides;
   budget?: Partial<BudgetConfig>;
   send?: Partial<SendConfig>;
   humanize?: Partial<HumanizeConfig>;
@@ -1871,7 +2230,19 @@ export interface CreateAppConfigOptions {
   tools?: Partial<ToolsConfig>;
   memory?: MemoryConfigOverrides;
   search?: SearchConfig;
+  shadowComparison?: Partial<ShadowComparisonConfig>;
 }
+
+/** Nested overrides accepted when building a config without going through YAML. */
+export type BehaviorConfigOverrides = Omit<
+  Partial<BehaviorConfig>,
+  'conversationContinuation' | 'semanticJudgment' | 'dynamicTiming' | 'personaParticipation'
+> & {
+  personaParticipation?: Partial<PersonaParticipationConfig>;
+  conversationContinuation?: Partial<ConversationContinuationConfig>;
+  semanticJudgment?: Partial<SemanticJudgmentConfig>;
+  dynamicTiming?: Partial<DynamicTimingConfig>;
+};
 
 /** Nested overrides accepted when building a config without going through YAML. */
 export interface MemoryConfigOverrides {
@@ -1911,6 +2282,7 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
   const defaultStickers = createDefaultStickersConfig();
   const defaultTools = createDefaultToolsConfig();
   const defaultMemory = createDefaultMemoryConfig();
+  const defaultShadowComparison = { ...DEFAULT_SHADOW_COMPARISON_CONFIG };
 
   return {
     adapter: options.adapter ?? DEFAULT_ADAPTER_KIND,
@@ -1969,6 +2341,36 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
       botMentionQuota: options.behavior?.botMentionQuota
         ? { ...defaultBehavior.botMentionQuota, ...options.behavior.botMentionQuota }
         : defaultBehavior.botMentionQuota,
+      postResponseIntentRetention: options.behavior?.postResponseIntentRetention
+        ? {
+            ...defaultBehavior.postResponseIntentRetention,
+            ...options.behavior.postResponseIntentRetention,
+          }
+        : defaultBehavior.postResponseIntentRetention,
+      personaParticipation: options.behavior?.personaParticipation
+        ? {
+            ...defaultBehavior.personaParticipation,
+            ...options.behavior.personaParticipation,
+          }
+        : defaultBehavior.personaParticipation,
+      conversationContinuation: options.behavior?.conversationContinuation
+        ? {
+            ...defaultBehavior.conversationContinuation,
+            ...options.behavior.conversationContinuation,
+          }
+        : defaultBehavior.conversationContinuation,
+      semanticJudgment: options.behavior?.semanticJudgment
+        ? {
+            ...defaultBehavior.semanticJudgment,
+            ...options.behavior.semanticJudgment,
+          }
+        : defaultBehavior.semanticJudgment,
+      dynamicTiming: options.behavior?.dynamicTiming
+        ? {
+            ...defaultBehavior.dynamicTiming,
+            ...options.behavior.dynamicTiming,
+          }
+        : defaultBehavior.dynamicTiming,
       tiers: options.behavior?.tiers
         ? {
             quiet: { ...defaultBehavior.tiers.quiet, ...options.behavior.tiers.quiet },
@@ -2027,6 +2429,10 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
       summary: { ...defaultMemory.summary, ...options.memory?.summary },
       profiles: { ...defaultMemory.profiles, ...options.memory?.profiles },
     },
+    shadowComparison: {
+      ...defaultShadowComparison,
+      ...options.shadowComparison,
+    },
     ...(options.search !== undefined ? { search: options.search } : {}),
   };
 }
@@ -2053,6 +2459,7 @@ export interface RedactedAppConfig {
   memory: MemoryConfig;
   /** Absent means the web search tool is disabled. */
   search?: SearchConfig;
+  shadowComparison: ShadowComparisonConfig;
 }
 
 export interface ConfigIssue {

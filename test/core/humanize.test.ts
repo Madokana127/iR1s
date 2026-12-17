@@ -204,9 +204,9 @@ describe('humanize (M1-4)', () => {
     const allAllowed = ['u-1', 'u-2', 'u-3', 'u-4'];
 
     it('omits quote and @ for immediate ambient chatter by default, and uses RNG for older messages & direct mentions', () => {
-      // Ambient reply to latest message m4 -> default ambient probs are 0
+      // Ambient reply without explicit @ to latest message m4 -> default ambient probs are 0
       const ambient = applyReplyAndAtPolicy({
-        items: [{ text: '确实哈哈', replyToMessageId: 'm4', atUserId: 'u-4' }],
+        items: [{ text: '确实哈哈', replyToMessageId: 'm4' }],
         contextMessages: msgs,
         triggerMessage: msgs[3]!,
         isDirectMention: false,
@@ -215,6 +215,30 @@ describe('humanize (M1-4)', () => {
         random: makeSequenceRng([0.0]),
       });
       expect(ambient).toEqual([{ text: '确实哈哈' }]);
+
+      // Validated explicit atUserId on anchor index 0 is never randomly dropped, and is not wrongly quoted to triggerMessage
+      const explicitInAmbient = applyReplyAndAtPolicy({
+        items: [{ text: '签到', atUserId: 'u-1' }],
+        contextMessages: msgs,
+        triggerMessage: msgs[3]!,
+        isDirectMention: true,
+        allowedAtUserIds: allAllowed,
+        groupMemberIds: allAllowed,
+        random: makeSequenceRng([0.99, 0.99]),
+      });
+      expect(explicitInAmbient).toEqual([{ text: '签到', atUserId: 'u-1' }]);
+
+      // Unverified explicit atUserId is still stripped cleanly
+      const explicitUnverified = applyReplyAndAtPolicy({
+        items: [{ text: '签到', atUserId: 'u-stranger' }],
+        contextMessages: msgs,
+        triggerMessage: msgs[3]!,
+        isDirectMention: true,
+        allowedAtUserIds: new Set(['u-4']),
+        groupMemberIds: new Set(['u-4']),
+        random: makeSequenceRng([0.0]),
+      });
+      expect(explicitUnverified).toEqual([{ text: '签到' }]);
 
       // Replying to older message m1 (gap=3 >= 2): low roll attaches quote & @ only on first bubble
       const olderHit = applyReplyAndAtPolicy({
@@ -231,9 +255,9 @@ describe('humanize (M1-4)', () => {
         { text: '我觉得可以' },
       ]);
 
-      // Replying to older message with high roll (> 0.85, > 0.5) drops quote & @
+      // Auto-at/quote when replying to older message without explicit atUserId still uses RNG thresholds (> 0.85, > 0.5)
       const olderMiss = applyReplyAndAtPolicy({
-        items: [{ text: '刚看到前面这条', replyToMessageId: 'm1', atUserId: 'u-1' }],
+        items: [{ text: '刚看到前面这条', replyToMessageId: 'm1' }],
         contextMessages: msgs,
         triggerMessage: msgs[3]!,
         isDirectMention: false,
@@ -649,6 +673,358 @@ describe('humanize (M1-4)', () => {
         'Stripped invalid post-segmentation atUserId (at_self_forbidden)',
       ]);
       expect(selfAtOut.plannedItems).toEqual([{ text: '收到' }]);
+    });
+
+    it('b41.103: keeps explicit validated @ intact (no sentence-punct split, no wrong quote to inviter, exempt from mention dedup) while preserving auto-@', () => {
+      const mHuman = makeMessage({
+        messageId: 'm-invite',
+        platform: 'qqbot',
+        sender: { userId: 'u-alice', nickname: 'Alice' },
+        segments: [
+          { type: 'at', userId: 'bot-1' },
+          { type: 'text', text: '你也签到' },
+        ],
+      });
+      const mRecentSelf = makeMessage({
+        messageId: 'm-self-prev',
+        platform: 'qqbot',
+        isSelf: true,
+        sender: { userId: 'bot-1', nickname: 'Bot' },
+        segments: [
+          { type: 'at', userId: 'u-game-bot' },
+          { type: 'text', text: '签到' },
+        ],
+      });
+
+      // 1) Explicit @ interaction command is never dropped by atProb=0 / high RNG, never wrongly quoted to inviter,
+      //    never broken on punctuation, and not swallowed by historical similarity dedup on direct mention.
+      const explicitCmd = humanizeReplies({
+        items: [{ text: '签到！抽卡？', atUserId: 'u-game-bot', interaction: true }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          enableSplit: true,
+          minSplitChars: 1,
+          minSegmentChars: 1,
+          maxSegmentChars: 80,
+          atProbabilityWhenMentioned: 0,
+          replyProbabilityWhenMentioned: 1,
+          dedupRecentCount: 6,
+          dedupSimilarityThreshold: 0.5,
+        },
+        contextMessages: [mRecentSelf, mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        random: () => 0.99,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-100',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(explicitCmd.policyRejected).toBe(false);
+      expect(explicitCmd.segments).toHaveLength(1);
+      expect(explicitCmd.segments[0]?.message.replyTo).toBeUndefined();
+      expect(explicitCmd.segments[0]?.message.segments).toEqual([
+        { type: 'at', userId: 'u-game-bot' },
+        { type: 'text', text: '签到！抽卡？' },
+      ]);
+
+      // 1b) Interaction item with unverified or missing atUserId MUST be policyRejected even when stripInvalidAtUserId=true,
+      //     never stripped down into a bare command text ("签到") or misdirected at the inviter!
+      const unverifiedInteraction = humanizeReplies({
+        items: [{ text: '签到', atUserId: 'u-stranger', interaction: true }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          atProbabilityWhenMentioned: 1,
+          replyProbabilityWhenMentioned: 0,
+        },
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        random: () => 0,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-100',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice'],
+          groupMemberIds: ['u-alice'],
+        },
+      });
+      expect(unverifiedInteraction.policyRejected).toBe(true);
+      expect(unverifiedInteraction.segments).toEqual([]);
+
+      const missingTargetInteraction = humanizeReplies({
+        items: [{ text: '签到', interaction: true }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          atProbabilityWhenMentioned: 1,
+        },
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        random: () => 0,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-100',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice'],
+          groupMemberIds: ['u-alice'],
+        },
+      });
+      expect(missingTargetInteraction.policyRejected).toBe(true);
+      expect(missingTargetInteraction.segments).toEqual([]);
+
+      // 1c) Ordinary reply without interaction=true still strips unverified @ and keeps reply text (b41.59)
+      const normalUnverified = humanizeReplies({
+        items: [{ text: '收到啦', atUserId: 'u-stranger' }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          atProbabilityWhenMentioned: 0,
+          replyProbabilityWhenMentioned: 0,
+        },
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        random: () => 0,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-100',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice'],
+          groupMemberIds: ['u-alice'],
+        },
+      });
+      expect(normalUnverified.policyRejected).toBe(false);
+      expect(normalUnverified.segments).toHaveLength(1);
+      expect(normalUnverified.segments[0]?.message.segments).toEqual([
+        { type: 'text', text: '收到啦' },
+      ]);
+
+      // 2) Auto-@ when atUserId is omitted still obeys configured RNG probability cleanly
+      const autoHit = humanizeReplies({
+        items: [{ text: '好呀收到！这就去试试看。' }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          enableSplit: true,
+          minSplitChars: 5,
+          minSegmentChars: 2,
+          atProbabilityWhenMentioned: 1,
+          replyProbabilityWhenMentioned: 0,
+          dedupRecentCount: 0,
+        },
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        random: () => 0.0,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-100',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(autoHit.segments.length).toBeGreaterThanOrEqual(2);
+      expect(autoHit.segments[0]?.message.segments[0]).toEqual({ type: 'at', userId: 'u-alice' });
+      expect(autoHit.segments[1]?.message.segments.some((s) => s.type === 'at')).toBe(false);
+    });
+
+    it('b41.104: preserves interaction flag on OutgoingMessage, blocks qqbot free Markdown/tags, and keeps sim unaffected', () => {
+      const mHuman = makeMessage({
+        messageId: 'm-h104',
+        platform: 'qqbot',
+        sender: { userId: 'u-alice', nickname: 'Alice' },
+        segments: [
+          { type: 'at', userId: 'bot-1' },
+          { type: 'text', text: '去签到' },
+        ],
+      });
+
+      const okInteraction = humanizeReplies({
+        items: [{ text: '签到！抽卡？', atUserId: 'u-game-bot', interaction: true }],
+        config: {
+          ...createDefaultHumanizeConfig(),
+          firstDelayBaseMs: 0,
+          firstDelayMaxMs: 0,
+          atProbabilityWhenMentioned: 0,
+          replyProbabilityWhenMentioned: 0,
+        },
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-104',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(okInteraction.policyRejected).toBe(false);
+      expect(okInteraction.segments[0]?.message.interaction).toBe(true);
+
+      // qqbot interaction rejects free Markdown / links / tags even if target is valid
+      const rejectedInteraction = humanizeReplies({
+        items: [{ text: '**签到** https://evil.com', atUserId: 'u-game-bot', interaction: true }],
+        config: createDefaultHumanizeConfig(),
+        contextMessages: [mHuman],
+        triggerMessage: mHuman,
+        isDirectMention: true,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-104',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(rejectedInteraction.policyRejected).toBe(true);
+      expect(rejectedInteraction.segments).toEqual([]);
+
+      // sim platform remains completely unaffected
+      const mSim = makeMessage({
+        messageId: 'm-sim-104',
+        platform: 'sim',
+        sender: { userId: 'u-alice', nickname: 'Alice' },
+        segments: [{ type: 'text', text: 'hi' }],
+      });
+      const simOut = humanizeReplies({
+        items: [{ text: '看看 **这个**', atUserId: 'u-game-bot', interaction: true }],
+        config: { ...createDefaultHumanizeConfig(), firstDelayBaseMs: 0, firstDelayMaxMs: 0 },
+        contextMessages: [mSim],
+        triggerMessage: mSim,
+        isDirectMention: true,
+        validationContext: {
+          platform: 'sim',
+          groupId: 'sim-group-1',
+          selfUserId: 'sim-bot',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(simOut.policyRejected).toBe(false);
+      expect(simOut.segments[0]?.message.interaction).toBe(true);
+      expect(simOut.segments[0]?.message.segments).toEqual([
+        { type: 'at', userId: 'u-game-bot' },
+        { type: 'text', text: '看看 **这个**' },
+      ]);
+    });
+
+    it('b41.104 rework: rejects qqbot non-trigger known bot atUserId with omitted or false interaction even when stripInvalidAtUserId=true and member unverified', () => {
+      const mBot = makeMessage({
+        messageId: 'm-bot-104r',
+        platform: 'qqbot',
+        groupId: 'g-104r',
+        sender: { userId: 'u-game-bot', nickname: '游戏助手', isBot: true },
+        segments: [{ type: 'text', text: '签到成功' }],
+      });
+      const mHuman = makeMessage({
+        messageId: 'm-human-104r',
+        platform: 'qqbot',
+        groupId: 'g-104r',
+        sender: { userId: 'u-alice', nickname: 'Alice' },
+        segments: [
+          { type: 'at', userId: 'bot-1' },
+          { type: 'text', text: '去签到' },
+        ],
+      });
+
+      for (const item of [
+        { text: '签到', atUserId: 'u-game-bot' },
+        { text: '签到', atUserId: 'u-game-bot', interaction: false },
+        { text: '早上好', atUserId: 'u-game-bot' },
+      ]) {
+        // Verified member case
+        const resVerified = humanizeReplies({
+          items: [item],
+          config: createDefaultHumanizeConfig(),
+          contextMessages: [mBot, mHuman],
+          triggerMessage: mHuman,
+          isDirectMention: true,
+          stripInvalidAtUserId: true,
+          validationContext: {
+            platform: 'qqbot',
+            groupId: 'g-104r',
+            selfUserId: 'bot-1',
+            allowedAtUserIds: ['u-alice', 'u-game-bot'],
+            groupMemberIds: ['u-alice', 'u-game-bot'],
+          },
+        });
+        expect(resVerified.policyRejected).toBe(true);
+        expect(resVerified.policyViolations[0]?.kind).toBe('interaction_flag_required');
+        expect(resVerified.segments).toEqual([]);
+
+        // Unverified member case (MUST NOT let applyReplyAndAtPolicy or stripInvalidAtUserId downgrade to bare text)
+        const resUnverified = humanizeReplies({
+          items: [item],
+          config: createDefaultHumanizeConfig(),
+          contextMessages: [mHuman],
+          triggerMessage: mHuman,
+          isDirectMention: true,
+          stripInvalidAtUserId: true,
+          validationContext: {
+            platform: 'qqbot',
+            groupId: 'g-104r',
+            selfUserId: 'bot-1',
+            knownBotIds: ['u-game-bot'],
+            allowedAtUserIds: ['u-alice'],
+            groupMemberIds: ['u-alice'],
+          },
+        });
+        expect(resUnverified.policyRejected).toBe(true);
+        expect(resUnverified.policyViolations[0]?.kind).toBe('interaction_flag_required');
+        expect(resUnverified.segments).toEqual([]);
+      }
+
+      // Controls: trigger sender IS the bot -> ordinary reply succeeds; sim platform succeeds
+      const triggerBotOk = humanizeReplies({
+        items: [{ text: '收到', atUserId: 'u-game-bot' }],
+        config: { ...createDefaultHumanizeConfig(), firstDelayBaseMs: 0, firstDelayMaxMs: 0 },
+        contextMessages: [mBot],
+        triggerMessage: mBot,
+        isDirectMention: true,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'qqbot',
+          groupId: 'g-104r',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-game-bot'],
+          groupMemberIds: ['u-game-bot'],
+        },
+      });
+      expect(triggerBotOk.policyRejected).toBe(false);
+      expect(triggerBotOk.segments).toHaveLength(1);
+
+      const simOk = humanizeReplies({
+        items: [{ text: '签到', atUserId: 'u-game-bot', interaction: false }],
+        config: { ...createDefaultHumanizeConfig(), firstDelayBaseMs: 0, firstDelayMaxMs: 0 },
+        contextMessages: [
+          { ...mBot, platform: 'sim' },
+          { ...mHuman, platform: 'sim' },
+        ],
+        triggerMessage: { ...mHuman, platform: 'sim' },
+        isDirectMention: true,
+        stripInvalidAtUserId: true,
+        validationContext: {
+          platform: 'sim',
+          groupId: 'g-104r',
+          selfUserId: 'bot-1',
+          allowedAtUserIds: ['u-alice', 'u-game-bot'],
+          groupMemberIds: ['u-alice', 'u-game-bot'],
+        },
+      });
+      expect(simOk.policyRejected).toBe(false);
+      expect(simOk.segments[0]?.message.segments).toEqual([
+        { type: 'at', userId: 'u-game-bot' },
+        { type: 'text', text: '签到' },
+      ]);
     });
   });
 });

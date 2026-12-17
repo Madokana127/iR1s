@@ -388,7 +388,11 @@ function isSha256PrefixLabelToken(fullText: string, offset: number, token: strin
 }
 
 export function redactOpenIdsInText(text: string): string {
-  return text.replace(
+  const redactedTags = text.replace(
+    /<qqbot-at-user\b[^>]*\bid\s*=\s*["']?([A-Za-z0-9_-]{3,})["']?[^>]*\/?>/gi,
+    (_fullTag, uid: string) => `<qqbot-at-user id="${redactUserIdForLog(uid)}" />`,
+  );
+  return redactedTags.replace(
     /<@([A-Za-z0-9_-]{5,})>|(?<![A-Za-z0-9])(ROBOT\d+\.\d+_[A-Za-z0-9_.\-!]{4,})|([A-Za-z0-9_-]{8,})/g,
     (
       match: string,

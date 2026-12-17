@@ -67,6 +67,20 @@ export interface GetMessageParams {
   messageId: string;
 }
 
+export interface RecentMessagesInSessionParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly limit: number;
+  readonly sessionGeneration?: number;
+}
+
+export interface GetMessageInSessionParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly messageId: string;
+  readonly sessionGeneration?: number;
+}
+
 export interface SearchTextOptions {
   groupId?: string;
   platform?: Platform;
@@ -281,6 +295,36 @@ export interface GroupStateRecord {
   readonly updatedAt: number;
 }
 
+export interface GetGroupSessionGenerationParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+}
+
+export interface GroupSessionGenerationRecord {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly generation: number;
+  readonly lastResetMessageId: string | null;
+  readonly updatedAt: number | null;
+}
+
+export interface ResetGroupSessionParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly resetMessageId?: string;
+  readonly updatedAt?: number;
+}
+
+export interface ResetGroupSessionResult {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly previousGeneration: number;
+  readonly generation: number;
+  readonly advanced: boolean;
+  readonly lastResetMessageId: string | null;
+  readonly updatedAt: number;
+}
+
 export interface TryConsumeDailySendSlotParams {
   readonly dayKey: string;
   readonly limit: number;
@@ -440,6 +484,10 @@ export interface Store {
   /** Fetches a single message by (platform, groupId, messageId), or null if not found. */
   getMessage(params: GetMessageParams): Promise<ChatMessage | null>;
 
+  recentMessagesInSession?(params: RecentMessagesInSessionParams): Promise<ChatMessage[]>;
+
+  getMessageInSession?(params: GetMessageInSessionParams): Promise<ChatMessage | null>;
+
   /** Full-text search over message plain text (FTS5 trigram + short-term fallback). */
   searchText(query: string, options?: SearchTextOptions): Promise<ChatMessage[]>;
 
@@ -528,6 +576,12 @@ export interface Store {
 
   /** Persists group-level operational state so evicted sessions restore seamlessly. */
   upsertGroupState?(state: GroupStateRecord): Promise<void>;
+
+  getGroupSessionGeneration?(
+    params: GetGroupSessionGenerationParams,
+  ): Promise<GroupSessionGenerationRecord>;
+
+  resetGroupSession?(params: ResetGroupSessionParams): Promise<ResetGroupSessionResult>;
 
   /** Reads total real send attempts recorded for `dayKey`. */
   getDailySendCount?(dayKey: string): Promise<number>;

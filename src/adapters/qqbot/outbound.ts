@@ -10,8 +10,18 @@ import {
   type PassiveReplyToken,
   type SendMessageResult,
 } from '../../core/adapter.js';
-import type { ImageSegment, OutgoingMessage } from '../../core/events.js';
-import { containsAtAllAttempt, isValidAtUserId } from '../../core/responder.js';
+import {
+  isReliableDisplayName,
+  type ImageSegment,
+  type OutgoingMessage,
+} from '../../core/events.js';
+import {
+  containsAtAllAttempt,
+  isValidAtUserId,
+  normalizePolicyDetectionCopy,
+  sanitizeQqbotPlainText,
+  validateQqbotInteractionText,
+} from '../../core/responder.js';
 import { redactGroupIdForLog, scrubSecrets } from '../../config/redact.js';
 import type { QqbotSendMode } from '../../config/schema.js';
 import {
@@ -45,10 +55,13 @@ import {
   QQBOT_ERR_RETRYABLE_UPLOAD_CODES,
   QQBOT_ERR_RISK_CONTROL_CODES,
   QQBOT_MEDIA_FILE_TYPE_IMAGE,
+  QQBOT_MSG_TYPE_MARKDOWN,
   QQBOT_MSG_TYPE_MEDIA,
   QQBOT_MSG_TYPE_TEXT,
   buildQqbotGroupFilesPath,
   buildQqbotGroupMessagesPath,
+  isValidQqbotGroupOpenId,
+  isValidQqbotMemberOpenId,
 } from './constants.js';
 import {
   QqbotHttpError,
@@ -75,6 +88,7 @@ class QqbotMediaCacheStaleError extends Error {
 
 type OutboundSubMessage =
   | { readonly kind: 'text'; readonly content: string; readonly replyTo?: string }
+  | { readonly kind: 'markdown'; readonly markdownContent: string; readonly replyTo?: string }
   | { readonly kind: 'image'; readonly imageSeg: ImageSegment; readonly replyTo?: string };
 
 interface IdempotencyBindingEntry {
@@ -113,6 +127,7 @@ export interface QqbotOutboundClientOptions {
   readonly clock: SimClock;
   readonly sendMode: QqbotSendMode;
   readonly allowedGroups: ReadonlySet<string>;
+  readonly allowAllGroups?: boolean;
   /**
    * Configured root directories permitted for `localPath` media reads.
    * Defaults to empty (`[]`), rejecting ALL local file reads by default.
@@ -132,6 +147,14 @@ export interface QqbotOutboundClientOptions {
   readonly autoDowngradeToPassiveOnDenied?: boolean;
   readonly showContent?: boolean;
   readonly isStopping: () => boolean;
+  readonly getSelfUserId?: () => string;
+  readonly verifyGroupMemberOpenId?: (
+    groupId: string,
+    userId: string,
+  ) => { readonly displayName?: string } | null;
+  readonly getKnownSpeakerIds?: (groupId: string) => ReadonlySet<string>;
+  readonly isKnownOtherBot?: (groupId: string, userId: string) => boolean;
+  readonly getPassiveTokenSender?: (groupId: string, token: string) => string | undefined;
   readonly getGroupSendability: (groupId: string) => GroupSendabilityStatus;
   readonly onSendabilityChanged: (
     groupId: string,
@@ -623,45 +646,346 @@ async function readValidatedLocalImageFile(
   };
 }
 
-function buildOutboundSubMessages(message: OutgoingMessage): OutboundSubMessage[] {
-  const subMessages: OutboundSubMessage[] = [];
-  let textBuffer = '';
-  let explicitReplyTo = asNonEmptyString(message.replyTo);
+const OUTBOUND_CQ_TAG_PATTERN = /\[CQ:[a-zA-Z0-9_-]+(?:,[^\]]*)?\]/i;
 
-  const appendTextToken = (token: string): void => {
-    if (token.length === 0) {
-      return;
+interface OutboundBuildContext {
+  readonly groupId?: string;
+  readonly nowMs?: number;
+  readonly selfUserId?: string;
+  readonly msgIdxMap?: QqbotMsgIdxMap;
+  readonly verifyGroupMemberOpenId?: (
+    groupId: string,
+    userId: string,
+  ) => { readonly displayName?: string } | null;
+  readonly knownSpeakerIds?: ReadonlySet<string>;
+  readonly isKnownOtherBot?: (groupId: string, userId: string) => boolean;
+  readonly getPassiveTokenSender?: (groupId: string, token: string) => string | undefined;
+  readonly strictVerification?: boolean;
+}
+
+function assertNoForbiddenQqControlInRawText(raw: string): void {
+  if (raw.length === 0) {
+    return;
+  }
+  if (containsAtAllAttempt(raw)) {
+    throw new RejectedError({
+      reason: 'invalid_message',
+      retryable: false,
+      message: '禁止在群消息中 @全体成员',
+    });
+  }
+  const { normalized, collapsed } = normalizePolicyDetectionCopy(raw);
+  if (OUTBOUND_CQ_TAG_PATTERN.test(normalized) || OUTBOUND_CQ_TAG_PATTERN.test(collapsed)) {
+    throw new RejectedError({
+      reason: 'invalid_message',
+      retryable: false,
+      message: '禁止在群消息中发送 CQ 控制标签',
+    });
+  }
+}
+
+function validateAndExtractAtTargetId(rawUserId: string): string {
+  let hasInvalidChar = /[<>\s@]/.test(rawUserId);
+  if (!hasInvalidChar) {
+    for (let i = 0; i < rawUserId.length; i += 1) {
+      const code = rawUserId.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) {
+        hasInvalidChar = true;
+        break;
+      }
     }
-    if (textBuffer.length === 0) {
-      textBuffer = token;
-      return;
+  }
+  if (hasInvalidChar) {
+    throw new RejectedError({
+      reason: 'invalid_message',
+      retryable: false,
+      message: 'AT 目标 userId 包含非法字符（拒绝 <、>、@、空白或控制字符）',
+    });
+  }
+  const uid = rawUserId.trim();
+  if (uid.length === 0) {
+    throw new RejectedError({
+      reason: 'invalid_message',
+      retryable: false,
+      message: 'AT 目标 userId 不能为空',
+    });
+  }
+  if (!isValidAtUserId(uid)) {
+    throw new RejectedError({
+      reason: 'invalid_message',
+      retryable: false,
+      message: '禁止在群消息中 @全体成员或使用非合法 member_openid 格式的 AT 目标',
+    });
+  }
+  return uid;
+}
+
+function buildOutboundSubMessages(
+  message: OutgoingMessage,
+  context: OutboundBuildContext = {},
+): OutboundSubMessage[] {
+  let explicitReplyTo = asNonEmptyString(message.replyTo);
+  const passiveToken = asNonEmptyString(message.passiveToken);
+  const selfUserId = context.selfUserId?.trim() ?? '';
+  const knownRawIds = new Set<string>();
+  if (selfUserId.length > 0) {
+    knownRawIds.add(selfUserId);
+  }
+  if (context.groupId !== undefined && context.groupId.trim().length > 0) {
+    knownRawIds.add(context.groupId.trim());
+  }
+  if (passiveToken !== undefined) {
+    knownRawIds.add(passiveToken);
+  }
+  if (explicitReplyTo !== undefined) {
+    knownRawIds.add(explicitReplyTo);
+  }
+  if (context.knownSpeakerIds !== undefined) {
+    for (const id of context.knownSpeakerIds) {
+      const clean = id.trim();
+      if (clean.length > 0) {
+        knownRawIds.add(clean);
+      }
     }
-    if (token.startsWith('<@') && !/\s$/.test(textBuffer)) {
-      textBuffer += ` ${token}`;
-      return;
-    }
-    if (textBuffer.endsWith('>') && /<@[^>]+>$/.test(textBuffer) && !/^\s/.test(token)) {
-      textBuffer += ` ${token}`;
-      return;
-    }
-    textBuffer += token;
+  }
+
+  // First pass: validate all segments, collect replyTo / atSegments, and block cross-segment @all / CQ smuggling
+  const atUserIds: string[] = [];
+  let rawWithAtBuffer = '';
+  let rawWithoutAtBuffer = '';
+  let hasImageSegment = false;
+
+  const flushRawPrecheck = (): void => {
+    assertNoForbiddenQqControlInRawText(rawWithAtBuffer);
+    assertNoForbiddenQqControlInRawText(rawWithoutAtBuffer);
+    rawWithAtBuffer = '';
+    rawWithoutAtBuffer = '';
   };
 
-  const flushTextBuffer = (): void => {
-    const trimmed = textBuffer.trim();
-    textBuffer = '';
-    if (trimmed.length > 0) {
-      // Final defense-in-depth check on assembled text (catches split segments, HTML entities, NFKC, zero-width).
-      if (containsAtAllAttempt(trimmed)) {
+  for (const seg of message.segments) {
+    switch (seg.type) {
+      case 'text': {
+        assertNoForbiddenQqControlInRawText(seg.text);
+        rawWithAtBuffer += seg.text;
+        rawWithoutAtBuffer += seg.text;
+        break;
+      }
+      case 'at': {
+        const uid = validateAndExtractAtTargetId(seg.userId);
+        atUserIds.push(uid);
+        knownRawIds.add(uid);
+        const rawMentionPreview =
+          seg.name !== undefined && seg.name.trim().length > 0 ? `@${seg.name}` : `<@${uid}>`;
+        rawWithAtBuffer += rawMentionPreview;
+        break;
+      }
+      case 'face': {
+        const label = asNonEmptyString(seg.name);
+        const faceToken = label !== undefined ? `[表情:${label}]` : `[表情:${seg.faceId}]`;
+        rawWithAtBuffer += faceToken;
+        rawWithoutAtBuffer += faceToken;
+        break;
+      }
+      case 'reply': {
+        if (explicitReplyTo === undefined) {
+          explicitReplyTo = asNonEmptyString(seg.messageId);
+          if (explicitReplyTo !== undefined) {
+            knownRawIds.add(explicitReplyTo);
+          }
+        }
+        break;
+      }
+      case 'image': {
+        hasImageSegment = true;
+        flushRawPrecheck();
+        break;
+      }
+      case 'sticker':
+      case 'forward':
+      case 'unknown':
+        throw new RejectedError({
+          reason: 'capability_unsupported',
+          retryable: false,
+          message: `官方 QQ Bot 不支持发送 ${seg.type} 类型消息段`,
+        });
+    }
+  }
+  flushRawPrecheck();
+
+  // Branch A: Explicit directed interaction (`interaction: true`) -> controlled official Markdown `<qqbot-at-user />`
+  if (message.interaction === true) {
+    if (hasImageSegment) {
+      throw new RejectedError({
+        reason: 'invalid_message',
+        retryable: false,
+        message: '定向互动消息不支持混入图片段',
+      });
+    }
+    if (atUserIds.length !== 1) {
+      throw new RejectedError({
+        reason: 'invalid_message',
+        retryable: false,
+        message: '定向互动消息必须且仅包含一个目标 member_openid',
+      });
+    }
+    const targetUid = atUserIds[0]!;
+    if (
+      !isValidQqbotMemberOpenId(targetUid) ||
+      (selfUserId.length > 0 && targetUid === selfUserId)
+    ) {
+      throw new RejectedError({
+        reason: 'invalid_message',
+        retryable: false,
+        message: '定向互动目标不是有效的群成员 member_openid',
+      });
+    }
+    if (context.strictVerification === true) {
+      if (context.groupId === undefined || context.verifyGroupMemberOpenId === undefined) {
         throw new RejectedError({
           reason: 'invalid_message',
           retryable: false,
-          message: '禁止在群消息中 @全体成员',
+          message: '缺少同群成员核验上下文，拒绝发送定向互动消息',
         });
       }
+      const verified = context.verifyGroupMemberOpenId(context.groupId, targetUid);
+      if (verified === null) {
+        throw new RejectedError({
+          reason: 'invalid_message',
+          retryable: false,
+          message: '定向互动目标未通过同群有效真实 member_openid 核验，拒绝发送',
+        });
+      }
+    }
+
+    let commandBuffer = '';
+    for (const seg of message.segments) {
+      if (seg.type === 'text') {
+        commandBuffer += seg.text;
+      } else if (seg.type === 'face') {
+        const label = asNonEmptyString(seg.name);
+        commandBuffer += label !== undefined ? `[表情:${label}]` : `[表情:${seg.faceId}]`;
+      }
+    }
+    const commandText = commandBuffer.trim();
+    const interactionCheck = validateQqbotInteractionText(commandText, { knownRawIds });
+    if (!interactionCheck.ok) {
+      throw new RejectedError({
+        reason: 'invalid_message',
+        retryable: false,
+        message: interactionCheck.detail,
+      });
+    }
+
+    return [
+      {
+        kind: 'markdown',
+        markdownContent: `<qqbot-at-user id="${targetUid}" /> ${commandText}`,
+        ...(explicitReplyTo !== undefined ? { replyTo: explicitReplyTo } : {}),
+      },
+    ];
+  }
+
+  // Branch B: Ordinary QQ group message -> native reply preferred, reliable nickname fallback, otherwise omit; never emit raw IDs or control tags
+  const passiveTriggerSenderId =
+    passiveToken !== undefined && context.groupId !== undefined
+      ? (context.getPassiveTokenSender?.(context.groupId, passiveToken) ??
+        (context.nowMs !== undefined
+          ? context.msgIdxMap?.getEntry(context.groupId, passiveToken, context.nowMs)?.senderUserId
+          : undefined))
+      : undefined;
+  if (
+    context.strictVerification === true &&
+    context.groupId !== undefined &&
+    context.isKnownOtherBot !== undefined
+  ) {
+    for (const uid of atUserIds) {
+      if (
+        context.isKnownOtherBot(context.groupId, uid) &&
+        (passiveToken === undefined ||
+          passiveTriggerSenderId === undefined ||
+          uid !== passiveTriggerSenderId)
+      ) {
+        throw new RejectedError({
+          reason: 'invalid_message',
+          retryable: false,
+          message: '定向互动其他机器人必须显式设置 interaction=true，禁止降级为普通 @ 文本',
+        });
+      }
+    }
+  }
+
+  let effectiveReplyTo = explicitReplyTo;
+  let nativeQuoteTargetUserId: string | undefined;
+
+  if (
+    context.groupId !== undefined &&
+    context.msgIdxMap !== undefined &&
+    context.nowMs !== undefined
+  ) {
+    if (explicitReplyTo !== undefined) {
+      const explicitEntry = context.msgIdxMap.getEntry(
+        context.groupId,
+        explicitReplyTo,
+        context.nowMs,
+      );
+      if (explicitEntry !== undefined) {
+        nativeQuoteTargetUserId = explicitEntry.senderUserId;
+      }
+    } else if (atUserIds.length === 1 && passiveToken !== undefined) {
+      const passiveEntry = context.msgIdxMap.getEntry(context.groupId, passiveToken, context.nowMs);
+      if (passiveEntry !== undefined && passiveEntry.senderUserId === atUserIds[0]) {
+        effectiveReplyTo = passiveToken;
+        nativeQuoteTargetUserId = passiveEntry.senderUserId;
+      }
+    }
+  }
+
+  const subMessages: OutboundSubMessage[] = [];
+  let textBuffer = '';
+  let needsSpaceBeforeNextText = false;
+  let consumedNativeQuoteTarget = false;
+
+  const appendPlainPiece = (piece: string, isMentionName = false): void => {
+    if (piece.length === 0) {
+      return;
+    }
+    if (isMentionName) {
+      if (textBuffer.length > 0 && !/\s$/.test(textBuffer)) {
+        textBuffer += ` ${piece}`;
+      } else {
+        textBuffer += piece;
+      }
+      needsSpaceBeforeNextText = true;
+      return;
+    }
+    if (needsSpaceBeforeNextText && !/^\s/.test(piece)) {
+      textBuffer += ` ${piece}`;
+    } else {
+      textBuffer += piece;
+    }
+    needsSpaceBeforeNextText = false;
+  };
+
+  const flushTextBuffer = (): void => {
+    const raw = textBuffer;
+    textBuffer = '';
+    needsSpaceBeforeNextText = false;
+    if (raw.trim().length === 0) {
+      return;
+    }
+    assertNoForbiddenQqControlInRawText(raw);
+    const sanitized = sanitizeQqbotPlainText(raw, { knownRawIds });
+    if (sanitized.sawAtAll) {
+      throw new RejectedError({
+        reason: 'invalid_message',
+        retryable: false,
+        message: '禁止在群消息中 @全体成员',
+      });
+    }
+    if (sanitized.text.length > 0) {
       subMessages.push({
         kind: 'text',
-        content: trimmed,
+        content: sanitized.text,
       });
     }
   };
@@ -669,61 +993,32 @@ function buildOutboundSubMessages(message: OutgoingMessage): OutboundSubMessage[
   for (const seg of message.segments) {
     switch (seg.type) {
       case 'text': {
-        if (containsAtAllAttempt(seg.text)) {
-          throw new RejectedError({
-            reason: 'invalid_message',
-            retryable: false,
-            message: '禁止在群消息中 @全体成员',
-          });
-        }
-        appendTextToken(seg.text);
+        appendPlainPiece(seg.text);
         break;
       }
       case 'at': {
-        let hasInvalidChar = /[<>\s@]/.test(seg.userId);
-        if (!hasInvalidChar) {
-          for (let i = 0; i < seg.userId.length; i += 1) {
-            const code = seg.userId.charCodeAt(i);
-            if (code <= 0x1f || code === 0x7f) {
-              hasInvalidChar = true;
-              break;
-            }
-          }
-        }
-        if (hasInvalidChar) {
-          throw new RejectedError({
-            reason: 'invalid_message',
-            retryable: false,
-            message: 'AT 目标 userId 包含非法字符（拒绝 <、>、@、空白或控制字符）',
-          });
-        }
         const uid = seg.userId.trim();
-        if (uid.length === 0) {
-          throw new RejectedError({
-            reason: 'invalid_message',
-            retryable: false,
-            message: 'AT 目标 userId 不能为空',
-          });
+        const isLeadingInBuffer = textBuffer.trim().length === 0;
+        if (isLeadingInBuffer && !consumedNativeQuoteTarget && nativeQuoteTargetUserId === uid) {
+          consumedNativeQuoteTarget = true;
+          break;
         }
-        if (!isValidAtUserId(uid)) {
-          throw new RejectedError({
-            reason: 'invalid_message',
-            retryable: false,
-            message: '禁止在群消息中 @全体成员或使用非合法 member_openid 格式的 AT 目标',
-          });
+        const verified =
+          context.groupId !== undefined && context.verifyGroupMemberOpenId !== undefined
+            ? context.verifyGroupMemberOpenId(context.groupId, uid)
+            : null;
+        const reliableName = isReliableDisplayName(seg.name, uid) ?? verified?.displayName;
+        if (reliableName !== undefined) {
+          appendPlainPiece(`@${reliableName}`, true);
         }
-        appendTextToken(`<@${uid}>`);
         break;
       }
       case 'face': {
         const label = asNonEmptyString(seg.name);
-        appendTextToken(label !== undefined ? `[表情:${label}]` : `[表情:${seg.faceId}]`);
+        appendPlainPiece(label !== undefined ? `[表情:${label}]` : `[表情:${seg.faceId}]`);
         break;
       }
       case 'reply': {
-        if (explicitReplyTo === undefined) {
-          explicitReplyTo = asNonEmptyString(seg.messageId);
-        }
         break;
       }
       case 'image': {
@@ -737,11 +1032,7 @@ function buildOutboundSubMessages(message: OutgoingMessage): OutboundSubMessage[
       case 'sticker':
       case 'forward':
       case 'unknown':
-        throw new RejectedError({
-          reason: 'capability_unsupported',
-          retryable: false,
-          message: `官方 QQ Bot 不支持发送 ${seg.type} 类型消息段`,
-        });
+        break;
     }
   }
 
@@ -755,10 +1046,10 @@ function buildOutboundSubMessages(message: OutgoingMessage): OutboundSubMessage[
     });
   }
 
-  if (explicitReplyTo !== undefined && subMessages[0] !== undefined) {
+  if (effectiveReplyTo !== undefined && subMessages[0] !== undefined) {
     subMessages[0] = {
       ...subMessages[0],
-      replyTo: explicitReplyTo,
+      replyTo: effectiveReplyTo,
     };
   }
 
@@ -767,7 +1058,7 @@ function buildOutboundSubMessages(message: OutgoingMessage): OutboundSubMessage[
 
 export function countQqbotOutboundSubMessages(message: OutgoingMessage): number {
   try {
-    return buildOutboundSubMessages(message).length;
+    return buildOutboundSubMessages(message, { strictVerification: false }).length;
   } catch {
     return 0;
   }
@@ -887,8 +1178,49 @@ export class QqbotOutboundClient {
     return this.options.sendMode;
   }
 
-  countOutboundSubMessages(message: OutgoingMessage): number {
-    return countQqbotOutboundSubMessages(message);
+  private buildSubMessagesForGroup(
+    groupId: string,
+    message: OutgoingMessage,
+    nowMs: number,
+  ): OutboundSubMessage[] {
+    const cleanGroup = groupId.trim();
+    return buildOutboundSubMessages(message, {
+      groupId: cleanGroup,
+      nowMs,
+      ...(this.options.getSelfUserId !== undefined
+        ? { selfUserId: this.options.getSelfUserId() }
+        : {}),
+      msgIdxMap: this.options.msgIdxMap,
+      ...(this.options.verifyGroupMemberOpenId !== undefined
+        ? { verifyGroupMemberOpenId: this.options.verifyGroupMemberOpenId }
+        : {}),
+      ...(this.options.getKnownSpeakerIds !== undefined
+        ? { knownSpeakerIds: this.options.getKnownSpeakerIds(cleanGroup) }
+        : {}),
+      ...(this.options.isKnownOtherBot !== undefined
+        ? { isKnownOtherBot: this.options.isKnownOtherBot }
+        : {}),
+      ...(this.options.getPassiveTokenSender !== undefined
+        ? { getPassiveTokenSender: this.options.getPassiveTokenSender }
+        : {}),
+      strictVerification: true,
+    });
+  }
+
+  countOutboundSubMessages(message: OutgoingMessage, groupId?: string): number {
+    if (groupId !== undefined && groupId.trim().length > 0) {
+      try {
+        return this.buildSubMessagesForGroup(groupId, message, this.options.clock.now()).length;
+      } catch {
+        return 0;
+      }
+    }
+    try {
+      const staticSubs = buildOutboundSubMessages(message, { strictVerification: false });
+      return staticSubs.length;
+    } catch {
+      return 0;
+    }
   }
 
   /**
@@ -1000,6 +1332,25 @@ export class QqbotOutboundClient {
     }
   }
 
+  invalidateGroup(groupId: string): void {
+    const cleanGroup = groupId.trim();
+    if (cleanGroup.length === 0) {
+      return;
+    }
+    for (const entry of this.idempotencyBindings.values()) {
+      if (entry.groupId === cleanGroup) {
+        entry.invalidated = true;
+      }
+    }
+    this.downgradedGroups.delete(cleanGroup);
+    const groupPrefix = `${cleanGroup}:`;
+    for (const cacheKey of [...this.fileInfoCache.keys()]) {
+      if (cacheKey.startsWith(groupPrefix)) {
+        this.fileInfoCache.delete(cacheKey);
+      }
+    }
+  }
+
   getInFlightCount(): number {
     return this.inFlightPromises.size;
   }
@@ -1032,7 +1383,24 @@ export class QqbotOutboundClient {
         message: 'QQ Bot 适配器正在停止，拒绝新发送请求',
       });
     }
-    if (cleanGroupId.length === 0 || !this.options.allowedGroups.has(cleanGroupId)) {
+    const sendability = this.options.getGroupSendability(cleanGroupId);
+    if (this.options.allowAllGroups === true && sendability === 'removed') {
+      const safeGroup = redactGroupIdForLog(
+        'qqbot',
+        cleanGroupId,
+        this.options.showContent ?? false,
+      );
+      throw new RejectedError({
+        reason: 'removed',
+        retryable: false,
+        message: `机器人已不在群 ${safeGroup} 中，拒绝发送`,
+      });
+    }
+    const groupValidForMode =
+      this.options.allowAllGroups === true
+        ? isValidQqbotGroupOpenId(cleanGroupId) && this.options.allowedGroups.has(cleanGroupId)
+        : cleanGroupId.length > 0 && this.options.allowedGroups.has(cleanGroupId);
+    if (!groupValidForMode) {
       const safeGroup =
         cleanGroupId.length > 0
           ? redactGroupIdForLog('qqbot', cleanGroupId, this.options.showContent ?? false)
@@ -1040,7 +1408,10 @@ export class QqbotOutboundClient {
       throw new RejectedError({
         reason: 'unauthorized',
         retryable: false,
-        message: `群 ${safeGroup} 不在 groups.allowlist 白名单内，拒绝发送`,
+        message:
+          this.options.allowAllGroups === true
+            ? `群 ${safeGroup} 尚未收到网关有效群事件，拒绝发送`
+            : `群 ${safeGroup} 不在 groups.allowlist 白名单内，拒绝发送`,
       });
     }
 
@@ -1049,7 +1420,6 @@ export class QqbotOutboundClient {
       cleanGroupId,
       this.options.showContent ?? false,
     );
-    const sendability = this.options.getGroupSendability(cleanGroupId);
     if (sendability === 'muted') {
       throw new RejectedError({
         reason: 'muted',
@@ -1065,8 +1435,8 @@ export class QqbotOutboundClient {
       });
     }
 
-    const subMessages = buildOutboundSubMessages(message);
     const nowMs = this.options.clock.now();
+    const subMessages = this.buildSubMessagesForGroup(cleanGroupId, message, nowMs);
     this.cleanupCachesByTime(nowMs);
     this.pruneExpiredBindings(nowMs);
 
@@ -1995,10 +2365,15 @@ export class QqbotOutboundClient {
             msg_type: QQBOT_MSG_TYPE_TEXT,
             content: sub.content,
           }
-        : {
-            msg_type: QQBOT_MSG_TYPE_MEDIA,
-            media: { file_info: params.fileInfo },
-          };
+        : sub.kind === 'markdown'
+          ? {
+              msg_type: QQBOT_MSG_TYPE_MARKDOWN,
+              markdown: { content: sub.markdownContent },
+            }
+          : {
+              msg_type: QQBOT_MSG_TYPE_MEDIA,
+              media: { file_info: params.fileInfo },
+            };
 
     if (binding.isPassive && binding.msgId !== undefined && binding.msgSeq !== undefined) {
       if (binding.tokenKind === 'event_id') {
@@ -2097,7 +2472,8 @@ export class QqbotOutboundClient {
       const refIdx = extInfo !== undefined ? asNonEmptyString(extInfo['ref_idx']) : undefined;
       const settledAtMs = this.options.clock.now();
       if (refIdx !== undefined) {
-        this.options.msgIdxMap.set(params.groupId, refIdx, sentId, settledAtMs);
+        const selfUid = this.options.getSelfUserId?.();
+        this.options.msgIdxMap.set(params.groupId, refIdx, sentId, settledAtMs, selfUid);
       }
 
       const timestamp = parseQqbotTimestampMs(sanitized['timestamp'], settledAtMs);
@@ -2390,7 +2766,7 @@ export class QqbotOutboundClient {
       throw new RejectedError({
         reason: 'capability_unsupported',
         retryable: false,
-        message: `当前机器人缺少该消息类型的平台权限 (err_code=${errCode})`,
+        message: `当前机器人缺少该消息类型（如 Markdown/模板/ARK）的平台权限 (err_code=${errCode})`,
         raw,
         cause: params.cause,
       });

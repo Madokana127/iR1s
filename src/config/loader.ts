@@ -431,6 +431,12 @@ function applyEnvironmentOverrides(
     qqbotSection['allowSend'] = parseBoolOverride(envQqbotAllowSend);
   }
 
+  const envQqbotAllowAllGroups = env[envVarName('QQBOT_ALLOW_ALL_GROUPS')];
+  if (envQqbotAllowAllGroups !== undefined && envQqbotAllowAllGroups.trim().length > 0) {
+    const qqbotSection = ensureNestedObject(root, 'qqbot');
+    qqbotSection['allowAllGroups'] = parseBoolOverride(envQqbotAllowAllGroups);
+  }
+
   const envQqbotReadAllMessages = env[envVarName('QQBOT_READ_ALL_MESSAGES')];
   if (envQqbotReadAllMessages !== undefined && envQqbotReadAllMessages.trim().length > 0) {
     const qqbotSection = ensureNestedObject(root, 'qqbot');
@@ -982,6 +988,7 @@ export function loadConfig(options: LoadConfigOptions = {}): LoadedConfigResult 
       stickers: parsed.stickers,
       tools: parsed.tools,
       memory: parsed.memory,
+      shadowComparison: parsed.shadowComparison,
       ...(resolvedSearch !== undefined ? { search: resolvedSearch } : {}),
     },
     configPath: resolvedPath,

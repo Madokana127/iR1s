@@ -342,6 +342,53 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       db.exec('ALTER TABLE member_notes ADD COLUMN pruned_last_activity_at INTEGER');
     },
   },
+  {
+    version: 16,
+    name: 'add_message_persona_version',
+    up(db: DatabaseSync): void {
+      const columns = db.prepare('PRAGMA table_info(messages)').all() as Array<{
+        readonly name?: unknown;
+      }>;
+      if (!columns.some((col) => col['name'] === 'persona_version')) {
+        db.exec('ALTER TABLE messages ADD COLUMN persona_version TEXT');
+      }
+    },
+  },
+  {
+    version: 17,
+    name: 'add_group_session_generations',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS group_session_generations (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          generation INTEGER NOT NULL DEFAULT 0,
+          last_reset_message_id TEXT,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS group_session_resets (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          generation INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id, message_id)
+        );
+      `);
+      const columns = db.prepare('PRAGMA table_info(messages)').all() as Array<{
+        readonly name?: unknown;
+      }>;
+      if (!columns.some((col) => col['name'] === 'session_generation')) {
+        db.exec('ALTER TABLE messages ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 0');
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_messages_group_generation_time
+          ON messages(platform, group_id, session_generation, timestamp DESC, id DESC);
+      `);
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

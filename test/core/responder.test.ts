@@ -25,14 +25,25 @@ import {
   type BudgetWarningEvent,
 } from '../../src/core/budget.js';
 import type { ChatMessage } from '../../src/core/events.js';
-import { DEFAULT_PERSONA, type Persona } from '../../src/core/persona.js';
+import {
+  STALE_SELF_AUTHOR_LABEL,
+  STALE_SELF_MESSAGE_PLACEHOLDER,
+  STALE_SELF_REPLY_PREVIEW_PLACEHOLDER,
+  STALE_SELF_REPLY_TARGET_LABEL,
+} from '../../src/core/context.js';
+import { DEFAULT_PERSONA, parsePersonaMarkdown, type Persona } from '../../src/core/persona.js';
+import { computePersonaVersion } from '../../src/core/persona-state.js';
 import {
   RESPONDER_TOOLS,
   Responder,
   buildOutgoingMessageFromReply,
+  containsAtAllAttempt,
   createResponderFromConfig,
   createResponderTools,
+  parseOptionalReplyIntent,
   parseResponderResponse,
+  sanitizeQqbotPlainText,
+  validateQqbotInteractionText,
   validateReplyMessages,
   type ResponderTurnRecord,
 } from '../../src/core/responder.js';
@@ -5443,5 +5454,1667 @@ describe('M4-1 multi-round tool loop in Responder', () => {
     expect(retryTools?.map((t) => t.name)).toEqual(['send_messages', 'stay_silent']);
     expect(JSON.stringify(wireBodies[2]?.['messages'])).toContain('"tool_use"');
     expect(JSON.stringify(wireBodies[2]?.['messages'])).toContain('"tool_result"');
+  });
+});
+
+describe('b41.103 invited interaction & post-response intent support', () => {
+  it('parses optional intent in both tools and json modes while degrading unknown values safely, and scopes schema to post-response turns', async () => {
+    expect(parseOptionalReplyIntent('correction')).toBe('correction');
+    expect(parseOptionalReplyIntent(' SUPPLEMENT ')).toBe('supplement');
+    expect(parseOptionalReplyIntent('agreement')).toBe('agreement');
+    expect(parseOptionalReplyIntent('other_unknown')).toBeUndefined();
+    expect(parseOptionalReplyIntent(123)).toBeUndefined();
+
+    // Direct-mention tools schema omits intent to save tokens; post-response includes it;
+    // interaction flag is exposed only when allowedAtParticipants is non-empty.
+    const directTools = createResponderTools(3, [], false, false);
+    const postTools = createResponderTools(3, [], true, true);
+    const directProps = (directTools[0]!.parameters as { properties: Record<string, unknown> })
+      .properties;
+    const postProps = (postTools[0]!.parameters as { properties: Record<string, unknown> })
+      .properties;
+    expect(directProps['intent']).toBeUndefined();
+    expect(postProps['intent']).toBeDefined();
+    const postItemProps = (
+      postProps['messages'] as { items: { properties: Record<string, unknown> } }
+    ).items.properties;
+    expect(postItemProps['interaction']).toBeDefined();
+    const directItemProps = (
+      directProps['messages'] as { items: { properties: Record<string, unknown> } }
+    ).items.properties;
+    expect(directItemProps['interaction']).toBeUndefined();
+
+    const mPrev = makeMessage({
+      messageId: 'm-post-1',
+      platform: 'qqbot',
+      groupId: 'g-1',
+      sender: { userId: 'u-1', nickname: 'Alice' },
+      segments: [{ type: 'text', text: 'Node 26 要手动装吗' }],
+    });
+    const mAns = makeMessage({
+      messageId: 'm-post-2',
+      platform: 'qqbot',
+      groupId: 'g-1',
+      sender: { userId: 'u-2', nickname: 'Bob' },
+      segments: [{ type: 'text', text: 'fnm 可以装' }],
+    });
+
+    const requests: LlmChatRequest[] = [];
+    let callIdx = 0;
+    const client = new FakeLlmClient((req) => {
+      requests.push(req);
+      callIdx += 1;
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: `c_intent_${callIdx}`,
+            name: 'send_messages',
+            arguments: {
+              messages: [{ text: 'Windows 也可以直接 winget' }],
+              intent: callIdx === 1 ? 'supplement' : 'invalid_intent_value',
+            },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+
+    const postRes = await new Responder({
+      llmClient: client,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-1',
+      selfUserId: 'bot-1',
+      messages: [mPrev, mAns],
+      triggerMessage: mAns,
+      isDirectMention: false,
+      isPostResponse: true,
+    });
+    expect(postRes.outcome).toBe('send_messages');
+    expect(postRes.intent).toBe('supplement');
+    expect(requests[0]?.system).toContain('主动插话意图');
+    expect(requests[0]?.system).toContain('最低认同档');
+    expect(requests[0]?.system).toContain('当前话题已有群友回应');
+    expect(requests[0]?.messages[0]?.content).toContain('未标注将按最低认同档');
+
+    const invalidFallbackRes = await new Responder({
+      llmClient: client,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-1',
+      selfUserId: 'bot-1',
+      messages: [mPrev, mAns],
+      triggerMessage: mAns,
+      isDirectMention: false,
+      isPostResponse: true,
+    });
+    expect(invalidFallbackRes.outcome).toBe('send_messages');
+    expect(invalidFallbackRes.intent).toBeUndefined();
+
+    // Missing intent field in tools mode stays compatible (intent=undefined)
+    const missingToolsClient = new FakeLlmClient(() => ({
+      text: '',
+      toolCalls: [
+        {
+          id: 'c_missing_intent',
+          name: 'send_messages',
+          arguments: { messages: [{ text: '确实是这样' }] },
+        },
+      ],
+      stopReason: 'tool_use',
+    }));
+    const missingToolsRes = await new Responder({
+      llmClient: missingToolsClient,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-1',
+      selfUserId: 'bot-1',
+      messages: [mPrev, mAns],
+      triggerMessage: mAns,
+      isDirectMention: false,
+      isPostResponse: true,
+    });
+    expect(missingToolsRes.outcome).toBe('send_messages');
+    expect(missingToolsRes.intent).toBeUndefined();
+
+    // json mode parses valid intent and tolerates missing intent cleanly too
+    let jsonCallIdx = 0;
+    const jsonClient = new FakeLlmClient(() => {
+      jsonCallIdx += 1;
+      return {
+        text:
+          jsonCallIdx === 1
+            ? '{"action":"send_messages","messages":[{"text":"那个参数其实是毫秒不是秒"}],"intent":"correction"}'
+            : '{"action":"send_messages","messages":[{"text":"原来如此"}]}',
+        toolCalls: [],
+        stopReason: 'stop',
+      };
+    });
+    const jsonRes = await new Responder({
+      llmClient: jsonClient,
+      protocolMode: 'json',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-1',
+      selfUserId: 'bot-1',
+      messages: [mPrev, mAns],
+      triggerMessage: mAns,
+      isDirectMention: false,
+      isPostResponse: true,
+    });
+    expect(jsonRes.outcome).toBe('send_messages');
+    expect(jsonRes.intent).toBe('correction');
+
+    const jsonMissingIntentRes = await new Responder({
+      llmClient: jsonClient,
+      protocolMode: 'json',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-1',
+      selfUserId: 'bot-1',
+      messages: [mPrev, mAns],
+      triggerMessage: mAns,
+      isDirectMention: false,
+      isPostResponse: true,
+    });
+    expect(jsonMissingIntentRes.outcome).toBe('send_messages');
+    expect(jsonMissingIntentRes.intent).toBeUndefined();
+  });
+
+  it('guides invited bot interaction structurally without scene hardcoding, labels bots accurately, strips redundant leading @ prefix, and rejects unauthorized targets', async () => {
+    const quotedBotCommand = makeMessage({
+      messageId: 'm-quote-cmd',
+      platform: 'qqbot',
+      groupId: 'G_QQBOT',
+      sender: { userId: 'u-alice', nickname: 'Alice' },
+      timestamp: 1_765_000_000_000,
+      segments: [
+        { type: 'at', userId: 'GAME_BOT_ID', name: '游戏助手', raw: { mention: { bot: true } } },
+        { type: 'text', text: ' 签到' },
+      ],
+    });
+    const inviteMsg = makeMessage({
+      messageId: 'm-invite-cmd',
+      platform: 'qqbot',
+      groupId: 'G_QQBOT',
+      sender: { userId: 'u-alice', nickname: 'Alice' },
+      timestamp: 1_765_000_005_000,
+      replyToMessageId: 'm-quote-cmd',
+      segments: [
+        { type: 'reply', messageId: 'm-quote-cmd' },
+        { type: 'at', userId: 'SELF_BOT_ID', name: '小鸢' },
+        { type: 'text', text: ' 你也一起去签个到呗' },
+      ],
+    });
+
+    const capturedRequests: LlmChatRequest[] = [];
+    const client = new FakeLlmClient((req) => {
+      capturedRequests.push(req);
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_invite',
+            name: 'send_messages',
+            arguments: {
+              messages: [{ text: '@游戏助手 签到', atUserId: 'GAME_BOT_ID', interaction: true }],
+            },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+
+    const okRes = await new Responder({
+      llmClient: client,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+      stripInvalidAtUserId: true,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_QQBOT',
+      selfUserId: 'SELF_BOT_ID',
+      messages: [quotedBotCommand, inviteMsg],
+      triggerMessage: inviteMsg,
+      isDirectMention: true,
+      allowedAtUserIds: ['u-alice', 'GAME_BOT_ID'],
+      groupMemberIds: ['u-alice', 'GAME_BOT_ID'],
+      knownBotIds: ['GAME_BOT_ID'],
+    });
+
+    expect(okRes.outcome).toBe('send_messages');
+    // Redundant leading "@游戏助手 " is stripped while preserving interaction=true
+    expect(okRes.messages).toEqual([{ text: '签到', atUserId: 'GAME_BOT_ID', interaction: true }]);
+    expect(capturedRequests[0]?.system).toContain('受邀互动');
+    expect(capturedRequests[0]?.system).toContain('自动转发');
+    expect(capturedRequests[0]?.system).not.toContain('截图');
+    expect(capturedRequests[0]?.messages[0]?.content).toContain(
+      '游戏助手(机器人) (userId=GAME_BOT_ID)',
+    );
+
+    // interaction=true with unverified / missing / non-string / self atUserId MUST reject (never strip to bare "签到")
+    for (const badInteractionArgs of [
+      { messages: [{ text: '签到', atUserId: 'UNVERIFIED_BOT_ID', interaction: true }] },
+      { messages: [{ text: '签到', interaction: true }] },
+      { messages: [{ text: '签到', atUserId: ['GAME_BOT_ID'], interaction: true }] },
+      { messages: [{ text: '签到', atUserId: 'SELF_BOT_ID', interaction: true }] },
+    ]) {
+      const rejectedRes = await new Responder({
+        llmClient: new FakeLlmClient(() => ({
+          text: '',
+          toolCalls: [{ id: 'c_bad_int', name: 'send_messages', arguments: badInteractionArgs }],
+          stopReason: 'tool_use',
+        })),
+        protocolMode: 'tools',
+        budgetLedger: makeTestLedger(),
+        stripInvalidAtUserId: true,
+      }).respond({
+        platform: 'qqbot',
+        groupId: 'G_QQBOT',
+        selfUserId: 'SELF_BOT_ID',
+        messages: [quotedBotCommand, inviteMsg],
+        triggerMessage: inviteMsg,
+        isDirectMention: true,
+        allowedAtUserIds: ['u-alice', 'GAME_BOT_ID'],
+        groupMemberIds: ['u-alice', 'GAME_BOT_ID'],
+      });
+      expect(rejectedRes.outcome).toBe('policy_rejected');
+      expect(rejectedRes.messages).toEqual([]);
+    }
+
+    // json mode interaction=true with missing/unverified target also rejects cleanly without bare command fallback
+    const jsonBadInteractionRes = await new Responder({
+      llmClient: new FakeLlmClient(() => ({
+        text: '{"action":"send_messages","messages":[{"text":"签到","atUserId":"STRANGER","interaction":true}]}',
+        toolCalls: [],
+        stopReason: 'stop',
+      })),
+      protocolMode: 'json',
+      budgetLedger: makeTestLedger(),
+      stripInvalidAtUserId: true,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_QQBOT',
+      selfUserId: 'SELF_BOT_ID',
+      messages: [quotedBotCommand, inviteMsg],
+      triggerMessage: inviteMsg,
+      isDirectMention: true,
+      allowedAtUserIds: ['u-alice', 'GAME_BOT_ID'],
+      groupMemberIds: ['u-alice', 'GAME_BOT_ID'],
+    });
+    expect(jsonBadInteractionRes.outcome).toBe('policy_rejected');
+    expect(jsonBadInteractionRes.messages).toEqual([]);
+
+    // Refusal / uncertainty cleanly stays silent without fabricating any @
+    const silentClient = new FakeLlmClient(() => ({
+      text: '',
+      toolCalls: [{ id: 'c_refuse', name: 'stay_silent', arguments: { reason: '指令不清楚' } }],
+      stopReason: 'tool_use',
+    }));
+    const silentRes = await new Responder({
+      llmClient: silentClient,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_QQBOT',
+      selfUserId: 'SELF_BOT_ID',
+      messages: [quotedBotCommand, inviteMsg],
+      triggerMessage: inviteMsg,
+      isDirectMention: true,
+      allowedAtUserIds: ['u-alice', 'GAME_BOT_ID'],
+      groupMemberIds: ['u-alice', 'GAME_BOT_ID'],
+    });
+    expect(silentRes.outcome).toBe('stay_silent');
+    expect(silentRes.messages).toEqual([]);
+  });
+
+  it('b41.104: propagates interaction flag in buildOutgoingMessageFromReply, blocks new @all tags, sanitizes qqbot ordinary echoes, and guards interaction text against free Markdown/links', async () => {
+    const outNormal = buildOutgoingMessageFromReply({ text: '普通消息', atUserId: 'U_1' });
+    expect(outNormal.interaction).toBeUndefined();
+    const outInt = buildOutgoingMessageFromReply({
+      text: '签到',
+      atUserId: 'U_1',
+      interaction: true,
+    });
+    expect(outInt.interaction).toBe(true);
+
+    expect(containsAtAllAttempt('<qqbot-at-everyone />')).toBe(true);
+    expect(containsAtAllAttempt('&lt;qqbot-at-everyone /&gt;')).toBe(true);
+    expect(containsAtAllAttempt('＜qqbot-at-\u200beveryone /＞')).toBe(true);
+    expect(containsAtAllAttempt('<qqbot-at-user id="all" />')).toBe(true);
+    expect(containsAtAllAttempt('<qqbot-at-user id=&quot;everyone&quot; />')).toBe(true);
+    expect(containsAtAllAttempt('<qqbot-at-user id="0123456789ABCDEF0123456789ABCDEF" />')).toBe(
+      false,
+    );
+
+    const sanitized = sanitizeQqbotPlainText(
+      `<@0123456789ABCDEF0123456789ABCDEF> <qqbot-at-user id="ABC" />：你好 0123456789abcdef0123456789abcdef 3 < 5`,
+    );
+    expect(sanitized).toEqual({ text: '你好 3 < 5', sawAtAll: false });
+    expect(sanitizeQqbotPlainText('大家 <qqbot-at-everyone />')).toEqual({
+      text: '',
+      sawAtAll: true,
+    });
+
+    expect(validateQqbotInteractionText('签到！抽卡？').ok).toBe(true);
+    expect(validateQqbotInteractionText('hello_world').ok).toBe(true);
+    expect(validateQqbotInteractionText('**签到**').ok).toBe(false);
+    expect(validateQqbotInteractionText('[点此](https://evil.com)').ok).toBe(false);
+    expect(validateQqbotInteractionText('签到 <qqbot-at-user id="X" />').ok).toBe(false);
+    expect(validateQqbotInteractionText('签到\n# 标题').ok).toBe(false);
+
+    // Responder on qqbot rejects interaction with free Markdown/link injection and strips ordinary LLM echoes
+    const triggerMsg = makeMessage({
+      messageId: 'm-trig-104',
+      platform: 'qqbot',
+      groupId: 'G_104',
+      sender: {
+        userId: '0123456789ABCDEF0123456789ABCDEF',
+        nickname: '0123456789ABCDEF0123456789ABCDEF',
+      },
+      segments: [
+        { type: 'at', userId: 'SELF_104' },
+        { type: 'text', text: ' hi' },
+      ],
+    });
+    const badMdClient = new FakeLlmClient(() => ({
+      text: '',
+      toolCalls: [
+        {
+          id: 'c_bad_md',
+          name: 'send_messages',
+          arguments: {
+            messages: [
+              {
+                text: '[点击](https://evil.com)',
+                atUserId: '0123456789ABCDEF0123456789ABCDEF',
+                interaction: true,
+              },
+            ],
+          },
+        },
+      ],
+      stopReason: 'tool_use',
+    }));
+    const badMdRes = await new Responder({
+      llmClient: badMdClient,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104',
+      selfUserId: 'SELF_104',
+      messages: [triggerMsg],
+      triggerMessage: triggerMsg,
+      isDirectMention: true,
+      allowedAtUserIds: ['0123456789ABCDEF0123456789ABCDEF'],
+      groupMemberIds: ['0123456789ABCDEF0123456789ABCDEF'],
+    });
+    expect(badMdRes.outcome).toBe('policy_rejected');
+
+    const echoClient = new FakeLlmClient(() => ({
+      text: '',
+      toolCalls: [
+        {
+          id: 'c_echo_104',
+          name: 'send_messages',
+          arguments: {
+            messages: [
+              {
+                text: '<qqbot-at-user id="0123456789ABCDEF0123456789ABCDEF" /> 哈喽 0123456789ABCDEF0123456789ABCDEF',
+              },
+            ],
+          },
+        },
+      ],
+      stopReason: 'tool_use',
+    }));
+    const echoRes = await new Responder({
+      llmClient: echoClient,
+      protocolMode: 'tools',
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104',
+      selfUserId: 'SELF_104',
+      messages: [triggerMsg],
+      triggerMessage: triggerMsg,
+      isDirectMention: true,
+      allowedAtUserIds: ['0123456789ABCDEF0123456789ABCDEF'],
+      groupMemberIds: ['0123456789ABCDEF0123456789ABCDEF'],
+    });
+    expect(echoRes.outcome).toBe('send_messages');
+    expect(echoRes.messages).toEqual([{ text: '哈喽' }]);
+  });
+
+  it('b41.104 rework: rejects non-trigger known bot atUserId without interaction=true before strip fallback, preserves human/trigger-bot/valid-interaction/sim, and catches glued hex OpenIDs without touching unrelated 40-char SHA', async () => {
+    const hexBot = '0123456789ABCDEF0123456789ABCDEF';
+    const hexHuman = 'FEDCBA9876543210FEDCBA9876543210';
+    const unrelatedSha40 = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b';
+
+    // 1) Known 32-hex OpenID glued to adjacent hex chars (`A+ID`, `ID+abc`, `@+ID+abc`, lowercase) is stripped,
+    //    while unrelated 40-char SHA-1 hashes remain completely untouched.
+    const knownSet = new Set([hexBot]);
+    expect(sanitizeQqbotPlainText(`A${hexBot}`, { knownRawIds: knownSet })).toEqual({
+      text: 'A',
+      sawAtAll: false,
+    });
+    expect(sanitizeQqbotPlainText(`${hexBot}abc`, { knownRawIds: knownSet })).toEqual({
+      text: 'abc',
+      sawAtAll: false,
+    });
+    expect(sanitizeQqbotPlainText(`@${hexBot}abc 你好`, { knownRawIds: knownSet })).toEqual({
+      text: 'abc 你好',
+      sawAtAll: false,
+    });
+    expect(
+      sanitizeQqbotPlainText(`前缀 a${hexBot.toLowerCase()} 后缀`, { knownRawIds: knownSet }),
+    ).toEqual({
+      text: '前缀 a 后缀',
+      sawAtAll: false,
+    });
+    expect(
+      sanitizeQqbotPlainText(`commit=${unrelatedSha40} OK`, { knownRawIds: knownSet }),
+    ).toEqual({
+      text: `commit=${unrelatedSha40} OK`,
+      sawAtAll: false,
+    });
+    expect(validateQqbotInteractionText(`A${hexBot}`, { knownRawIds: knownSet }).ok).toBe(false);
+    expect(validateQqbotInteractionText(`${hexBot}abc`, { knownRawIds: knownSet }).ok).toBe(false);
+
+    // Cross-bubble splice with adjacent hex chars (`A` + half1 | half2 + `abc`) is also blocked
+    const botMsg = makeMessage({
+      messageId: 'm-bot-104r',
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      sender: { userId: hexBot, nickname: '游戏助手', isBot: true },
+      segments: [{ type: 'text', text: '签到成功' }],
+    });
+    const humanTrigger = makeMessage({
+      messageId: 'm-human-104r',
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      sender: { userId: hexHuman, nickname: 'Alice' },
+      segments: [
+        { type: 'at', userId: 'SELF_104' },
+        { type: 'text', text: ' 去签到' },
+      ],
+    });
+    const crossSpliceVal = validateReplyMessages(
+      [{ text: `A${hexBot.slice(0, 16)}` }, { text: `${hexBot.slice(16)}abc` }],
+      {
+        platform: 'qqbot',
+        groupId: 'G_104R',
+        selfUserId: 'SELF_104',
+        triggerSenderUserId: hexHuman,
+        contextMessages: [botMsg, humanTrigger],
+      },
+    );
+    expect(crossSpliceVal.ok).toBe(false);
+
+    // 2) Reject non-trigger known bot atUserId when interaction is omitted or false (even with stripInvalidAtUserId: true!)
+    const cfg = createAppConfigWithDefaults({
+      llm: {
+        providers: [
+          {
+            name: 'p1',
+            kind: 'openai',
+            baseUrl: 'https://example.invalid/v1',
+            apiKey: 'sk-fake',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'p1', model: 'm1' },
+          vision: { provider: 'p1', model: 'm1' },
+        },
+      },
+    });
+    const mentionBotMsg = makeMessage({
+      messageId: 'm-mention-bot-104r',
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      sender: { userId: hexHuman, nickname: 'Alice' },
+      segments: [
+        {
+          type: 'at',
+          userId: hexBot,
+          name: '游戏助手',
+          raw: { mention: { bot: true } },
+        },
+        { type: 'text', text: ' 签到' },
+      ],
+    });
+
+    for (const [label, args] of [
+      ['omitted interaction', { messages: [{ text: '签到', atUserId: hexBot }] }],
+      ['false interaction', { messages: [{ text: '签到', atUserId: hexBot, interaction: false }] }],
+      ['non-keyword ordinary text', { messages: [{ text: '早上好', atUserId: hexBot }] }],
+      [
+        'non-anchor bot target',
+        {
+          messages: [
+            { text: '好的', atUserId: hexHuman },
+            { text: '签到', atUserId: hexBot },
+          ],
+        },
+      ],
+      ['array atUserId targeting bot', { messages: [{ text: '签到', atUserId: [hexBot] }] }],
+    ] as const) {
+      for (const contextSample of [
+        { msgs: [botMsg, humanTrigger], knownBotIds: undefined, members: [hexHuman, hexBot] },
+        {
+          msgs: [mentionBotMsg, humanTrigger],
+          knownBotIds: undefined,
+          members: [hexHuman, hexBot],
+        },
+        { msgs: [humanTrigger], knownBotIds: [hexBot], members: [hexHuman] }, // unverified member must NOT strip to bare text!
+      ]) {
+        const res = await createResponderFromConfig({
+          config: cfg,
+          llmClient: new FakeLlmClient(() => ({
+            text: '',
+            toolCalls: [{ id: `c_${label}`, name: 'send_messages', arguments: args }],
+            stopReason: 'tool_use',
+          })),
+          budgetLedger: makeTestLedger(),
+        }).respond({
+          platform: 'qqbot',
+          groupId: 'G_104R',
+          selfUserId: 'SELF_104',
+          messages: contextSample.msgs,
+          triggerMessage: humanTrigger,
+          isDirectMention: true,
+          allowedAtUserIds: contextSample.members,
+          groupMemberIds: contextSample.members,
+          ...(contextSample.knownBotIds !== undefined
+            ? { knownBotIds: contextSample.knownBotIds }
+            : {}),
+        });
+        expect(res.outcome).toBe('policy_rejected');
+        expect(res.violations?.[0]?.kind).toBe('interaction_flag_required');
+        expect(res.messages).toEqual([]);
+      }
+    }
+
+    // json mode interaction: false targeting known other bot also rejects cleanly
+    const jsonFalseRes = await new Responder({
+      protocolMode: 'json',
+      stripInvalidAtUserId: true,
+      llmClient: new FakeLlmClient(() => ({
+        text: JSON.stringify({
+          action: 'send_messages',
+          messages: [{ text: '签到', atUserId: hexBot, interaction: false }],
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+      })),
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      selfUserId: 'SELF_104',
+      messages: [botMsg, humanTrigger],
+      triggerMessage: humanTrigger,
+      isDirectMention: true,
+      allowedAtUserIds: [hexHuman, hexBot],
+      groupMemberIds: [hexHuman, hexBot],
+    });
+    expect(jsonFalseRes.outcome).toBe('policy_rejected');
+    expect(jsonFalseRes.violations?.[0]?.kind).toBe('interaction_flag_required');
+
+    // 3) Controls:
+    // 3a) Normal human reply / mentioning another human
+    const humanOkRes = await createResponderFromConfig({
+      config: cfg,
+      llmClient: new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_human_ok',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '没问题', atUserId: hexHuman }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      })),
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      selfUserId: 'SELF_104',
+      messages: [botMsg, humanTrigger],
+      triggerMessage: humanTrigger,
+      isDirectMention: true,
+      allowedAtUserIds: [hexHuman, hexBot],
+      groupMemberIds: [hexHuman, hexBot],
+    });
+    expect(humanOkRes.outcome).toBe('send_messages');
+    expect(humanOkRes.messages).toEqual([{ text: '没问题', atUserId: hexHuman }]);
+
+    // 3b) Trigger sender IS the bot itself -> normal reply without interaction=true succeeds
+    const botTriggerMsg = makeMessage({
+      messageId: 'm-bot-trig-104r',
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      sender: { userId: hexBot, nickname: '游戏助手', isBot: true },
+      segments: [
+        { type: 'at', userId: 'SELF_104' },
+        { type: 'text', text: ' 在吗' },
+      ],
+    });
+    const botTriggerRes = await createResponderFromConfig({
+      config: cfg,
+      llmClient: new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_bot_trig',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '在的呀', atUserId: hexBot }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      })),
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      selfUserId: 'SELF_104',
+      messages: [botTriggerMsg],
+      triggerMessage: botTriggerMsg,
+      isDirectMention: true,
+      allowedAtUserIds: [hexBot],
+      groupMemberIds: [hexBot],
+    });
+    expect(botTriggerRes.outcome).toBe('send_messages');
+    expect(botTriggerRes.messages).toEqual([{ text: '在的呀', atUserId: hexBot }]);
+
+    // 3c) Valid interaction: true succeeds (and tool schema carries tightened description within length budget)
+    const intClients: LlmChatRequest[] = [];
+    const validIntRes = await createResponderFromConfig({
+      config: cfg,
+      llmClient: new FakeLlmClient((req) => {
+        intClients.push(req);
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_int_ok',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '签到', atUserId: hexBot, interaction: true }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }),
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'G_104R',
+      selfUserId: 'SELF_104',
+      messages: [botMsg, humanTrigger],
+      triggerMessage: humanTrigger,
+      isDirectMention: true,
+      allowedAtUserIds: [hexHuman, hexBot],
+      groupMemberIds: [hexHuman, hexBot],
+    });
+    expect(validIntRes.outcome).toBe('send_messages');
+    expect(validIntRes.messages).toEqual([{ text: '签到', atUserId: hexBot, interaction: true }]);
+    expect(intClients[0]?.system).toContain('首条同填 atUserId 与 interaction=true');
+
+    // 3d) sim platform remains unaffected even without interaction=true
+    const simRes = await createResponderFromConfig({
+      config: cfg,
+      llmClient: new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_sim_ok',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '签到', atUserId: 'sim-game-bot' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      })),
+      budgetLedger: makeTestLedger(),
+    }).respond({
+      platform: 'sim',
+      groupId: 'sim-g1',
+      selfUserId: 'sim-bot',
+      messages: [
+        makeMessage({
+          messageId: 'sim-m1',
+          platform: 'sim',
+          groupId: 'sim-g1',
+          sender: { userId: 'sim-game-bot', nickname: '游戏助手', isBot: true },
+        }),
+        makeMessage({
+          messageId: 'sim-m2',
+          platform: 'sim',
+          groupId: 'sim-g1',
+          sender: { userId: 'sim-alice', nickname: 'Alice' },
+        }),
+      ],
+      triggerMessage: makeMessage({
+        messageId: 'sim-m2',
+        platform: 'sim',
+        groupId: 'sim-g1',
+        sender: { userId: 'sim-alice', nickname: 'Alice' },
+      }),
+      isDirectMention: true,
+      allowedAtUserIds: ['sim-alice', 'sim-game-bot'],
+      groupMemberIds: ['sim-alice', 'sim-game-bot'],
+    });
+    expect(simRes.outcome).toBe('send_messages');
+    expect(simRes.messages).toEqual([{ text: '签到', atUserId: 'sim-game-bot' }]);
+  });
+
+  it('b41.105: clarifies strict protocol in prompts, retries proactive plain_text_ignored only when retryProactivePlainText=true (both tools/json, with/without info tools), and guards silence/cancel/budget/context/loop/policy', async () => {
+    const clock = new ManualClock(NOW);
+    const proactiveTrigger = makeMessage({
+      messageId: 'm-proactive-105',
+      platform: 'qqbot',
+      groupId: 'g-105',
+      sender: { userId: 'u-alice', nickname: 'Alice' },
+      segments: [{ type: 'text', text: '今晚一起玩吗' }],
+    });
+    const mentionTrigger = makeMessage({
+      messageId: 'm-mention-105',
+      platform: 'qqbot',
+      groupId: 'g-105',
+      sender: { userId: 'u-alice', nickname: 'Alice' },
+      segments: [
+        { type: 'at', userId: 'bot-1' },
+        { type: 'text', text: '在吗' },
+      ],
+    });
+
+    const baseAppConfig = (behaviorOverrides: Record<string, unknown> = {}) =>
+      createAppConfigWithDefaults({
+        llm: {
+          providers: [
+            {
+              name: 'gw',
+              kind: 'openai',
+              baseUrl: 'https://api.example.com/v1',
+              apiKey: 'sk-test-105',
+              apiKeySource: 'config',
+            },
+          ],
+          slots: {
+            chat: { provider: 'gw', model: 'm1' },
+            vision: { provider: 'gw', model: 'm2' },
+          },
+        },
+        behavior: behaviorOverrides,
+      });
+
+    // 1) Default config has retryProactivePlainText=false (preserves b41.29): proactive plain text is NOT retried
+    const defaultClient = new FakeLlmClient(() => ({
+      text: '走啊我也想去',
+      toolCalls: [],
+      stopReason: 'stop',
+    }));
+    const defaultProactive = await createResponderFromConfig({
+      config: baseAppConfig(),
+      llmClient: defaultClient,
+      budgetLedger: makeTestLedger(clock),
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(defaultProactive.outcome).toBe('plain_text_ignored');
+    expect(defaultProactive.retried).toBe(false);
+    expect(defaultProactive.isDirectMention).toBe(false);
+    expect(defaultProactive.messages).toEqual([]);
+    expect(defaultClient.requests).toHaveLength(1);
+    expect(defaultClient.requests[0]?.system).toContain('人设仅决定消息正文');
+    expect(defaultClient.requests[0]?.system).toContain('[SILENT]');
+
+    // 2) Proactive retryProactivePlainText=true in tools mode (without info tools): recovers to send_messages or stay_silent, stays in tools mode even if retryJsonFallbackOnParseError=true
+    const logsToolsSend: ResponderTurnRecord[] = [];
+    const toolsSendClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return {
+          text: '好呀晚上八点开黑',
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_pro_send',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '好呀八点上线' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 150, outputTokens: 25, totalTokens: 175 },
+      };
+    });
+    const toolsSendRes = await createResponderFromConfig({
+      config: baseAppConfig({
+        retryProactivePlainText: true,
+        retryJsonFallbackOnParseError: true,
+      }),
+      llmClient: toolsSendClient,
+      budgetLedger: makeTestLedger(clock),
+      clock,
+      onLog: (r) => logsToolsSend.push(r),
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(toolsSendRes.outcome).toBe('send_messages');
+    expect(toolsSendRes.firstOutcome).toBe('plain_text_ignored');
+    expect(toolsSendRes.finalOutcome).toBe('send_messages');
+    expect(toolsSendRes.retried).toBe(true);
+    expect(toolsSendRes.protocolMode).toBe('tools');
+    expect(toolsSendRes.isDirectMention).toBe(false);
+    expect(toolsSendRes.messages).toEqual([{ text: '好呀八点上线' }]);
+    expect(toolsSendRes.settledTokens).toBe(295);
+    expect(toolsSendClient.requests).toHaveLength(2);
+    expect(toolsSendClient.requests[1]?.tools).toHaveLength(2);
+    const toolsCorrectiveMsg = toolsSendClient.requests[1]?.messages[2];
+    expect(
+      toolsCorrectiveMsg?.role === 'user' && typeof toolsCorrectiveMsg.content === 'string'
+        ? toolsCorrectiveMsg.content
+        : '',
+    ).toContain('人设仅决定消息正文');
+    expect(logsToolsSend[0]).toMatchObject({
+      isDirectMention: false,
+      protocolMode: 'tools',
+      firstOutcome: 'plain_text_ignored',
+      finalOutcome: 'send_messages',
+      retried: true,
+    });
+
+    const toolsSilentClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return { text: '这个我不太清楚', toolCalls: [], stopReason: 'stop' };
+      }
+      return {
+        text: '',
+        toolCalls: [{ id: 'c_pro_sil', name: 'stay_silent', arguments: { reason: '不插话' } }],
+        stopReason: 'tool_use',
+      };
+    });
+    const toolsSilentRes = await new Responder({
+      llmClient: toolsSilentClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(toolsSilentRes.outcome).toBe('stay_silent');
+    expect(toolsSilentRes.firstOutcome).toBe('plain_text_ignored');
+    expect(toolsSilentRes.finalOutcome).toBe('stay_silent');
+    expect(toolsSilentRes.retried).toBe(true);
+    expect(toolsSilentRes.messages).toEqual([]);
+
+    // 3) Proactive retryProactivePlainText=true in json mode (no info tools): recovers in json mode and checks json corrective prompt
+    const jsonSendClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return { text: '可以一起玩', toolCalls: [], stopReason: 'stop' };
+      }
+      return {
+        text: '{"action":"send_messages","messages":[{"text":"可以一起玩"}]}',
+        toolCalls: [],
+        stopReason: 'stop',
+      };
+    });
+    const jsonSendRes = await new Responder({
+      llmClient: jsonSendClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'json',
+      retryProactivePlainText: true,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(jsonSendRes.outcome).toBe('send_messages');
+    expect(jsonSendRes.firstOutcome).toBe('plain_text_ignored');
+    expect(jsonSendRes.finalOutcome).toBe('send_messages');
+    expect(jsonSendRes.retried).toBe(true);
+    expect(jsonSendRes.protocolMode).toBe('json');
+    expect(jsonSendClient.requests).toHaveLength(2);
+    expect(jsonSendClient.requests[1]?.tools).toBeUndefined();
+    expect(jsonSendClient.requests[0]?.system).toContain('[SILENT]');
+    const jsonCorrectiveMsg = jsonSendClient.requests[1]?.messages[2];
+    expect(
+      jsonCorrectiveMsg?.role === 'user' && typeof jsonCorrectiveMsg.content === 'string'
+        ? jsonCorrectiveMsg.content
+        : '',
+    ).toContain('人设仅决定消息正文');
+
+    // Proactive non-plain_text_ignored failures (parse_error / empty_output / invalid_action) MUST NOT retry even when retryProactivePlainText=true
+    const nonPlainCases: ReadonlyArray<readonly ['tools' | 'json', LlmChatResponse]> = [
+      [
+        'tools',
+        {
+          text: '',
+          toolCalls: [{ id: 'c1', name: 'send_messages', arguments: { messages: [] } }],
+          stopReason: 'tool_use',
+        },
+      ],
+      ['tools', { text: '   ', toolCalls: [], stopReason: 'stop' }],
+      [
+        'tools',
+        {
+          text: '',
+          toolCalls: [{ id: 'c1', name: 'unknown_tool', arguments: {} }],
+          stopReason: 'tool_use',
+        },
+      ],
+      ['json', { text: '{"action":"send_messages",', toolCalls: [], stopReason: 'stop' }],
+      ['json', { text: '  ', toolCalls: [], stopReason: 'stop' }],
+      ['json', { text: '{"action":"jump"}', toolCalls: [], stopReason: 'stop' }],
+    ];
+    for (const [mode, badResp] of nonPlainCases) {
+      const c = new FakeLlmClient(() => badResp);
+      const nonPlainRes = await new Responder({
+        llmClient: c,
+        budgetLedger: makeTestLedger(clock),
+        protocolMode: mode,
+        retryProactivePlainText: true,
+        clock,
+      }).respond({
+        platform: 'qqbot',
+        groupId: 'g-105',
+        selfUserId: 'bot-1',
+        messages: [proactiveTrigger],
+        triggerMessage: proactiveTrigger,
+        isDirectMention: false,
+      });
+      expect(nonPlainRes.retried).toBe(false);
+      expect(nonPlainRes.messages).toEqual([]);
+      expect(c.requests).toHaveLength(1);
+    }
+
+    // 4) Proactive WITH info tools:
+    // 4a) Round 0 plain text -> retry strips info tools (terminal only) and rejects any attempt to call info tool on retry without executing/replaying
+    const toolsCfg = {
+      ...createDefaultToolsConfig(),
+      enabled: true,
+      allowOnProactive: true,
+      maxRounds: 2,
+      maxCallsPerRound: 2,
+    };
+    let infoExecCount = 0;
+    const makeInfoReg = () => {
+      const reg = new ToolRegistry({ config: toolsCfg, clock });
+      reg.registerProvider({
+        id: 'proactive-info-prov',
+        listTools: () => [
+          {
+            name: 'check_time',
+            description: 'check time',
+            parameters: { type: 'object', properties: {}, additionalProperties: false },
+            limits: { timeoutMs: 1_000, maxResultBytes: 256, maxCallsPerMinute: 6 },
+            source: { kind: 'builtin', id: 'proactive-info-prov' },
+          },
+        ],
+        call: () => {
+          infoExecCount += 1;
+          return Promise.resolve({ ok: true, text: '20:00' });
+        },
+        close: () => Promise.resolve(),
+      });
+      return reg;
+    };
+
+    infoExecCount = 0;
+    const round0InfoReplayClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return { text: '让我想想', toolCalls: [], stopReason: 'stop' };
+      }
+      // Misbehaving model tries to call info tool during retry
+      return {
+        text: '',
+        toolCalls: [{ id: 'c_bad_info', name: 'check_time', arguments: {} }],
+        stopReason: 'tool_use',
+      };
+    });
+    const round0InfoReplayRes = await new Responder({
+      llmClient: round0InfoReplayClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      toolsConfig: toolsCfg,
+      toolRegistry: makeInfoReg(),
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(infoExecCount).toBe(0);
+    expect(round0InfoReplayClient.requests).toHaveLength(2);
+    expect(round0InfoReplayClient.requests[1]?.tools?.map((t) => t.name)).toEqual([
+      'send_messages',
+      'stay_silent',
+    ]);
+    expect(round0InfoReplayRes.retried).toBe(true);
+    expect(round0InfoReplayRes.firstOutcome).toBe('plain_text_ignored');
+    expect(round0InfoReplayRes.finalOutcome).toBe('invalid_action');
+    expect(round0InfoReplayRes.messages).toEqual([]);
+
+    // 4b) Round 0 calls info tool ONCE -> Round 1 returns plain text -> retry preserves tool result, does NOT replay info tool, recovers to send_messages
+    infoExecCount = 0;
+    const afterInfoClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return {
+          text: '',
+          toolCalls: [{ id: 'c_info_1', name: 'check_time', arguments: {} }],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        };
+      }
+      if (callIndex === 2) {
+        return {
+          text: '现在八点啦',
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 120, outputTokens: 20, totalTokens: 140 },
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_send_after_info',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '现在正好八点啦' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+        usage: { inputTokens: 160, outputTokens: 25, totalTokens: 185 },
+      };
+    });
+    const afterInfoRes = await new Responder({
+      llmClient: afterInfoClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      toolsConfig: toolsCfg,
+      toolRegistry: makeInfoReg(),
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(infoExecCount).toBe(1);
+    expect(afterInfoClient.requests).toHaveLength(3);
+    expect(afterInfoClient.requests[2]?.tools?.map((t) => t.name)).toEqual([
+      'send_messages',
+      'stay_silent',
+    ]);
+    expect(afterInfoRes.outcome).toBe('send_messages');
+    expect(afterInfoRes.firstOutcome).toBe('plain_text_ignored');
+    expect(afterInfoRes.finalOutcome).toBe('send_messages');
+    expect(afterInfoRes.retried).toBe(true);
+    expect(afterInfoRes.toolRounds).toBe(1);
+    expect(afterInfoRes.settledTokens).toBe(445);
+    expect(afterInfoRes.messages).toEqual([{ text: '现在正好八点啦' }]);
+
+    // 5) No infinite loop: repeated plain_text_ignored on retry stops after 1 retry (both with & without info tools, tools & json)
+    for (const opts of [
+      { mode: 'tools' as const, withInfo: false },
+      { mode: 'json' as const, withInfo: false },
+      { mode: 'tools' as const, withInfo: true },
+    ]) {
+      const loopClient = new FakeLlmClient(() => ({
+        text: '始终只说普通文本',
+        toolCalls: [],
+        stopReason: 'stop',
+      }));
+      const loopRes = await new Responder({
+        llmClient: loopClient,
+        budgetLedger: makeTestLedger(clock),
+        protocolMode: opts.mode,
+        retryProactivePlainText: true,
+        ...(opts.withInfo ? { toolsConfig: toolsCfg, toolRegistry: makeInfoReg() } : {}),
+        clock,
+      }).respond({
+        platform: 'qqbot',
+        groupId: 'g-105',
+        selfUserId: 'bot-1',
+        messages: [proactiveTrigger],
+        triggerMessage: proactiveTrigger,
+        isDirectMention: false,
+      });
+      expect(loopClient.requests).toHaveLength(2);
+      expect(loopRes.retried).toBe(true);
+      expect(loopRes.firstOutcome).toBe('plain_text_ignored');
+      expect(loopRes.finalOutcome).toBe('plain_text_ignored');
+      expect(loopRes.messages).toEqual([]);
+    }
+
+    // 6) Cancel, Budget exhaustion, Context window overflow, and Outbound policy rejection on proactive retry
+    // 6a) AbortSignal during call 1 -> cancelled, no retry
+    const abortCtrl = new AbortController();
+    const abortClient = new FakeLlmClient(() => {
+      abortCtrl.abort();
+      return { text: '普通文本', toolCalls: [], stopReason: 'stop' };
+    });
+    const abortRes = await new Responder({
+      llmClient: abortClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+      signal: abortCtrl.signal,
+    });
+    expect(abortClient.requests).toHaveLength(1);
+    expect(abortRes.outcome).toBe('cancelled');
+    expect(abortRes.retried).toBe(false);
+
+    // 6b) Budget exhausted before retry (both branches)
+    for (const withInfo of [false, true]) {
+      const tightClient = new FakeLlmClient(() => ({
+        text: '普通文本',
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 1700, outputTokens: 1500, totalTokens: 3200 },
+      }));
+      const tightLedger = new BudgetLedger({
+        config: {
+          ...createDefaultBudgetConfig(),
+          dailyTokens: 5000,
+          perGroupDailyTokens: 5000,
+        },
+        clock,
+      });
+      const reserveDecisions: Array<{
+        readonly allowed: boolean;
+        readonly reason?: string;
+        readonly exhaustedScope?: string;
+      }> = [];
+      const origReserve = tightLedger.reserveForAttempt.bind(tightLedger);
+      tightLedger.reserveForAttempt = async (opts) => {
+        const res = await origReserve(opts);
+        reserveDecisions.push(
+          res.allowed
+            ? { allowed: true }
+            : {
+                allowed: false,
+                reason: res.degradeAction.reason,
+                exhaustedScope: res.exhaustedScope,
+              },
+        );
+        return res;
+      };
+      const tightRes = await new Responder({
+        llmClient: tightClient,
+        budgetLedger: tightLedger,
+        protocolMode: 'tools',
+        retryProactivePlainText: true,
+        contextWindow: 8192,
+        maxOutputTokens: 256,
+        ...(withInfo ? { toolsConfig: toolsCfg, toolRegistry: makeInfoReg() } : {}),
+        clock,
+      }).respond({
+        platform: 'qqbot',
+        groupId: 'g-105',
+        selfUserId: 'bot-1',
+        messages: [proactiveTrigger],
+        triggerMessage: proactiveTrigger,
+        isDirectMention: false,
+      });
+      expect(tightClient.requests).toHaveLength(1);
+      expect(tightRes.retried).toBe(false);
+      expect(tightRes.outcome).toBe('plain_text_ignored');
+      expect(tightRes.diagnostic).toContain('retry skipped: budget exhausted');
+      expect(tightRes.settledTokens).toBe(3200);
+      expect(tightRes.budgetSnapshot).toMatchObject({
+        globalUsedTokens: 3200,
+        globalReservedTokens: 0,
+        groupUsedTokens: 3200,
+        groupReservedTokens: 0,
+      });
+      expect(reserveDecisions).toEqual([
+        { allowed: true },
+        {
+          allowed: false,
+          reason: 'non_mention_budget_exhausted',
+          exhaustedScope: 'both',
+        },
+      ]);
+    }
+
+    // 6c) Context window exceeded on retry -> skipped cleanly
+    const ctxClient = new FakeLlmClient(() => ({
+      text: '字数超限的普通文本'.repeat(15),
+      toolCalls: [],
+      stopReason: 'stop',
+    }));
+    const ctxRes = await new Responder({
+      llmClient: ctxClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      contextWindow: 2640,
+      maxOutputTokens: 128,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(ctxClient.requests).toHaveLength(1);
+    expect(ctxRes.retried).toBe(false);
+    expect(ctxRes.outcome).toBe('plain_text_ignored');
+    expect(ctxRes.diagnostic).toContain('exceeds contextWindow');
+
+    // 6d) Retry violates outbound policy (@all / AI self-reference) -> policy_rejected, nothing delivered
+    const policyClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return { text: '通知大家一下', toolCalls: [], stopReason: 'stop' };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_bad_pol',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '作为一个AI我建议大家都去', atUserId: 'all' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+    const policyRes = await new Responder({
+      llmClient: policyClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(policyRes.retried).toBe(true);
+    expect(policyRes.firstOutcome).toBe('plain_text_ignored');
+    expect(policyRes.finalOutcome).toBe('policy_rejected');
+    expect(policyRes.messages).toEqual([]);
+
+    // 7) Explicit silence: standalone [SILENT] variants NEVER guess stay_silent, NEVER trigger extra speech or retry
+    for (const marker of ['[SILENT]', '  [silent]\n', '`[SILENT]`', '【SILENT】']) {
+      for (const mode of ['tools', 'json'] as const) {
+        for (const direct of [false, true]) {
+          for (const withInfo of mode === 'tools' ? [false, true] : [false]) {
+            const silentMarkerClient = new FakeLlmClient(() => ({
+              text: marker,
+              toolCalls: [],
+              stopReason: 'stop',
+            }));
+            const silentMarkerLogs: ResponderTurnRecord[] = [];
+            const markerRes = await new Responder({
+              llmClient: silentMarkerClient,
+              budgetLedger: makeTestLedger(clock),
+              protocolMode: mode,
+              retryProactivePlainText: true,
+              ...(withInfo ? { toolsConfig: toolsCfg, toolRegistry: makeInfoReg() } : {}),
+              clock,
+              onLog: (record) => silentMarkerLogs.push(record),
+            }).respond({
+              platform: 'qqbot',
+              groupId: 'g-105',
+              selfUserId: 'bot-1',
+              messages: [direct ? mentionTrigger : proactiveTrigger],
+              triggerMessage: direct ? mentionTrigger : proactiveTrigger,
+              isDirectMention: direct,
+            });
+            expect(silentMarkerClient.requests).toHaveLength(1);
+            expect(markerRes.retried).toBe(false);
+            expect(markerRes.outcome).toBe('plain_text_ignored');
+            expect(markerRes.firstExplicitSilenceMarker).toBe(true);
+            expect(silentMarkerLogs[0]?.firstExplicitSilenceMarker).toBe(true);
+            expect(markerRes.messages).toEqual([]);
+          }
+        }
+      }
+    }
+
+    // Non-standalone mixed prose containing [SILENT] IS retried on proactive when flag=true, and raw text never sent
+    const mixedMarkerClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return { text: '我插一句 [SILENT]', toolCalls: [], stopReason: 'stop' };
+      }
+      return {
+        text: '',
+        toolCalls: [{ id: 'c_sil_ok', name: 'stay_silent', arguments: { reason: '算了' } }],
+        stopReason: 'tool_use',
+      };
+    });
+    const mixedRes = await new Responder({
+      llmClient: mixedMarkerClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryProactivePlainText: true,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [proactiveTrigger],
+      triggerMessage: proactiveTrigger,
+      isDirectMention: false,
+    });
+    expect(mixedMarkerClient.requests).toHaveLength(2);
+    expect(mixedRes.retried).toBe(true);
+    expect(mixedRes.outcome).toBe('stay_silent');
+    expect(mixedRes.firstExplicitSilenceMarker).toBeUndefined();
+    expect(mixedRes.messages).toEqual([]);
+
+    // 8) Direct mention keeps original b41.29 behavior (retries parse_error with optional json fallback) regardless of retryProactivePlainText
+    const mentionParseClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 1) {
+        return {
+          text: '',
+          toolCalls: [{ id: 'c1', name: 'send_messages', arguments: { messages: [] } }],
+          stopReason: 'tool_use',
+        };
+      }
+      return {
+        text: '{"action":"send_messages","messages":[{"text":"在的呀"}]}',
+        toolCalls: [],
+        stopReason: 'stop',
+      };
+    });
+    const mentionFallbackRes = await new Responder({
+      llmClient: mentionParseClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      retryJsonFallbackOnParseError: true,
+      retryProactivePlainText: false,
+      clock,
+    }).respond({
+      platform: 'qqbot',
+      groupId: 'g-105',
+      selfUserId: 'bot-1',
+      messages: [mentionTrigger],
+      triggerMessage: mentionTrigger,
+      isDirectMention: true,
+    });
+    expect(mentionFallbackRes.retried).toBe(true);
+    expect(mentionFallbackRes.protocolMode).toBe('json');
+    expect(mentionFallbackRes.isDirectMention).toBe(true);
+    expect(mentionFallbackRes.messages).toEqual([{ text: '在的呀' }]);
+  });
+
+  it('M8-2 isolates stale and legacy self replies across same-name persona changes, two groups, explicit quotes, and format retries', async () => {
+    const clock = new ManualClock(NOW);
+    const personaV1 = parsePersonaMarkdown(
+      [
+        '# 小橘',
+        '',
+        '## 性格',
+        '傲娇猫娘，喜欢用本喵自称。',
+        '',
+        '## 说话风格',
+        '句尾带喵，短句轻快。',
+      ].join('\n'),
+      'v1.md',
+    );
+    const personaV2 = parsePersonaMarkdown(
+      [
+        '# 小橘',
+        '',
+        '## 性格',
+        '冷静克制的技术群友。',
+        '',
+        '## 说话风格',
+        '简洁直接，不使用任何口癖。',
+      ].join('\n'),
+      'v2.md',
+    );
+    const versionV1 = computePersonaVersion(personaV1);
+    const versionV2 = computePersonaVersion(personaV2);
+    expect(versionV2).not.toBe(versionV1);
+
+    const buildGroupHistory = (
+      groupId: string,
+      factText: string,
+      v1Tone: string,
+      legacyTone: string,
+    ) => {
+      const humanFact = makeMessage({
+        platform: 'sim',
+        groupId,
+        messageId: `${groupId}-human-fact`,
+        sender: { userId: 'u-alice', nickname: '阿明' },
+        timestamp: NOW - 40_000,
+        segments: [{ type: 'text', text: factText }],
+      });
+      const legacySelf = makeMessage({
+        platform: 'sim',
+        groupId,
+        messageId: `${groupId}-legacy-self`,
+        sender: { userId: 'bot-1', nickname: '小橘' },
+        timestamp: NOW - 30_000,
+        isSelf: true,
+        segments: [{ type: 'text', text: legacyTone }],
+      });
+      const v1Self = makeMessage({
+        platform: 'sim',
+        groupId,
+        messageId: `${groupId}-v1-self`,
+        sender: { userId: 'bot-1', nickname: '小橘' },
+        timestamp: NOW - 20_000,
+        isSelf: true,
+        personaVersion: versionV1,
+        segments: [{ type: 'text', text: v1Tone }],
+      });
+      const v2Self = makeMessage({
+        platform: 'sim',
+        groupId,
+        messageId: `${groupId}-v2-self`,
+        sender: { userId: 'bot-1', nickname: '小橘' },
+        timestamp: NOW - 10_000,
+        isSelf: true,
+        personaVersion: versionV2,
+        segments: [{ type: 'text', text: `${groupId}_V2_KEEP_TEXT` }],
+      });
+      const trigger = makeMessage({
+        platform: 'sim',
+        groupId,
+        messageId: `${groupId}-trigger`,
+        sender: { userId: 'u-alice', nickname: '阿明' },
+        timestamp: NOW - 2_000,
+        replyToMessageId: `${groupId}-v1-self`,
+        segments: [
+          { type: 'at', userId: 'bot-1', name: '小橘' },
+          { type: 'text', text: '刚才你提到的那个步骤能再说下吗？' },
+        ],
+      });
+      return { messages: [humanFact, legacySelf, v1Self, v2Self, trigger], trigger };
+    };
+
+    const groupA = buildGroupHistory(
+      'g-alpha',
+      'A群事实：环境是 MacBook Pro',
+      '哼，本喵在A群说过了喵_V1_ALPHA',
+      'A群无版本遗留话术_LEGACY_ALPHA',
+    );
+    const groupB = buildGroupHistory(
+      'g-beta',
+      'B群事实：项目代号北极星',
+      '哼，本喵在B群说过了喵_V1_BETA',
+      'B群无版本遗留话术_LEGACY_BETA',
+    );
+
+    let activePersona = personaV1;
+    const llmClient = new FakeLlmClient((_req, callIndex) => {
+      if (callIndex === 2) {
+        return {
+          text: '',
+          toolCalls: [{ id: 'bad-1', name: 'send_messages', arguments: { messages: [] } }],
+          stopReason: 'tool_use',
+        };
+      }
+      if (callIndex === 3) {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'retry-ok',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '按新版直接回，看这里即可', replyToMessageId: '#3' }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: `ok-${callIndex}`,
+            name: 'send_messages',
+            arguments: { messages: [{ text: `回应-${callIndex}` }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+
+    const responder = new Responder({
+      llmClient,
+      budgetLedger: makeTestLedger(clock),
+      protocolMode: 'tools',
+      persona: () => activePersona,
+      retryJsonFallbackOnParseError: false,
+      clock,
+    });
+
+    const noSwitchRes = await responder.respond({
+      platform: 'sim',
+      groupId: 'g-alpha',
+      selfUserId: 'bot-1',
+      selfDisplayName: '小橘',
+      messages: groupA.messages.filter((m) => m.messageId !== 'g-alpha-v2-self'),
+      triggerMessage: groupA.trigger,
+      isDirectMention: true,
+    });
+    expect(noSwitchRes.outcome).toBe('send_messages');
+    const reqNoSwitch = JSON.stringify(llmClient.requests[0]);
+    expect(reqNoSwitch).toContain('[你(小橘)]: 哼，本喵在A群说过了喵_V1_ALPHA');
+    expect(reqNoSwitch).toContain('[回复 你(小橘)(#3)「哼，本喵在A群说过了喵_V1_ALPHA」]');
+    expect(reqNoSwitch).not.toContain('LEGACY_ALPHA');
+
+    activePersona = personaV2;
+    const switchAlphaRes = await responder.respond({
+      platform: 'sim',
+      groupId: 'g-alpha',
+      selfUserId: 'bot-1',
+      selfDisplayName: '小橘',
+      messages: groupA.messages,
+      triggerMessage: groupA.trigger,
+      isDirectMention: true,
+    });
+    expect(switchAlphaRes.outcome).toBe('send_messages');
+    expect(switchAlphaRes.retried).toBe(true);
+    expect(switchAlphaRes.messages).toEqual([
+      { text: '按新版直接回，看这里即可', replyToMessageId: 'g-alpha-v1-self' },
+    ]);
+    expect(llmClient.requests).toHaveLength(3);
+
+    for (const req of [llmClient.requests[1], llmClient.requests[2]]) {
+      const serialized = JSON.stringify(req);
+      expect(req?.system).toContain('冷静克制的技术群友');
+      expect(req?.system).not.toContain('傲娇猫娘');
+      expect(serialized).not.toContain('V1_ALPHA');
+      expect(serialized).not.toContain('LEGACY_ALPHA');
+      expect(serialized).not.toContain('本喵');
+      expect(serialized).toContain(`${STALE_SELF_AUTHOR_LABEL}: ${STALE_SELF_MESSAGE_PLACEHOLDER}`);
+      expect(serialized).toContain(
+        `[回复 ${STALE_SELF_REPLY_TARGET_LABEL}(#3)「${STALE_SELF_REPLY_PREVIEW_PLACEHOLDER}」]`,
+      );
+      expect(serialized).toContain('A群事实：环境是 MacBook Pro');
+      expect(serialized).toContain('[你(小橘)]: g-alpha_V2_KEEP_TEXT');
+      expect(serialized).not.toContain('北极星');
+    }
+
+    const switchBetaRes = await responder.respond({
+      platform: 'sim',
+      groupId: 'g-beta',
+      selfUserId: 'bot-1',
+      selfDisplayName: '小橘',
+      messages: groupB.messages,
+      triggerMessage: groupB.trigger,
+      isDirectMention: true,
+    });
+    expect(switchBetaRes.outcome).toBe('send_messages');
+    expect(llmClient.requests).toHaveLength(4);
+    const serializedBeta = JSON.stringify(llmClient.requests[3]);
+    expect(serializedBeta).not.toContain('V1_BETA');
+    expect(serializedBeta).not.toContain('LEGACY_BETA');
+    expect(serializedBeta).not.toContain('MacBook Pro');
+    expect(serializedBeta).toContain('B群事实：项目代号北极星');
+    expect(serializedBeta).toContain('[你(小橘)]: g-beta_V2_KEEP_TEXT');
+    expect(serializedBeta).toContain(
+      `[回复 ${STALE_SELF_REPLY_TARGET_LABEL}(#3)「${STALE_SELF_REPLY_PREVIEW_PLACEHOLDER}」]`,
+    );
   });
 });

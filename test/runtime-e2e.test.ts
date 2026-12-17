@@ -31,7 +31,7 @@ import {
   type LlmChatResponse,
   type LlmClient,
 } from '../src/llm/index.js';
-import { BotRuntime } from '../src/runtime/index.js';
+import { BotRuntime, formatVerboseSessionLog } from '../src/runtime/index.js';
 import { SqliteStore } from '../src/store/index.js';
 import {
   ToolAuditLogger,
@@ -2357,6 +2357,454 @@ describe('M4-1 runtime & gate tool integration', () => {
       }
     } finally {
       tempTimeout.cleanup();
+    }
+  });
+
+  it('b41.106.2: BotRuntime wires gateLlmClient/SemanticJudge end-to-end when enabled and makes zero extra calls when disabled', async () => {
+    const temp = createTempDir();
+    try {
+      const clockOff = new ManualClock(BASE_TIME);
+      const gateCallsOff: LlmChatRequest[] = [];
+      const simAdapterOff = new SimAdapter({
+        groupId: 'g-rt-m72-off',
+        botNickname: DEFAULT_PERSONA.name,
+        clock: clockOff,
+        enableStdin: false,
+        output: () => undefined,
+      });
+      const cfgOff = buildTestConfig(temp.dir, {
+        store: { dataDir: path.join(temp.dir, 'off-data') },
+        groups: { allowlist: ['g-rt-m72-off'] },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+        },
+      });
+      const rtOff = await BotRuntime.create({
+        config: cfgOff,
+        adapter: simAdapterOff,
+        llmClient: new FakeLlmClient(() => ({
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_off',
+              name: 'send_messages',
+              arguments: { messages: [{ text: '用的什么系统？' }] },
+            },
+          ],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        })),
+        gateLlmClient: new FakeLlmClient((req) => {
+          gateCallsOff.push(req);
+          return { text: '{}', toolCalls: [], stopReason: 'stop' };
+        }),
+        clock: clockOff,
+        random: () => 0.99,
+        logWriter: () => undefined,
+      });
+      await rtOff.start();
+      try {
+        await simAdapterOff.pushInputLine(`[uid:u-1] 甲: @${DEFAULT_PERSONA.name} 程序打不开`);
+        await rtOff.flushEvents();
+        await clockOff.advanceBy(2_000);
+        await rtOff.waitForSessionsIdle();
+        expect(gateCallsOff).toHaveLength(0);
+      } finally {
+        await rtOff.stop();
+      }
+
+      // Enabled runtime: gate slot client receives bounded local-coded prompt, settles budget, and drives 20s delayed continuation
+      const clockOn = new ManualClock(BASE_TIME + 100_000);
+      const gateRequestsOn: LlmChatRequest[] = [];
+      const chatRequestsOn: LlmChatRequest[] = [];
+      const sentLinesOn: string[] = [];
+      const sessionLogsOn: SessionLogEntry[] = [];
+      const simAdapterOn = new SimAdapter({
+        groupId: 'g-rt-m72-on',
+        botNickname: DEFAULT_PERSONA.name,
+        clock: clockOn,
+        enableStdin: false,
+        output: (line) => sentLinesOn.push(line),
+      });
+      const defaults = createDefaultBehaviorConfig();
+      const cfgOn = buildTestConfig(temp.dir, {
+        store: { dataDir: path.join(temp.dir, 'on-data') },
+        groups: { allowlist: ['g-rt-m72-on'] },
+        behavior: {
+          ...defaults,
+          aliases: ['mio'],
+          mentionDebounceMs: 0,
+          cooldownMs: 30_000,
+          conversationContinuation: {
+            ...defaults.conversationContinuation,
+            enabled: true,
+            ttlMs: 120_000,
+          },
+          semanticJudgment: {
+            ...defaults.semanticJudgment,
+            enabled: true,
+          },
+          tiers: {
+            ...defaults.tiers,
+            normal: {
+              allowNonMention: true,
+              baseProbability: 0.14,
+              debounceMs: 1_500,
+              maxCoalesceMs: 4_500,
+            },
+          },
+        },
+      });
+
+      const rtOn = await BotRuntime.create({
+        config: cfgOn,
+        adapter: simAdapterOn,
+        llmClient: new FakeLlmClient((req) => {
+          chatRequestsOn.push(req);
+          const text =
+            chatRequestsOn.length === 1 ? '用的什么系统？' : 'Mac 重启没用可以检查下权限';
+          return {
+            text: '',
+            toolCalls: [
+              {
+                id: `c_on_${chatRequestsOn.length}`,
+                name: 'send_messages',
+                arguments: { messages: [{ text }] },
+              },
+            ],
+            stopReason: 'tool_use',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        }),
+        gateLlmClient: new FakeLlmClient((req) => {
+          gateRequestsOn.push(req);
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const m = /\[(m\d+)\s[^\]]*\][^\n]*重启也没用/.exec(prompt);
+          if (m?.[1] !== undefined) {
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_thread_continuation',
+                evidenceStrength: 'strong',
+                intent: 'answer_question',
+                decision: 'respond_now',
+                targetMessageRef: m[1],
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 },
+            };
+          }
+          return {
+            text: JSON.stringify({
+              target: 'other_member',
+              topicRelation: 'unrelated',
+              evidenceStrength: 'none',
+              intent: 'chitchat',
+              decision: 'silent',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 70, outputTokens: 18, totalTokens: 88 },
+          };
+        }),
+        clock: clockOn,
+        random: () => 0.99,
+        logWriter: () => undefined,
+        onSessionLog: (entry) => sessionLogsOn.push(entry),
+      });
+      await rtOn.start();
+      try {
+        await simAdapterOn.pushInputLine(`[uid:u-alice] 甲: @${DEFAULT_PERSONA.name} 程序打不开`);
+        await rtOn.flushEvents();
+        await clockOn.advanceBy(2_000);
+        await rtOn.waitForSessionsIdle();
+        expect(chatRequestsOn).toHaveLength(1);
+        expect(gateRequestsOn).toHaveLength(0);
+
+        await clockOn.advanceBy(5_000);
+        await simAdapterOn.pushInputLine('[uid:u-bob] 乙: 晚上吃啥');
+        await rtOn.flushEvents();
+        await clockOn.advanceBy(2_000);
+        await rtOn.waitForSessionsIdle();
+        expect(gateRequestsOn).toHaveLength(0);
+
+        await clockOn.advanceBy(13_000);
+        await simAdapterOn.pushInputLine('[uid:u-alice] 甲: Mac，重启也没用');
+        await rtOn.flushEvents();
+        await clockOn.advanceBy(1_500); // flush debounce -> semantic judge -> responder -> typing sleep
+        await rtOn.flushEvents();
+        await clockOn.advanceBy(2_000); // finish typing delay
+        await rtOn.waitForSessionsIdle();
+
+        expect(gateRequestsOn).toHaveLength(1);
+        expect(chatRequestsOn).toHaveLength(2);
+        expect(sentLinesOn.some((l) => l.includes('Mac 重启没用可以检查下权限'))).toBe(true);
+        expect(
+          sessionLogsOn.some(
+            (l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'semantic_respond_now',
+          ),
+        ).toBe(true);
+        // Judge prompt never contains raw userId or groupId
+        const gateUserMsg = gateRequestsOn[0]?.messages[0]?.content;
+        const gatePromptText = `${gateRequestsOn[0]?.system ?? ''}\n${typeof gateUserMsg === 'string' ? gateUserMsg : ''}`;
+        expect(gatePromptText).not.toContain('u-alice');
+        expect(gatePromptText).not.toContain('u-bob');
+        expect(gatePromptText).not.toContain('g-rt-m72-on');
+        // Budget ledger includes both chat (100+100) and semantic judge (90) tokens
+        const daySummary = await rtOn.budgetLedger.getDaySummary();
+        expect(daySummary.globalUsedTokens).toBe(290);
+        expect(daySummary.globalReservedTokens).toBe(0);
+      } finally {
+        await rtOn.stop();
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('b41.106.5.6: preserves original admin command and allowlist behavior while emitting anonymous pre_gate_exit diagnostics', async () => {
+    const temp = createTempDir();
+    try {
+      const clock = new ManualClock(BASE_TIME);
+      const createTestBotAdapter = () => {
+        const handlers = new Set<import('../src/core/adapter.js').AdapterEventHandler>();
+        const sends: Array<{ groupId: string; text: string }> = [];
+        return {
+          platform: 'qqbot' as const,
+          selfUserId: 'BOT_SELF_RT_5F',
+          capabilities: {
+            canReadAllMessages: true,
+            canSendImage: false,
+            canSendSticker: false,
+            canFetchHistory: false,
+            canPoke: false,
+            canReact: false,
+            observableEvents: {
+              messageCreated: true,
+              messageRecalled: false,
+              messageUpdated: false,
+              groupSendabilityChanged: true,
+            },
+          },
+          sends,
+          start: () => Promise.resolve(),
+          stop: () => Promise.resolve(),
+          onEvent: (handler: import('../src/core/adapter.js').AdapterEventHandler) => {
+            handlers.add(handler);
+            return () => {
+              handlers.delete(handler);
+            };
+          },
+          onMessage: () => () => undefined,
+          getSendPolicy: () => ({ mode: 'free' as const }),
+          sendGroupMessage: (
+            gid: string,
+            msg: { segments: readonly { type: string; text?: string }[] },
+          ) => {
+            const text = msg.segments
+              .filter((s) => s.type === 'text')
+              .map((s) => s.text ?? '')
+              .join('');
+            sends.push({ groupId: gid, text });
+            return Promise.resolve({ messageId: `out-${sends.length}`, timestamp: clock.now() });
+          },
+          emit: (event: import('../src/core/adapter.js').AdapterEvent) => {
+            for (const h of handlers) {
+              void h(event);
+            }
+          },
+        };
+      };
+
+      const adapter = createTestBotAdapter();
+      const sessionLogs: SessionLogEntry[] = [];
+      const rawLines: string[] = [];
+      const llm = new FakeLlmClient(() => ({
+        text: '',
+        toolCalls: [
+          {
+            id: 'tc-human-1',
+            name: 'send_messages',
+            arguments: { messages: [{ text: '收到正常点名' }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      }));
+      const cfg = buildTestConfig(path.join(temp.dir, 'pregate-diag'), {
+        adapter: 'qqbot',
+        groups: { allowlist: ['GROUP_RT_ALLOWED_5F'] },
+        admin: { users: [{ platform: 'qqbot', userId: 'HUMAN_ADMIN_RT_5F' }], commandPrefix: '/' },
+        behavior: {
+          ...createDefaultBehaviorConfig(),
+          mentionDebounceMs: 0,
+          cooldownMs: 0,
+        },
+        humanize: {
+          ...createDefaultHumanizeConfig(),
+          firstDelayBaseMs: 0,
+          firstDelayPerCharMs: 0,
+          firstDelayMaxMs: 0,
+        },
+      });
+      const runtime = await BotRuntime.create({
+        config: cfg,
+        adapter,
+        llmClient: llm,
+        clock,
+        random: () => 0,
+        verbose: true,
+        logWriter: (line) => rawLines.push(line),
+        onSessionLog: (entry) => sessionLogs.push(entry),
+      });
+      await runtime.start();
+      try {
+        adapter.emit({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'GROUP_RT_ALLOWED_5F',
+            messageId: 'HUMAN_AT_MSG_1',
+            sender: { userId: 'HUMAN_USER_RT_5F', nickname: 'Alice' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'BOT_SELF_RT_5F' },
+              { type: 'text', text: ' 你好' },
+            ],
+            isSelf: false,
+          },
+        });
+        await runtime.flushEvents();
+        await clock.advanceBy(100);
+        await runtime.waitForSessionsIdle();
+
+        expect(
+          sessionLogs.filter(
+            (entry) =>
+              entry.kind === 'gate_decision' && entry.data?.['reason'] === 'direct_mention',
+          ),
+        ).toHaveLength(1);
+        expect(sessionLogs.filter((entry) => entry.kind === 'pre_gate_exit')).toHaveLength(0);
+        expect(llm.requests).toHaveLength(1);
+        expect(adapter.sends).toHaveLength(1);
+
+        const gatesBeforeAdmin = sessionLogs.filter(
+          (entry) => entry.kind === 'gate_decision',
+        ).length;
+        adapter.emit({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'GROUP_RT_ALLOWED_5F',
+            messageId: 'HUMAN_ADMIN_USAGE_1',
+            sender: { userId: 'HUMAN_ADMIN_RT_5F', nickname: 'Boss' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '/usage' }],
+            isSelf: false,
+          },
+        });
+        adapter.emit({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'GROUP_RT_ALLOWED_5F',
+            messageId: 'HUMAN_NONADMIN_MUTE_1',
+            sender: { userId: 'HUMAN_STRANGER_RT_5F', nickname: 'Stranger' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '/mute' }],
+            isSelf: false,
+          },
+        });
+        adapter.emit({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'UNLISTED_GROUP_CANARY_5F',
+            messageId: 'UNLISTED_MSG_1',
+            sender: { userId: 'USER_UNLISTED_5F', nickname: 'User' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: 'hello' }],
+            isSelf: false,
+          },
+        });
+        adapter.emit({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'UNLISTED_GROUP_CANARY_5F',
+            messageId: 'UNLISTED_MSG_2',
+            sender: { userId: 'USER_UNLISTED_5F', nickname: 'User' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: 'hello again' }],
+            isSelf: false,
+          },
+        });
+        await runtime.flushEvents();
+        await runtime.waitForSessionsIdle();
+
+        expect(sessionLogs.filter((entry) => entry.kind === 'gate_decision')).toHaveLength(
+          gatesBeforeAdmin,
+        );
+        const adminPreExits = sessionLogs.filter(
+          (entry) =>
+            entry.kind === 'pre_gate_exit' && entry.data?.['reason'] === 'admin_command_handled',
+        );
+        expect(adminPreExits).toHaveLength(2);
+        for (const entry of adminPreExits) {
+          expect(Object.keys(entry.data ?? {})).toEqual(['reason']);
+          expect(entry.detail).toBe('pre_gate_exit (admin_command_handled)');
+        }
+        expect(
+          sessionLogs.filter(
+            (entry) =>
+              entry.kind === 'pre_gate_exit' && entry.data?.['reason'] === 'group_not_allowed',
+          ),
+        ).toHaveLength(2);
+        expect(rawLines.filter((line) => line.includes('[runtime][allowlist]'))).toHaveLength(1);
+        expect(
+          rawLines.filter(
+            (line) => line.includes('[verbose][pre_gate]') && line.includes('群未被许可'),
+          ),
+        ).toHaveLength(0);
+        expect(llm.requests).toHaveLength(1);
+        expect(adapter.sends).toHaveLength(2);
+        expect(
+          runtime.sessionManager.getSession('GROUP_RT_ALLOWED_5F')?.getSnapshot().sendable,
+        ).toBe(true);
+      } finally {
+        await runtime.stop();
+      }
+
+      const formattedKnown = formatVerboseSessionLog({
+        timestamp: clock.now(),
+        platform: 'qqbot',
+        groupId: 'RAW_GROUP_CANARY_LONG_OPENID_9999',
+        kind: 'pre_gate_exit',
+        state: 'idle',
+        detail: 'RAW_DETAIL_SHOULD_NOT_APPEAR',
+        data: { reason: 'admin_muted' },
+      });
+      expect(formattedKnown).toContain('[verbose][pre_gate][');
+      expect(formattedKnown).toContain('管理员静音');
+      expect(formattedKnown).not.toContain('RAW_GROUP_CANARY_LONG_OPENID_9999');
+      expect(formattedKnown).not.toContain('RAW_DETAIL_SHOULD_NOT_APPEAR');
+
+      const formattedUnknown = formatVerboseSessionLog({
+        timestamp: clock.now(),
+        platform: 'qqbot',
+        groupId: 'RAW_GROUP_CANARY_LONG_OPENID_9999',
+        kind: 'pre_gate_exit',
+        state: 'idle',
+        detail: 'RAW_DETAIL_SHOULD_NOT_APPEAR',
+        data: { reason: 'SECRET_UNWHITELISTED_REASON_CANARY' },
+      });
+      expect(formattedUnknown).toContain('未知原因');
+      expect(formattedUnknown).not.toContain('SECRET_UNWHITELISTED_REASON_CANARY');
+    } finally {
+      temp.cleanup();
     }
   });
 });

@@ -51,8 +51,9 @@ export type SimSendOutcome = 'confirm' | RejectedError | UnknownOutcomeError;
 export interface SimAdapterOptions {
   groupId?: string;
   botUserId?: string;
-  botNickname?: string;
-  extraBotMentions?: readonly string[];
+  botNickname?: string | (() => string);
+  extraBotMentions?: readonly string[] | (() => readonly string[]);
+  refreshBotIdentity?: () => Promise<unknown>;
   showMessageIndex?: boolean;
   defaultNickname?: string;
   input?: NodeJS.ReadableStream | null;
@@ -140,8 +141,9 @@ export class SimAdapter implements PlatformAdapter {
   public readonly capabilities: AdapterCapabilities;
 
   private readonly groupId: string;
-  private readonly botNickname: string;
-  private readonly extraBotMentions: readonly string[];
+  private readonly botNicknameSource: string | (() => string);
+  private readonly extraBotMentionsSource: readonly string[] | (() => readonly string[]);
+  private readonly refreshBotIdentityHook: (() => Promise<unknown>) | undefined;
   private readonly showMessageIndex: boolean;
   private readonly defaultNickname: string;
   private readonly inputStream: NodeJS.ReadableStream | null;
@@ -175,12 +177,19 @@ export class SimAdapter implements PlatformAdapter {
   private replayPromise: Promise<void> | null = null;
   private inputClosePromise: Promise<void> | null = null;
   private dispatchQueue: Promise<void> = Promise.resolve();
+  private identityRefreshedForNextEmission = false;
 
   constructor(options: SimAdapterOptions = {}) {
     this.groupId = options.groupId ?? 'sim-group-1';
     this.selfUserId = options.botUserId ?? 'sim-bot';
-    this.botNickname = options.botNickname ?? 'Bot';
-    this.extraBotMentions = options.extraBotMentions ? [...options.extraBotMentions] : [];
+    this.botNicknameSource = options.botNickname ?? 'Bot';
+    this.extraBotMentionsSource =
+      typeof options.extraBotMentions === 'function'
+        ? options.extraBotMentions
+        : options.extraBotMentions !== undefined
+          ? [...options.extraBotMentions]
+          : [];
+    this.refreshBotIdentityHook = options.refreshBotIdentity;
     this.showMessageIndex = options.showMessageIndex ?? false;
     this.defaultNickname = options.defaultNickname ?? '群友';
     this.enableStdin =
@@ -214,7 +223,7 @@ export class SimAdapter implements PlatformAdapter {
     this.recordMember(this.groupId, {
       groupId: this.groupId,
       userId: this.selfUserId,
-      nickname: this.botNickname,
+      nickname: this.resolveBotNickname(),
       role: 'member',
     });
   }
@@ -270,8 +279,38 @@ export class SimAdapter implements PlatformAdapter {
     return this.groupSendability.get(groupId) ?? 'sendable';
   }
 
+  private resolveBotNickname(): string {
+    return typeof this.botNicknameSource === 'function'
+      ? this.botNicknameSource()
+      : this.botNicknameSource;
+  }
+
+  private resolveExtraBotMentions(): readonly string[] {
+    return typeof this.extraBotMentionsSource === 'function'
+      ? this.extraBotMentionsSource()
+      : this.extraBotMentionsSource;
+  }
+
+  private async refreshBotIdentityIfNeeded(): Promise<boolean> {
+    if (this.refreshBotIdentityHook === undefined) {
+      return false;
+    }
+    try {
+      await this.refreshBotIdentityHook();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  consumeBotIdentityRefresh(): boolean {
+    const refreshed = this.identityRefreshedForNextEmission;
+    this.identityRefreshedForNextEmission = false;
+    return refreshed;
+  }
+
   get selfDisplayName(): string {
-    return this.botNickname;
+    return this.resolveBotNickname();
   }
 
   async start(): Promise<void> {
@@ -398,11 +437,15 @@ export class SimAdapter implements PlatformAdapter {
   }
 
   async pushInputLine(line: string): Promise<ChatMessage | null> {
+    if (line.trim().length === 0) {
+      return null;
+    }
+    const refreshed = await this.refreshBotIdentityIfNeeded();
     const parsed = parseSimInputLine(line, {
       defaultNickname: this.defaultNickname,
       botUserId: this.selfUserId,
-      botNickname: this.botNickname,
-      extraBotMentions: this.extraBotMentions,
+      botNickname: this.resolveBotNickname(),
+      extraBotMentions: this.resolveExtraBotMentions(),
       resolveReplyTarget: (raw) => this.resolveReplyReference(this.groupId, raw),
     });
     if (parsed === null) {
@@ -414,7 +457,14 @@ export class SimAdapter implements PlatformAdapter {
       ...(parsed.userId !== undefined ? { userId: parsed.userId } : {}),
       segments: parsed.segments,
     });
-    await this.emitEvent({ type: 'message.created', message });
+    if (refreshed) {
+      this.identityRefreshedForNextEmission = true;
+    }
+    try {
+      await this.emitEvent({ type: 'message.created', message });
+    } finally {
+      this.identityRefreshedForNextEmission = false;
+    }
     return message;
   }
 
@@ -472,8 +522,20 @@ export class SimAdapter implements PlatformAdapter {
         return;
       }
 
+      const refreshed = await this.refreshBotIdentityIfNeeded();
+      if (this.state !== 'running' || signal?.aborted) {
+        return;
+      }
+
       const event = this.buildScriptEvent(entry);
-      await this.emitEvent(event);
+      if (refreshed) {
+        this.identityRefreshedForNextEmission = true;
+      }
+      try {
+        await this.emitEvent(event);
+      } finally {
+        this.identityRefreshedForNextEmission = false;
+      }
     }
   }
 
@@ -532,6 +594,8 @@ export class SimAdapter implements PlatformAdapter {
       throw queuedOutcome;
     }
 
+    const botNickname = this.resolveBotNickname();
+
     if (this.onSendHook !== undefined) {
       let hookOutcome: SimSendOutcome;
       try {
@@ -566,7 +630,7 @@ export class SimAdapter implements PlatformAdapter {
       messageId,
       sender: {
         userId: this.selfUserId,
-        nickname: this.botNickname,
+        nickname: botNickname,
       },
       timestamp: now,
       segments,
@@ -578,7 +642,7 @@ export class SimAdapter implements PlatformAdapter {
       const nextIndex = (this.historyByGroup.get(groupId)?.length ?? 0) + 1;
       const indexPrefix = this.showMessageIndex ? `[#${nextIndex}]` : '';
       this.writeOutput(
-        `[sim]${indexPrefix}[${groupId}][+${delayMs}ms] ${this.botNickname}: ${formatted}`,
+        `[sim]${indexPrefix}[${groupId}][+${delayMs}ms] ${botNickname}: ${formatted}`,
       );
     } catch (error: unknown) {
       if (error instanceof RejectedError) {
@@ -633,7 +697,16 @@ export class SimAdapter implements PlatformAdapter {
 
   getMemberInfo(groupId: string, userId: string): Promise<GroupMemberInfo | null> {
     const groupMembers = this.membersByGroup.get(groupId);
-    return Promise.resolve(groupMembers?.get(userId) ?? null);
+    const member = groupMembers?.get(userId);
+    if (member !== undefined && groupMembers !== undefined && userId === this.selfUserId) {
+      const nickname = this.resolveBotNickname();
+      if (member.nickname !== nickname) {
+        const updated = { ...member, nickname };
+        groupMembers.set(userId, updated);
+        return Promise.resolve(updated);
+      }
+    }
+    return Promise.resolve(member ?? null);
   }
 
   poke(groupId: string, userId: string): Promise<void> {
@@ -651,7 +724,7 @@ export class SimAdapter implements PlatformAdapter {
           ? member.nickname
           : abbreviateUserId(userId);
     this.writeOutput(
-      `[sim][${groupId}][+${delayMs}ms] * ${this.botNickname} 戳了戳 ${displayName}`,
+      `[sim][${groupId}][+${delayMs}ms] * ${this.resolveBotNickname()} 戳了戳 ${displayName}`,
     );
     return Promise.resolve();
   }
@@ -664,7 +737,7 @@ export class SimAdapter implements PlatformAdapter {
     const now = this.clock.now();
     const delayMs = this.computeAndAdvanceEventDelay(now);
     this.writeOutput(
-      `[sim][${groupId}][+${delayMs}ms] * ${this.botNickname} 对消息 ${messageId} 回应表情 ${emojiId}`,
+      `[sim][${groupId}][+${delayMs}ms] * ${this.resolveBotNickname()} 对消息 ${messageId} 回应表情 ${emojiId}`,
     );
     return Promise.resolve();
   }
@@ -747,7 +820,12 @@ export class SimAdapter implements PlatformAdapter {
       const segments =
         entry.segments !== undefined && entry.segments.length > 0
           ? [...entry.segments]
-          : parseSimBodySegments(entry.text ?? '');
+          : parseSimBodySegments(entry.text ?? '', {
+              botUserId: this.selfUserId,
+              botNickname: this.resolveBotNickname(),
+              extraBotMentions: this.resolveExtraBotMentions(),
+              resolveReplyTarget: (raw) => this.resolveReplyReference(groupId, raw),
+            });
       const existing = this.historyByGroup
         .get(groupId)
         ?.find((item) => item.messageId === entry.messageId);
@@ -799,8 +877,8 @@ export class SimAdapter implements PlatformAdapter {
       const targetGroupId = entry.groupId ?? this.groupId;
       segments = parseSimBodySegments(entry.text ?? '', {
         botUserId: this.selfUserId,
-        botNickname: this.botNickname,
-        extraBotMentions: this.extraBotMentions,
+        botNickname: this.resolveBotNickname(),
+        extraBotMentions: this.resolveExtraBotMentions(),
         resolveReplyTarget: (raw) => this.resolveReplyReference(targetGroupId, raw),
       });
     }

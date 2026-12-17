@@ -231,7 +231,7 @@ export interface PlatformAdapter {
    * this estimate, whereas `DailySendLedger.recordConfirmedSlots` can only reconcile unanticipated
    * extra deliveries after the fact (which may exceed the configured daily limit).
    */
-  countOutboundSubMessages?(message: OutgoingMessage): number;
+  countOutboundSubMessages?(message: OutgoingMessage, groupId?: string): number;
 
   getSendPolicy?(groupId: string, context?: SendPolicyQueryContext): SendPolicy;
   fetchHistory?(groupId: string, options?: FetchHistoryOptions): Promise<ChatMessage[]>;

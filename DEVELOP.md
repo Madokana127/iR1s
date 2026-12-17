@@ -132,7 +132,7 @@ src/
   media/       # 入站图片安全下载与缓存、GIF 首帧提取、视觉识图、表情包库与挑选
   memory/      # 群聊滚动摘要、可选成员备注、宿主隐私过滤与提示注入构造
   runtime/     # BotRuntime 总装配与生命周期管理
-  store/       # 基于 node:sqlite 的存储层、迁移（至 v15）、FTS5、独占目录锁与只读查询
+  store/       # 基于 node:sqlite 的存储层、迁移（至 v17）、FTS5、独占目录锁与只读查询
   tools/       # ToolRegistry、审计日志、结果清洗及内置 translate / web_search 工具
 examples/      # 模拟群聊剧本（sim-demo.jsonl、sim-eval.jsonl）与人设示例（persona.example.md）
 scripts/       # 手动冒烟、协议探测、门控校准、打包安装 smoke、搜索探针与端口测量脚本（不进自动测试）

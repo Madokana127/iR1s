@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ManualClock } from '../src/adapters/sim/clock.js';
 import { APP_SLUG, createDefaultBudgetConfig } from '../src/config/index.js';
 import { createDefaultMemoryConfig, type MemoryConfig } from '../src/config/schema.js';
@@ -539,6 +539,309 @@ describe('MemoryService lifecycle', () => {
         // First attempt settled 100 tokens, the final one 250: both land in the start hour.
         expect(await harness.store.getMemoryUsage(hourStart)).toBe(350);
         expect(await harness.store.getMemoryUsage(hourStart + HOUR_MS)).toBe(0);
+        await expectNoPendingReservations(harness);
+      },
+    );
+  });
+
+  it('clearGroup during selectGroup count/read never resurrects cleared summary or blocks other groups', async () => {
+    let phase = 0;
+    await withHarness(
+      {
+        memory: { summary: { minNewMessages: 3, minIntervalMinutes: 1 } },
+        groups: [GROUP_A, GROUP_B],
+        chat: (request) => {
+          phase += 1;
+          if (phase === 1) {
+            return Promise.resolve(jsonResponse({ summary: '旧摘要A' }));
+          }
+          const content =
+            typeof request.messages[0]?.content === 'string' ? request.messages[0].content : '';
+          if (content.includes('clear-race-b')) {
+            return Promise.resolve(jsonResponse({ summary: 'B 群正常摘要' }));
+          }
+          return Promise.resolve(jsonResponse({ summary: '不该复活的A摘要' }));
+        },
+      },
+      async (harness) => {
+        await insertMessages(harness.store, 3, { prefix: 'seed-a', group: GROUP_A });
+        expect(await harness.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect((await harness.store.getGroupSummary(GROUP_A))?.summary).toBe('旧摘要A');
+        expect(harness.requests).toHaveLength(1);
+
+        // Advance past minIntervalMinutes and serve GROUP_B so the next scan inspects GROUP_A first.
+        await harness.clock.advanceBy(2 * MINUTE_MS);
+        await insertMessages(harness.store, 3, { prefix: 'clear-race-a', group: GROUP_A });
+        await insertMessages(harness.store, 3, { prefix: 'clear-race-b', group: GROUP_B });
+        expect(await harness.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect((await harness.store.getGroupSummary(GROUP_B))?.summary).toBe('B 群正常摘要');
+        expect(harness.requests).toHaveLength(2);
+
+        await harness.clock.advanceBy(2 * MINUTE_MS);
+        await insertMessages(harness.store, 3, { prefix: 'clear-race-b2', group: GROUP_B });
+
+        // Pause selectGroup on GROUP_A *after* getGroupSummary has read '旧摘要A',
+        // right inside countMessagesAfter.
+        let enteredCountA = false;
+        let releaseCountA: (() => void) | undefined;
+        const countAGate = new Promise<void>((resolve) => {
+          releaseCountA = resolve;
+        });
+        const originalCount = harness.store.countMessagesAfter.bind(harness.store);
+        const raceCountSpy = vi
+          .spyOn(harness.store, 'countMessagesAfter')
+          .mockImplementation(async (platform, groupId, afterId, options) => {
+            const count = await originalCount(platform, groupId, afterId, options);
+            if (groupId === GROUP_A.groupId && !enteredCountA) {
+              enteredCountA = true;
+              await countAGate;
+            }
+            return count;
+          });
+
+        try {
+          const runPromise = harness.service.runDueOnce();
+          await until(harness.clock, () => enteredCountA);
+
+          const cleared = await harness.service.clearGroup(GROUP_A.platform, GROUP_A.groupId);
+          expect(cleared).toEqual({ deletedSummary: 1, deletedNotes: 0 });
+
+          releaseCountA?.();
+          const result = await runPromise;
+          expect(result).toEqual({ ran: true, outcome: 'summary_written' });
+        } finally {
+          raceCountSpy.mockRestore();
+        }
+
+        const groupASummary = await harness.store.getGroupSummary(GROUP_A);
+        expect(groupASummary?.summary).toBe('');
+        const allGroupAMessages = await harness.store.listMessagesAfter(
+          GROUP_A.platform,
+          GROUP_A.groupId,
+          0,
+          100,
+        );
+        expect(groupASummary?.coveredUntilId).toBe(allGroupAMessages.at(-1)?.id);
+        expect(
+          await harness.service.getInjection({
+            platform: GROUP_A.platform,
+            groupId: GROUP_A.groupId,
+            participants: [{ userId: 'user-1', displayName: '小明' }],
+          }),
+        ).toBeUndefined();
+
+        // Only 3 LLM calls total: initial GROUP_A, first GROUP_B, second GROUP_B (none for cleared GROUP_A).
+        expect(harness.requests).toHaveLength(3);
+        const thirdContent = harness.requests[2]?.messages[0]?.content;
+        const thirdPrompt = typeof thirdContent === 'string' ? thirdContent : '';
+        expect(thirdPrompt).toContain('clear-race-b2-0');
+        expect(thirdPrompt).not.toContain('旧摘要A');
+        expect(thirdPrompt).not.toContain('clear-race-a-0');
+        await expectNoPendingReservations(harness);
+      },
+    );
+  });
+
+  it('skips a group whose clearGroupMemory is still in flight while still serving another group', async () => {
+    await withHarness(
+      {
+        memory: { summary: { minNewMessages: 3, minIntervalMinutes: 1 } },
+        groups: [GROUP_A, GROUP_B],
+        chat: (request) => {
+          const content =
+            typeof request.messages[0]?.content === 'string' ? request.messages[0].content : '';
+          if (content.includes('mid-clear-b')) {
+            return Promise.resolve(jsonResponse({ summary: 'B 群摘要' }));
+          }
+          return Promise.resolve(jsonResponse({ summary: '不该为A调用' }));
+        },
+      },
+      async (harness) => {
+        await insertMessages(harness.store, 3, { prefix: 'mid-clear-a', group: GROUP_A });
+        await insertMessages(harness.store, 3, { prefix: 'mid-clear-b', group: GROUP_B });
+
+        let enteredClear = false;
+        let releaseClear: (() => void) | undefined;
+        const clearGate = new Promise<void>((resolve) => {
+          releaseClear = resolve;
+        });
+        const originalClear = harness.store.clearGroupMemory.bind(harness.store);
+        const clearSpy = vi
+          .spyOn(harness.store, 'clearGroupMemory')
+          .mockImplementation(async (params) => {
+            enteredClear = true;
+            await clearGate;
+            return originalClear(params);
+          });
+
+        try {
+          const clearing = harness.service.clearGroup(GROUP_A.platform, GROUP_A.groupId);
+          await until(harness.clock, () => enteredClear);
+
+          // Concurrent runDueOnce while GROUP_A is mid-clear must skip GROUP_A and serve GROUP_B.
+          expect(await harness.service.runDueOnce()).toEqual({
+            ran: true,
+            outcome: 'summary_written',
+          });
+
+          releaseClear?.();
+          await clearing;
+        } finally {
+          clearSpy.mockRestore();
+        }
+
+        expect((await harness.store.getGroupSummary(GROUP_A))?.summary).toBe('');
+        expect((await harness.store.getGroupSummary(GROUP_B))?.summary).toBe('B 群摘要');
+        expect(harness.requests).toHaveLength(1);
+        const firstContent = harness.requests[0]?.messages[0]?.content;
+        expect(typeof firstContent === 'string' ? firstContent : '').toContain('mid-clear-b-0');
+        expect(
+          harness.logs.some(
+            (entry) => entry.event === 'skipped_clearing' && entry.groupId === GROUP_A.groupId,
+          ),
+        ).toBe(true);
+        await expectNoPendingReservations(harness);
+      },
+    );
+  });
+
+  it('skips starting a job when clearGroup runs after selectGroup returns and before runOnce resumes', async () => {
+    let phase = 0;
+    await withHarness(
+      {
+        memory: { summary: { minNewMessages: 3, minIntervalMinutes: 1 } },
+        groups: [GROUP_A, GROUP_B],
+        chat: (request) => {
+          phase += 1;
+          if (phase === 1) {
+            return Promise.resolve(jsonResponse({ summary: '旧摘要A' }));
+          }
+          const content =
+            typeof request.messages[0]?.content === 'string' ? request.messages[0].content : '';
+          if (content.includes('post-select-b2')) {
+            return Promise.resolve(jsonResponse({ summary: 'B 群后续摘要' }));
+          }
+          if (content.includes('post-select-b')) {
+            return Promise.resolve(jsonResponse({ summary: 'B 群初始摘要' }));
+          }
+          return Promise.resolve(jsonResponse({ summary: '不该为已清空A调用' }));
+        },
+      },
+      async (harness) => {
+        await insertMessages(harness.store, 3, { prefix: 'seed-a', group: GROUP_A });
+        expect(await harness.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect((await harness.store.getGroupSummary(GROUP_A))?.summary).toBe('旧摘要A');
+        expect(harness.requests).toHaveLength(1);
+
+        // Serve GROUP_B once so round-robin inspects GROUP_A first on the next scan.
+        await harness.clock.advanceBy(2 * MINUTE_MS);
+        await insertMessages(harness.store, 3, { prefix: 'post-select-a', group: GROUP_A });
+        await insertMessages(harness.store, 3, { prefix: 'post-select-b', group: GROUP_B });
+        expect(await harness.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect((await harness.store.getGroupSummary(GROUP_B))?.summary).toBe('B 群初始摘要');
+        expect(harness.requests).toHaveLength(2);
+
+        // Make both GROUP_A and GROUP_B due again.
+        await harness.clock.advanceBy(2 * MINUTE_MS);
+        await insertMessages(harness.store, 3, { prefix: 'post-select-b2', group: GROUP_B });
+
+        // Return a raw Promise from countMessagesAfter so resolving it resumes selectGroup
+        // in microtask 1, a queued microtask invokes clearGroup in microtask 2 (strictly AFTER
+        // selectGroup returns GROUP_A), and runOnce resumes in microtask 3 to hit the post-select
+        // clearEpoch re-check before starting any job. This ordering is guaranteed by FIFO
+        // microtask enqueue order and native Promise single-step await resumption; switching to a
+        // macrotask would make the test fail rather than pass spuriously.
+        let interceptedA = false;
+        let releaseCountA: (() => void) | undefined;
+        const countedGroupsDuringRace: string[] = [];
+        const originalCount = harness.store.countMessagesAfter.bind(harness.store);
+        const countSpy = vi
+          .spyOn(harness.store, 'countMessagesAfter')
+          .mockImplementation((platform, groupId, afterId, options) => {
+            countedGroupsDuringRace.push(groupId);
+            if (groupId === GROUP_A.groupId && !interceptedA) {
+              interceptedA = true;
+              return new Promise<number>((resolve, reject) => {
+                originalCount(platform, groupId, afterId, options).then((count) => {
+                  releaseCountA = () => resolve(count);
+                }, reject);
+              });
+            }
+            return originalCount(platform, groupId, afterId, options);
+          });
+
+        let clearPromise: ReturnType<MemoryService['clearGroup']> | undefined;
+        let runResult: Awaited<ReturnType<MemoryService['runDueOnce']>>;
+        try {
+          const runPromise = harness.service.runDueOnce();
+          await until(harness.clock, () => releaseCountA !== undefined);
+
+          releaseCountA!();
+          queueMicrotask(() => {
+            clearPromise = harness.service.clearGroup(GROUP_A.platform, GROUP_A.groupId);
+          });
+
+          runResult = await runPromise;
+        } finally {
+          countSpy.mockRestore();
+        }
+
+        // Proves selectGroup returned GROUP_A (never moved on to GROUP_B) and runOnce's post-select
+        // guard intercepted the stale selection with 0 LLM calls.
+        expect(countedGroupsDuringRace).toEqual([GROUP_A.groupId]);
+        expect(runResult).toEqual({ ran: false, outcome: 'nothing_due' });
+        expect(clearPromise).toBeDefined();
+        expect(await clearPromise!).toEqual({ deletedSummary: 1, deletedNotes: 0 });
+        expect(harness.requests).toHaveLength(2);
+        expect(
+          harness.logs.some(
+            (entry) => entry.event === 'skipped_clearing' && entry.groupId === GROUP_A.groupId,
+          ),
+        ).toBe(true);
+
+        const groupASummary = await harness.store.getGroupSummary(GROUP_A);
+        const allGroupAMessages = await harness.store.listMessagesAfter(
+          GROUP_A.platform,
+          GROUP_A.groupId,
+          0,
+          100,
+        );
+        expect(groupASummary?.summary).toBe('');
+        expect(groupASummary?.coveredUntilId).toBe(allGroupAMessages.at(-1)?.id);
+        expect(
+          await harness.service.getInjection({
+            platform: GROUP_A.platform,
+            groupId: GROUP_A.groupId,
+            participants: [{ userId: 'user-1', displayName: '小明' }],
+          }),
+        ).toBeUndefined();
+        await expectNoPendingReservations(harness);
+
+        // Next scan still serves GROUP_B cleanly without affecting GROUP_A's tombstone.
+        expect(await harness.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect(harness.requests).toHaveLength(3);
+        const thirdContent = harness.requests[2]?.messages[0]?.content;
+        const thirdPrompt = typeof thirdContent === 'string' ? thirdContent : '';
+        expect(thirdPrompt).toContain('post-select-b2-0');
+        expect(thirdPrompt).not.toContain('旧摘要A');
+        expect(thirdPrompt).not.toContain('post-select-a-0');
+        expect((await harness.store.getGroupSummary(GROUP_B))?.summary).toBe('B 群后续摘要');
+        expect(await harness.store.getGroupSummary(GROUP_A)).toEqual(groupASummary);
         await expectNoPendingReservations(harness);
       },
     );

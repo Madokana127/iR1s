@@ -1674,6 +1674,8 @@ stickers:
         firstDelayBaseMs: 0,
         firstDelayMaxMs: 0,
         mediaDelayMs: 0,
+        replyProbabilityWhenMentioned: 0,
+        atProbabilityWhenMentioned: 0,
       },
       qqbot: {
         enabled: true,

@@ -20,15 +20,15 @@
 | 接口成员 | 设计映射 | 来源与说明 |
 |---|---|---|
 | `platform` | 固定为 `'qqbot'` | `[来源: src/core/events.ts]` |
-| `selfUserId` | `start()` 连接网关并收到首帧 `t === 'READY'` 后，取 `d.user.id` 并校验为非空字符串；**未拿到 `READY.user.id` 前 `start()` 不得返回完成**，若超时或断开未收到则按失败重连，绝不用空字符串进入会话 | `[来源: 实测结构 / docs/qqbot-observed-shapes.md §1, 2026-12-06]` + `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html, 读取日期 2026-12-06]` |
+| `selfUserId` / `selfDisplayName` | `start()` 连接网关并收到首帧 `t === 'READY'` 后，取 `d.user.id` 校验为非空字符串，并同步记录 `d.user.username` 为 `selfDisplayName`；**未拿到 `READY.user.id` 前 `start()` 不得返回完成**，若超时或断开未收到则按失败重连，绝不用空字符串进入会话 | `[来源: 实测结构 / docs/qqbot-observed-shapes.md §1, 2026-12-06]` + `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html, 读取日期 2026-12-06]` |
 | `capabilities` | `canReadAllMessages`: 可配置，默认 `false`（官方默认仅推送 `@` 消息 `GROUP_AT_MESSAGE_CREATE`，需群主在群内开启“接收所有消息”才推送全量 `GROUP_MESSAGE_CREATE`；配置声明已开启时设为 `true`）<br>`canSendSticker`: `false`（官方未提供商城表情/贴纸发送接口；静态图经富媒体 `msg_type=7` 发送留待 M3 评估）<br>`canFetchHistory`: `false`（官方 OpenAPI v2 未提供群历史消息拉取接口）<br>`canPoke`: `false`（官方 OpenAPI v2 无群戳一戳接口）<br>`canReact`: `false`（群聊未提供群消息表情表态接口；频道表情表态仅适用于文字子频道）<br>`observableEvents`: `{ messageCreated: true, messageRecalled: false, messageUpdated: false, groupSendabilityChanged: true }` | `[来源: 实测结构 / docs/qqbot-observed-shapes.md §2/§4/§7, 2026-12-06]` + `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html & https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_del_robot.html & https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_add_robot.html, 读取日期 2026-12-06]` |
 | `start()` | 通过 `resolveSecret` 解析 `appSecret`（仅限 env/file，严禁写死在配置）→ `POST /app/getAppAccessToken` 取令牌 → `GET /gateway` 取网关 WSS 地址并校验腾讯域名 → 连接 WS 完成 `Hello → Identify → READY` 拿 `selfUserId` → 启动令牌主动刷新与心跳循环 → 打印明确运行模式日志（只读或可发送） | `[来源: 仓库现有设计]` + `[来源: src/capture/qqbot-probe.ts]` |
 | `stop()` | 置 `stopping = true` 拒绝新请求 → 在 `stopTimeoutMs` 内等待在途 HTTP 发送请求结算，超时仍未返回者按 `UnknownOutcomeError` 结算（**停机超时后不重试**）→ 中止令牌刷新、心跳与退避定时器 → 关闭 WS 连接 | `[来源: docs/m1-conversation-core.md §7.2]` + `[来源: src/capture/qqbot-probe.ts]` |
 | `onEvent(handler)` | 订阅全量 `AdapterEvent`（`message.created`、`group.sendabilityChanged`），返回 `Unsubscribe`；`message.recalled` 与 `message.updated` 永不触发 | `[来源: src/core/adapter.ts]` + `[来源: 实测结构 / docs/qqbot-observed-shapes.md §4, 2026-12-06]` |
 | `onMessage(handler)` | 兼容入口，转发 `message.created` 中的 `ChatMessage` | `[来源: src/core/adapter.ts]` |
-| `sendGroupMessage(groupId, msg)` | 若 `allowSend !== true` 立即抛 `RejectedError({ reason: 'capability_unsupported', retryable: false })`；校验 `groupId` 在 `groups.allowlist` 内；检查群是否处于 `muted`/`removed` 状态；在 `passive-only` 下严格绑定触发消息 `msg_id`（绝不跨消息借用）；经受限 HTTP 网关调用 `POST /v2/groups/{group_openid}/messages`（若含图片则先调用 `/v2/groups/{group_openid}/files` 获取 `file_info`），返回三态结果 | `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html & https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html, 读取日期 2026-12-06]` + `[来源: 仓库现有设计]` |
+| `sendGroupMessage(groupId, msg)` | 若 `allowSend !== true` 立即抛 `RejectedError({ reason: 'capability_unsupported', retryable: false })`；校验 `groupId` 在 `groups.allowlist` 内（或 `allowAllGroups` 已见有效群）；检查群是否处于 `muted`/`removed` 状态；在 `passive-only` 下严格绑定触发消息 `msg_id`（绝不跨消息借用）；**普通文本 (`msg_type=0`) 不输出原始 ID 或控制标签**（能原生引用对应目标时优先 `message_reference`，否则仅用可靠昵称降级、无可靠昵称则省略，兜底清理回显/畸形/裸 32 位十六进制/跨段拼接并禁 `@全体` 含新标签）；**仅带 `interaction: true` 且严格核验同群真实 `member_openid` 的定向互动**构造 `msg_type=2`（`markdown.content` 为 `<qqbot-at-user id="member_openid" /> 指令`，无顶层 `content`，禁自由 Markdown/标签/链接/普通文本降级重试；真实权限与客户端渲染 `[待实测]`）；经受限 HTTP 网关调用 `POST /v2/groups/{group_openid}/messages`（图片先走 `/files`），返回三态结果 | `[来源: 官方文档 .../v2_groups_group_openid_messages.post.html & .../trans/text-chain.html & .../type/markdown.html]` + `[来源: 仓库现有设计]` |
 | `getSendPolicy(groupId)` | 返回该群当前的 `SendPolicy`（默认 `'passive-only'` 模式，严格按当轮触发消息绑定 `PassiveReplyToken`；仅在人工显式开启主动消息开关时返回 `'free'`，详见 C.4） | `[来源: src/core/adapter.ts]` + `[来源: src/core/send.ts]` |
-| `getMemberInfo(groupId, userId)` | 官方文档明确标注 **“该能力正在内邀接入中，敬请期待”**；默认不实现或返回 `null`，后续获内邀后再评估开启 `[待实测]` | `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members_member_openid.get.html, 读取日期 2026-12-06]` |
+| `getMemberInfo(groupId, userId)` | 官方成员查询接口仍处内邀阶段，适配器不发起任何额外 HTTP 查询；仅依据同群实时网关入站消息中带真实 `d.author.member_openid` 的活跃发言者（不用 `author.id` 或 `mentions[]` 兜底）维护带 TTL 与 LRU 上限的同群缓存返回成员信息（跨群隔离、重启/`stop()`/被移出群即清理，非成员或过期返回 `null`），绝不从历史文本或昵称猜测 | `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members_member_openid.get.html, 读取日期 2026-12-06]` + `[来源: 仓库运行时实现]` |
 | `fetchHistory` / `poke` / `react` | **不实现**（可选接口保持 `undefined`，由 `capabilities` 明确声明 `false`） | `[来源: src/core/adapter.ts]` |
 
 ---
@@ -112,7 +112,7 @@
 - **接口频率限制**：100 QPS `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html, 读取日期 2026-12-06]`
 - **关键请求体字段** `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html, 读取日期 2026-12-06]`：
   - `msg_type`: `0`（纯文本 `content`）、`2`（Markdown `markdown`）、`7`（富媒体 `media`）、`8`（图文卡片 `card`）。
-  - `content`: 文本内容（`msg_type=0`；传 `markdown` 后 `content` 必须为空）。**文本长度上限官方文档未写明精确数字（仅列错误码 `40054007` 消息长度超限）`[待实测]`**；适配器在实测前建议设置保守分段软上限（如 `behavior.maxReplyChars` 已有 160 字/条，硬截断安全阈值如 1500 字待实测校准）。
+  - `content`: 文本内容（仅 `msg_type=0`；`msg_type=2` 时使用 `markdown: { content }` 且**不传顶层 `content`** `[来源: 官方文档 .../v2_groups_group_openid_messages.post.html & .../server-inter/message/type/markdown.html]`）。**文本长度上限官方文档未写明精确数字（仅列错误码 `40054007` 消息长度超限）`[待实测]`**；适配器在实测前建议设置保守分段软上限（如 `behavior.maxReplyChars` 已有 160 字/条，硬截断安全阈值如 1500 字待实测校准）。
   - `msg_id`: 被动回复的消息 ID（来自入站事件 `d.id`，**60 分钟有效**；每条默认最多回复 **5 次**，机器人开发者为该群群主或管理员时最多 **50 次**）`[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html & https://bot.q.qq.com/wiki/develop/api-v2/changelog.html (20261117), 读取日期 2026-12-06]`。
   - `event_id`: 被动回复的事件 ID（来自事件最外层 `id`，与 `msg_id` 二选一，文档列明支持 `INTERACTION_CREATE`、`GROUP_ADD_ROBOT`、`GROUP_MSG_RECEIVE`）。其精确有效期与次数 `[待实测]`。
   - `msg_seq`: 整数（从 `1` 起），与 `msg_id` 联合使用以防重复发送；**相同的 `msg_id + msg_seq` 重复发送会失败（`err_code: 40054005`）**；同一 `msg_id` 下递增 `msg_seq` 可发送多条被动回复 `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html & https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html, 读取日期 2026-12-06]`。
@@ -139,15 +139,11 @@
 2. **第二步：发富媒体消息** `POST /v2/groups/{group_openid}/messages`：
    - 传 `msg_type: 7`、`media: { file_info }`，并附带 `msg_id`、`msg_seq`（若被动模式）与可选 `message_reference`。
    - **图文混排限制**：官方 `msg_type=0`（纯文本）与 `msg_type=7`（富媒体）互斥，同一条消息不能同时发文本和上传图片；若单次 `OutgoingMessage.segments` 同时出现文本与图片，在 `passive-only` 下需计入消耗 2 次被动回复额度或要求上层计划已按段拆分为纯文本段与纯图段。
-   - **出站 `@` 处理**：仅允许将非 `'all'` 的 `AtSegment` 编码为 `<@${seg.userId}>` 拼入 `content`（执行层拦截 `userId === 'all'` `[来源: docs/m1-conversation-core.md §7.7]`；`<@${member_openid}>` 在 `msg_type=0` 下能否成功高亮 `@` 成员 `[待实测]`）。
-
-### C.3 主动消息开关、限额、Markdown 与 ARK 权限
-
-- **主动消息规则** `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html & https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html, 读取日期 2026-12-06]`：
-  - 需群主开启“允许机器人主动在群聊内发言”等客户端/资料页开关，关闭时主动消息发送失败（`40034105` 主动消息发送失败，无权限）。
-  - 主动消息频控（HTTP 接口）：Bot 维度企业/个人认证 **60/qpm**、未认证 **30/qpm**；单群维度 **20/qpm**，且 **每个群每天最多 1000 条**（仅 `sendMode=free` 时相关）。本地默认只保留每分钟速率限流（`proactiveAccountPerMinute=20`、`proactiveGroupPerMinute=10`），可选单群每日上限 `qqbot.proactivePerGroupDaily` 默认 `null` 不限制（不支持用 `0` 关闭）；超出平台每群每日 1000 条时由平台直接拒绝（`rate_limited`，不重试且退还本地 `SendScheduler` 全局每日发送名额）。
+   - **出站 `@` 与普通文本清洗**：
+     - **普通群文本（`msg_type=0`）**：官方 `text-chain.html` 明确群聊 `@单个成员` **仅 Markdown 支持 `<qqbot-at-user id="member_openid" />`**，旧频道 `<@uid>` 写法在群纯文本会直接裸露。因此普通文本**严禁输出 `<@uid>`、`<qqbot-at-user>`、原始 `member_openid` 或裸 32 位十六进制**；遇到普通 `AtSegment` 时，若指向非本轮触发者的已知其他机器人（结构化 `isBot` / `mention.bot` / `knownBotIds`）且未显式设 `interaction: true`，则在剥离非法 `@` 等降级之前直接拒绝发送（不推断意愿、不自动升级、不按关键词猜测，不影响普通人聊天或对触发者本身的普通回应）；若允许普通提及且可对应目标消息 `ref_idx` 则优先转成原生 `message_reference`（不猜不错引），无法原生引用时仅在存在可靠昵称（排除等于 ID 等情况）时降级为纯文本 `@昵称`，否则省略并保留有用正文；同时兜底剥离 LLM 回显、畸形标记、跨段拼接、裸 32 位十六进制及与相邻十六进制连写的已知 32 位 `member_openid`（不误删无关 40 位哈希），并严格拦截一切 `@全体`（含 `<qqbot-at-everyone />` 与 `<qqbot-at-user id="all" />`）。
+     - **定向互动（`msg_type=2`，`interaction: true`）**：仅当 `OutgoingMessage.interaction === true` 且目标通过同群实时网关真实 `author.member_openid` 核验（不用 `author.id` 兜底）时，才构造受控 Markdown 请求体 `{ msg_type: 2, markdown: { content: "<qqbot-at-user id=\"member_openid\" /> 指令正文" } }`（无顶层 `content`）。严禁将模型文本作为自由 Markdown、注入其他标签或链接；无法确认合法目标时直接失败不裸发，平台拒绝（如 `304036`/`40034127`）或网络重试均**绝不降级成普通文本**。**真实权限与客户端渲染/触发效果均尚未实测 `[待实测]`**。
 - **Markdown 与 ARK 权限**：
-  - **Markdown (`msg_type=2`)**：官方页面（2026/04/23 更新说明）明确群聊/单聊自定义 Markdown 已对所有机器人开放，无需单独申请模板；其中图片需公网 URL 或预先通过素材管理获取 `qqbot-media://` 引用 `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html, 读取日期 2026-12-06]`。但对话场景下纯文本 `msg_type=0` 更拟人，M5 默认全走 `msg_type=0`（纯文本）与 `msg_type=7`（图片），不主动启用 Markdown/按钮/卡片。
+  - **Markdown (`msg_type=2`)**：官方页面（2026/04/23 更新说明）写明群聊/单聊自定义 Markdown 已对所有机器人开放；其中图片需公网 URL 或预先通过素材管理获取 `qqbot-media://` 引用 `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html]`。但对话场景下普通回复仍默认全走 `msg_type=0`（纯文本）与 `msg_type=7`（图片），**仅经过严格核验的定向互动 (`interaction: true`) 启用 `msg_type=2` 受控 `@` 提及**（真实线上权限与客户端渲染 `[待实测]`）。
   - **ARK (`ark`)**：官方页面明确说明需达到准入条件并向平台运营申请权限，无权限返回 `304004`；M5 不使用 ARK `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/ark.html & https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html, 读取日期 2026-12-06]`。
 
 ### C.4 映射到 `SendPolicy`、触发绑定凭证、单轮预算与 `msg_seq` 幂等
@@ -254,9 +250,10 @@
    - **`GROUP_MSG_REJECT` 与 `GROUP_MSG_RECEIVE` 只更新入站推送状态，绝不触发 `group.sendabilityChanged`**：官方定义它们是“群管理员在机器人资料页操作关闭/开启**通知**” `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_msg_reject.html & https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_msg_receive.html, 读取日期 2026-12-06]`，事件体仅含 `timestamp`、`group_openid`、`op_member_openid`，只反映群内通知开关/入站事件推送状态（若收到 `GROUP_MSG_RECEIVE` 可可选登记其外层 `id` 作为 `event_id`），**不代表机器人被禁言或被移除**，不能改变 `GroupSession` 的发送能力状态。
    - **真正的发送能力受限只由以下来源触发**：
      - `GROUP_DEL_ROBOT` `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_del_robot.html, 读取日期 2026-12-06]` → 广播 `group.sendabilityChanged({ status: 'removed', reason: 'group_del_robot' })`（会话立即清空待发计划并停发）；
-     - `GROUP_ADD_ROBOT` `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_add_robot.html, 读取日期 2026-12-06]` → 广播 `group.sendabilityChanged({ status: 'sendable', reason: 'group_add_robot' })`；
+     - `GROUP_ADD_ROBOT` `[来源: 官方文档 https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_add_robot.html, 读取日期 2026-12-06]` → 仅当携带有效非回退时间戳且严格新于该群已有保护时间戳时恢复 `removed`（同时间、更早、重复事件 ID 以及缺失/无效/超漂移回退的时间戳均忽略，且**保留 `platform muted`（含 `muted → removed → add`）与管理员静音 `admin_muted`**）后广播 `group.sendabilityChanged({ status: 'sendable', reason: 'group_add_robot' })`；
      - 发送/上传接口明确返回 `40054002` / `850018`（禁言）→ 广播 `group.sendabilityChanged('muted')`；返回 `40034101` / `40054003` / `1100301`（非群成员）→ 广播 `group.sendabilityChanged('removed')`。
    - **`muted` 状态下严禁主动探测发送**：一旦群进入 `muted` 状态，即使配置了 `sendMode === 'free'`，**也不得**主动发测试消息来探测是否已解禁，必须等待明确恢复事件、`unmute` 指令或人工确认恢复。
+   - **跨重启残留 `removed` 的边界**：本项目不主动查询离线重入历史或群成员状态；停机期间错过的 `GROUP_ADD_ROBOT` 不会由普通入站消息、`@` 或 `GROUP_MSG_RECEIVE`/`GROUP_MSG_REJECT` 自动清除。仅在目标群管理员愿意且可重新邀请时，保持只读进程在线，由管理员移出并隔开数秒后重新邀请以触发时间严格更新的同群 `GROUP_ADD_ROBOT`，随后对比新消息前后的入站与 `platform_removed` 计数增量完成单群核对，严禁清库、批量重置、主动探测或放宽只读限制。
 
 ---
 
@@ -265,7 +262,7 @@
 1. **严格默认只读（沿用既有红线）**：
    - 配置字段 `qqbot.allowSend` 默认 **`false`**；
    - 双层代码防线：入口层（`sendGroupMessage` 未开启即抛 `RejectedError('capability_unsupported')`）+ 底层 HTTP 发送门闩（`allowSend !== true` 时仅允许 `POST /app/getAppAccessToken` 与 `GET /gateway`，任何发消息/上传路径代码上不可达）；
-   - 开启发送同时要求目标 `group_openid` 在 `groups.allowlist` 中（空列表拒绝启动）。
+   - 开启发送同时要求目标 `group_openid` 在 `groups.allowlist` 中（空列表默认拒绝启动），或显式开启仅适用于 `qqbot` 的 `qqbot.allowAllGroups: true`（默认 `false`，与非空 `groups.allowlist` 互斥；由适配器维护网关已见有效群集合供 HTTP 与 outbound 校验，移除群即停止发送，不可向未见或伪造 `group_openid` 发送）。
 2. **密钥管理与脱敏**：
    - `appSecret` 仅允许通过 `resolveSecret` 从 `secretEnv` 或 `secretFile` 读取（两者互斥，不接受 YAML 明文直接写死）；
    - `appSecret`、每次刷新的 `access_token`、`message_scene.ext` 中的 `auth_token=...` 以及 `POST /files` 返回的 `raw_url` 必须经过 `scrubSecrets` 或脱敏过滤，绝不进日志、报错、`Store` 或摘要。
@@ -286,11 +283,11 @@
 | V2 | `msg_seq` 去重与 `40054005` 响应体 | 用同一 `msg_id` 故意重复发送相同 `msg_seq=1` 两次 | 确认第二次返回 `err_code: 40054005`，并记录其完整 JSON 字段（确认是否带原 `id`）及群内是否确实只有 1 条消息 | 仅多发 1 次请求，若未去重群内会出现重复文本 |
 | V3 | 主动发言开关与未开启时的报错 | 先在未开启“允许主动发言”的群发一条不带 `msg_id` 的 `msg_type=0`；再由群主开启开关后发一条；另观察在 `free` 模式下携带 `msg_id` 回复是否占主动日额度 | 未开启时预期返回 `40034105`；开启后发送成功并记下 `id` 与 `ext_info.ref_idx` | 需群主操作群开关；开启后机器人具备主动发言能力 |
 | V4 | 主动/被动触发限频表现 | 在用户同意的受控短脉冲下，观察接近 `20/qpm` 时返回的 HTTP 状态码、`err_code` 与是否带 `Retry-After` 头 | 确认是 HTTP `429` 还是 `40034100`/`1100100`，以及建议冷却时间 | 可能短时触发群/机器人限频冷却 |
-| V5 | 纯文本长度上限与 `@` 渲染 | 发送包含 `<@member_openid>` 的短文本，以及二分试探长文本（如 1000 / 2000 / 4096 字）直到触发 `40054007` | 确认 `<@openid>` 在群内是否正常高亮为 `@昵称`；确认单条群文本精确上限 | 长文本会产生较长刷屏，尽量控制试探次数 |
+| V5 | 纯文本长度上限与普通文本清洗 | 发送普通文本（不含 `<@uid>`）以及二分试探长文本（如 1000 / 2000 / 4096 字）直到触发 `40054007` | 确认纯文本不裸露 ID、单条群文本精确上限 | 长文本会产生较长刷屏，尽量控制试探次数 |
 | V6 | 图片上传（直传、>5MB 分片与 20MB 软限）与动图 GIF | 1) 用 `POST /files` 分别测 `url` 与小图二进制直传（确认 `file_data` 是 base64 还是 multipart）；2) 测 1 张小 GIF；3) 测 1 个 > 5MB（验证 `upload_prepare` + `upload_part_finish` + `upload_id` 分片合并）及确认 > 20MB 软限制是否真的降级为文件类型 | 确认直传编码、`ttl`、GIF 是否保持动图、分片接口（缺省页未写明的字段）与 20MB 软限降级表现 | 会向群发送测试图，大文件上传耗费一定带宽与配额 |
 | V7 | 群事件触发、`event_id` 与引用双向映射 | 1) 用已发出的 `ext_info.ref_idx` 发一条 `message_reference` 引用机器人自己；2) 观察群管理员关闭/开启通知（`GROUP_MSG_REJECT`/`GROUP_MSG_RECEIVE`）、移出/重新拉入（`GROUP_DEL_ROBOT`/`GROUP_ADD_ROBOT`）时 WS 推送什么；3) 实测使用 `GROUP_ADD_ROBOT`/`GROUP_MSG_RECEIVE` 顶层 `id` 作为 `event_id` 回复的有效期与次数上限 | 确认 `message_reference` 正常显示引用；确认这 4 类事件在全量模式下实际触发条件，以及 `event_id` 的过期时间与可回复次数 | 踢出/拉入会改变测试群机器人成员状态 |
 | V8 | 内容审核（`304023`/`304024`/`40034006`）与 URL 限制 | 仅在用户同意下发 1 条含普通 `https` 链接（测试 `40054010`）；若触发 `304023`/`304024` 观察审核异步行为 | 确认是否禁止所有外链 URL（`40054010`）以及审核码具体表现 | **合规注意**：禁止使用违法违规文本测试内容审核，优先用普通 URL 测试 `40054010` |
-| V9 | Markdown (`msg_type=2`) 权限实测 | 发送 1 条简单 `msg_type=2`（`markdown.content`）群消息 | 确认无需模板即可发出并正确渲染，无权限时记录错误码（`304036`/`40034127`） | 会向测试群发 1 条格式化消息 |
+| V9 | Markdown (`msg_type=2`) 权限与 `<qqbot-at-user>` 渲染实测 | 发送 1 条带 `<qqbot-at-user id="member_openid" />` 的受控 `msg_type=2`（`markdown.content`，无顶层 `content`）群消息 | 确认实际账户是否具备 `msg_type=2` 权限（无权限时记录 `304036`/`40034127`）及客户端是否渲染为真实 `@` 高亮与触发提醒（当前离线合成测试未实测） | 会向测试群发 1 条格式化 `@` 消息 |
 | V10 | 多人场景、入站 `rkey` 时效与动图表情包 | 邀请另一位测试群友发言（含 `@` 机器人、普通表情、动图表情包、视频/语音）并用**只读探针**抓取，验证：1) `mentions[].id` 与 `READY.user.id` 是否一致；2) `member_role` 实际取值（`admin`/`member`）；3) 旧图片 `rkey` URL 隔 15/30/60/70 分钟能否 GET 下载 | 确认多人群成员字段真实格式、动图表情包形态与入站 `rkey` 精确过期分钟数 | 仅用只读探针 + 只读 GET，不发群消息，风险极低 |
 
 ---
@@ -324,7 +321,7 @@
 
 1. **文本长度上限与 URL 拦截边界**：`POST /v2/groups/{group_openid}/messages` 的单条 `content` 精确字符上限是多少？`40054010`（不允许发送 URL）是对所有 `http/https` 链接生效，还是仅限未报备域名？
 2. **群聊 `POST /files` 二进制直传、分片与动图**：`file_data` 精确格式是 base64 字符串还是 `multipart/form-data`？大于 5MB 的 `upload_prepare`/`upload_part_finish` 真实接口字段（对应文档页回落缺省页）、20MB 软限制降级表现与 GIF 动图保留情况如何？
-3. **`<@member_openid>` 在 `msg_type=0` 的实际效果**：出站拼入 `<@openid>` 是否能在群聊渲染成真正 `@` 提示？
+3. **Markdown (`msg_type=2`) 真实权限与 `<qqbot-at-user>` 客户端渲染效果**：官方 `text-chain.html` 指明群聊 `@单个成员` 仅 Markdown 支持 `<qqbot-at-user id="member_openid" />`（`msg_type=0` 旧 `<@uid>` 会裸露）；当前仅完成离线合成请求体与失败路径验证，真实账号权限（是否触发 `304036`/`40034127`）及客户端对 `<qqbot-at-user id="member_openid" />` 的高亮与被 `@` 方触发效果**均未实测**。
 4. **内容审核错误码的暂停策略**：遇到 `40034006`（消息内容违规）或 `304025`（安全打击）时，是只拒绝本条消息防止误伤整账号全局暂停，还是按 `risk_control` 触发全局暂停？另 `40054005` 响应体是否完全不含原消息 `id`？
 5. **被动/主动额度隔离与 `event_id` 细则**：开启主动发言后，携带 `msg_id` 回复是否完全不占每日 1000 条主动额度？`event_id`（来自 `GROUP_ADD_ROBOT` / `GROUP_MSG_RECEIVE`）的有效期与次数上限是多少？
 6. **多人多群与补充媒体形态**：多人场景下 `mentions[].id` 与 `READY.user.id` 是否一致；`member_role` 的 `admin`/`member` 实际取值；动图表情包、语音、视频、群文件与 `C2C_MESSAGE_CREATE`（是否纳入 M5 首期还是先专注群聊）的真实字段。
@@ -348,6 +345,7 @@
 - 群聊富媒体上传：`https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_files.post.html`
 - 获取群成员信息（内邀中）：`https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_members_member_openid.get.html`
 - 消息收发概述：`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/overview.html`
+- 消息文本链说明（群聊 `@` 仅 Markdown `<qqbot-at-user>`）：`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/trans/text-chain.html`
 - Markdown 消息：`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html`
 - 结构化卡片消息（ARK）：`https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/ark.html`
 - 变更记录：`https://bot.q.qq.com/wiki/develop/api-v2/changelog.html`

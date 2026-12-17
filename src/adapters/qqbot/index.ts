@@ -56,6 +56,7 @@ export {
   QQBOT_GATEWAY_PATH,
   QQBOT_INTENT_GROUP_AND_C2C_EVENT,
   QQBOT_MEDIA_FILE_TYPE_IMAGE,
+  QQBOT_MSG_TYPE_MARKDOWN,
   QQBOT_MSG_TYPE_MEDIA,
   QQBOT_MSG_TYPE_TEXT,
   QQBOT_OP_DISPATCH,
@@ -73,6 +74,8 @@ export {
   classifyQqbotCloseCode,
   formatQqbotIntentsSummary,
   isAllowedQqbotHttpCall,
+  isValidQqbotGroupOpenId,
+  isValidQqbotMemberOpenId,
   type QqbotCloseAction,
   type QqbotCloseDisposition,
 } from './constants.js';

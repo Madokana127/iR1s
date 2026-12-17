@@ -2,6 +2,7 @@ import { parseArgs } from 'node:util';
 import { APP_NAME, APP_SLUG } from '../config/index.js';
 import { runCaptureAnonCommand } from './capture-anon.js';
 import { runDbCommand } from './db.js';
+import { runGroupsCommand } from './groups.js';
 import { runCaptureCommand } from './capture.js';
 import { formatFullDoctorReport, runDoctor } from './doctor.js';
 import { runExtCommand } from './ext.js';
@@ -51,6 +52,7 @@ export function formatHelpText(): string {
     '  stickers      管理本地表情包库：stickers list | stickers remove <哈希前缀>',
     '  ext           管理独立 bot 扩展配置与确认记录：ext list | show <id> | approve <id> [--yes] | revoke <id>（均需 --bot）',
     '  db            离线只读统计或清理旧消息（需先停止 bot）：db preview --db <已有文件> --days <正整数>；db prune 参数相同并需终端输入 DELETE <六位数字> 确认',
+    '  groups        离线查看群状态或显式恢复单个 qqbot 遗留 removed（不读配置、不联网）：groups status --db <已有文件>；groups recover --db <已有文件> --group <精确选择器> [--dry-run | --confirm]',
     '  memory        查看或清空群记忆：memory show --bot <目录> [--group <群ID>] [--platform <sim|onebot11|qqbot>] | memory forget --bot <目录> --group <群ID> [--user <用户ID>] [--yes]',
     '',
     '选项:',
@@ -118,6 +120,9 @@ export function formatHelpText(): string {
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
   if (argv[0] === 'db') {
     return runDbCommand(argv.slice(1), io);
+  }
+  if (argv[0] === 'groups') {
+    return runGroupsCommand(argv.slice(1), io);
   }
 
   let values: {

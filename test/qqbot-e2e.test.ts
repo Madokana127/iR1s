@@ -120,7 +120,7 @@ function createTempDir(prefix = 'qqbot-e2e'): string {
 
 async function waitForCondition(
   predicate: () => boolean,
-  label: string,
+  label: string | (() => string),
   timeoutMs = 5_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -131,7 +131,8 @@ async function waitForCondition(
     // Yield to both libuv poll I/O and timer phases so local HTTP/WS sockets never starve.
     await new Promise<void>((resolve) => setTimeout(resolve, 2));
   }
-  throw new Error(`等待条件超时: ${label}`);
+  const resolvedLabel = typeof label === 'function' ? label() : label;
+  throw new Error(`等待条件超时: ${resolvedLabel}`);
 }
 
 async function advanceUntil(
@@ -735,6 +736,8 @@ humanize:
   firstDelayBaseMs: 0
   firstDelayPerCharMs: 0
   firstDelayMaxMs: 0
+  atProbabilityWhenMentioned: 0
+  replyProbabilityWhenMentioned: 0
 qqbot:
   enabled: true
   appId: "FAKE_APP_ID_RO"
@@ -908,6 +911,8 @@ humanize:
   nextDelayMaxMs: 20
   replyProbabilityWhenMentioned: 0
   atProbabilityWhenMentioned: 0
+  replyProbabilityWhenOlder: 0
+  atProbabilityWhenOlder: 0
 send:
   accountPerMinute: 60
   groupPerMinute: 60
@@ -5075,15 +5080,18 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
       },
     });
 
+    const fakeLlm = new FakeLlmClient(() => ({
+      text: '',
+      toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
+      stopReason: 'tool_use',
+    }));
+    const sessionLogs: SessionLogEntry[] = [];
     const rt = await BotRuntime.create({
       config: cfg,
       clock: new ManualClock(1_765_000_000_000),
-      llmClient: new FakeLlmClient(() => ({
-        text: '',
-        toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
-        stopReason: 'tool_use',
-      })),
+      llmClient: fakeLlm,
       logWriter: () => undefined,
+      onSessionLog: (entry) => sessionLogs.push(entry),
       qqbotTestOptions: {
         clientSecretForTests: 'SEC_ADM_B',
         unsafeApiBaseUrlForTests: server.apiBaseUrl,
@@ -5099,10 +5107,35 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
       content: '/usage',
       author: { member_openid: botAdminId, username: 'OtherBot', bot: true },
     });
-    await new Promise<void>((r) => setTimeout(r, 30));
+    const observedPreGateReasons = (): string => {
+      const reasons = sessionLogs
+        .filter((entry) => entry.kind === 'pre_gate_exit')
+        .map((entry) => {
+          const reason = entry.data?.['reason'];
+          return typeof reason === 'string' ? reason : 'unknown';
+        });
+      return reasons.length > 0 ? [...new Set(reasons)].join(',') : 'none';
+    };
+    await waitForCondition(
+      () =>
+        sessionLogs.some(
+          (entry) =>
+            entry.kind === 'pre_gate_exit' && entry.data?.['reason'] === 'admin_command_handled',
+        ),
+      () =>
+        `misconfigured bot command handled through admin path (group=${groupId}, pre_gate_exit=${observedPreGateReasons()})`,
+    );
     await rt.flushEvents();
 
+    const adminPreGates = sessionLogs.filter(
+      (entry) =>
+        entry.kind === 'pre_gate_exit' && entry.data?.['reason'] === 'admin_command_handled',
+    );
+    expect(adminPreGates).toHaveLength(1);
+    expect(adminPreGates[0]?.detail).toBe('pre_gate_exit (admin_command_handled)');
+    expect(fakeLlm.requests).toHaveLength(0);
     expect(server.messagePosts).toHaveLength(0);
+    expect(rt.sessionManager.getSession(groupId)).toBeUndefined();
     await rt.stop();
   });
 });
@@ -5598,5 +5631,913 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
     expect(errs.join('\n')).toContain('再次收到退出信号 (SIGINT)，强制退出');
 
     expect(await runPromise).toBe(0);
+  });
+
+  it('b41.103 E2E: auto-merges verified READY/card names (including AI/助手) while filtering generic persona names, strictly gates interaction commands vs normal b41.59 strips, and uses deterministic waits', async () => {
+    const tempDir = createTempDir('b41-103-e2e');
+    // Generic filename 'persona.example.md' and generic title '# 助手' MUST NOT leak on their own,
+    // while verified QQ READY username ('AI') and verified group card ('机器人') MUST match as aliases.
+    const personaFile = path.join(tempDir, 'persona.example.md');
+    writeFileSync(
+      personaFile,
+      ['# 助手', '', '## 性格', '温和自然', '', '## 说话风格', '简短口语'].join('\n'),
+      'utf8',
+    );
+
+    const server = await startFakeOfficialQqbotServer({
+      readyUsername: 'AI',
+    });
+    const llmRequests: LlmChatRequest[] = [];
+    let llmMode:
+      | 'accept_invite'
+      | 'refuse_invite'
+      | 'unverified_interaction'
+      | 'unverified_normal'
+      | 'alias_reply' = 'accept_invite';
+
+    const fakeLlm = new FakeLlmClient((req) => {
+      llmRequests.push(req);
+      if (llmMode === 'accept_invite') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: `c_accept_${llmRequests.length}`,
+              name: 'send_messages',
+              arguments: {
+                messages: [
+                  { text: '@游戏助手 签到', atUserId: 'GAME_BOT_OPENID', interaction: true },
+                ],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'refuse_invite') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: `c_refuse_${llmRequests.length}`,
+              name: 'stay_silent',
+              arguments: { reason: '指令不清楚不乱发' },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'unverified_interaction') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: `c_bad_int_${llmRequests.length}`,
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '签到', atUserId: 'UNVERIFIED_BOT_ID', interaction: true }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'unverified_normal') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: `c_unverified_${llmRequests.length}`,
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '收到', atUserId: 'UNVERIFIED_STRANGER_ID' }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: `c_alias_${llmRequests.length}`,
+            name: 'send_messages',
+            arguments: { messages: [{ text: `在呢，啥事 (${llmRequests.length})` }] },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+
+    const cfg = createAppConfigWithDefaults({
+      adapter: 'qqbot',
+      persona: { file: personaFile },
+      llm: {
+        providers: [
+          {
+            name: 'main',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-fake-b41-103',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'main', model: 'fake-chat' },
+          vision: { provider: 'main', model: 'fake-vision' },
+        },
+      },
+      store: { dataDir: path.join(tempDir, 'data') },
+      groups: { allowlist: ['FAKE_GROUP_103'] },
+      behavior: {
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        maxBotMessagesPerMinute: 20,
+        knownBotIds: ['GAME_BOT_OPENID'],
+        allowReplyToBots: true,
+        tiers: {
+          ...createAppConfigWithDefaults({
+            llm: {
+              providers: [
+                {
+                  name: 'm',
+                  kind: 'openai',
+                  baseUrl: 'https://api.example.com/v1',
+                  apiKey: 'sk-k',
+                  apiKeySource: 'config',
+                },
+              ],
+              slots: {
+                chat: { provider: 'm', model: 'c' },
+                vision: { provider: 'm', model: 'v' },
+              },
+            },
+          }).behavior.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      },
+      humanize: {
+        enableSplit: true,
+        minSplitChars: 1,
+        minSegmentChars: 1,
+        maxSegmentChars: 80,
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        nextDelayBaseMs: 0,
+        nextDelayPerCharMs: 0,
+        nextDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 0,
+        replyProbabilityWhenMentioned: 0,
+        atProbabilityAmbient: 0,
+        replyProbabilityAmbient: 0,
+        dedupRecentCount: 6,
+      },
+      qqbot: {
+        enabled: true,
+        appId: 'APP_103',
+        allowSend: true,
+        readAllMessages: true,
+      },
+    });
+
+    const infoLogs: string[] = [];
+    const errLogs: string[] = [];
+    const sessionLogs: SessionLogEntry[] = [];
+    const clock = new ManualClock(1_765_000_000_000);
+    const ctrl = new AbortController();
+    const runPromise = runBotCommand({
+      config: cfg,
+      verbose: true,
+      showContent: true,
+      clock,
+      llmClient: fakeLlm,
+      random: () => 0.4, // passes alias prob (0.14+0.40=0.54), fails base casual prob (0.14)
+      signal: ctrl.signal,
+      registerSignals: false,
+      info: (l) => infoLogs.push(l),
+      errorOut: (l) => errLogs.push(l),
+      onSessionLog: (e) => sessionLogs.push(e),
+      qqbotTestOptions: {
+        clientSecretForTests: 'SEC_103',
+        unsafeApiBaseUrlForTests: server.apiBaseUrl,
+      },
+    });
+
+    try {
+      await waitForCondition(
+        () => infoLogs.some((l) => l.includes('已启动运行时')),
+        'runtime started',
+      );
+
+      // 1) GAME_BOT speaks first -> verified in live same-group speaker cache without extra HTTP calls;
+      //    note it mentions verified READY name "AI" without @, which MUST remain ignored by bot anti-loop.
+      const httpBeforeSpeaks = server.httpCalls.length;
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_GAME_1',
+        group_openid: 'FAKE_GROUP_103',
+        msg_idx: 'IDX_GAME_1',
+        timestamp: '2026-12-12T10:00:00+08:00',
+        content: '欢迎测试，AI 也来看看',
+        author: { member_openid: 'GAME_BOT_OPENID', username: '游戏助手', bot: true },
+      });
+      await waitForCondition(
+        () =>
+          sessionLogs.some(
+            (e) =>
+              e.kind === 'gate_decision' &&
+              e.data?.['messageId'] === 'MSG_GAME_1' &&
+              e.data?.['reason'] === 'known_bot',
+          ),
+        'known bot message MSG_GAME_1 gated deterministically',
+      );
+      expect(llmRequests).toHaveLength(0);
+
+      // 2) ALICE quotes "@游戏助手 签到" (external_reply preview) and @s our bot with verified group card '机器人'
+      llmMode = 'accept_invite';
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_INVITE_1',
+        group_openid: 'FAKE_GROUP_103',
+        msg_idx: 'IDX_INVITE_1',
+        timestamp: '2026-12-12T10:00:05+08:00',
+        content: '<@FAKE_BOT_OPENID> 你也去签到吧',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+        mentions: [
+          { id: 'FAKE_BOT_OPENID', username: 'AI', member_nickname: '机器人', is_you: true },
+        ],
+        message_scene: { ext: ['ref_msg_idx=IDX_EXTERNAL_CMD'] },
+        msg_elements: [
+          {
+            type: 1,
+            parallel_message: {
+              text: '<@GAME_BOT_OPENID> 签到',
+              mentions: [{ member_openid: 'GAME_BOT_OPENID', username: '游戏助手', bot: true }],
+            },
+          },
+        ],
+      });
+
+      await waitForCondition(() => server.messagePosts.length >= 1, 'bot posted @GAME_BOT 签到');
+      expect(errLogs).toEqual([]);
+      // Zero extra HTTP GETs for member verification
+      expect(server.httpCalls.every((c) => c.method === 'POST' || c.path === '/gateway')).toBe(
+        true,
+      );
+      expect(server.httpCalls.length).toBeGreaterThanOrEqual(httpBeforeSpeaks);
+
+      // Outbound payload sends official Markdown mention msg_type=2 with NO top-level content (no <@uid> leak, no wrong quote)
+      expect(server.messagePosts[0]?.path).toBe('/v2/groups/FAKE_GROUP_103/messages');
+      expect(server.messagePosts[0]?.body).toMatchObject({
+        msg_type: 2,
+        msg_id: 'MSG_INVITE_1',
+        markdown: {
+          content: '<qqbot-at-user id="GAME_BOT_OPENID" /> 签到',
+        },
+      });
+      expect(server.messagePosts[0]?.body?.['content']).toBeUndefined();
+      expect('content' in (server.messagePosts[0]?.body ?? {})).toBe(false);
+      expect(server.messagePosts[0]?.body?.['message_reference']).toBeUndefined();
+
+      // Context passed to LLM expanded <@GAME_BOT_OPENID> quote preview and marked GAME_BOT as (机器人)
+      const firstUserContent = llmRequests[0]?.messages[0]?.content;
+      const inviteLlmUser =
+        typeof firstUserContent === 'string'
+          ? firstUserContent
+          : JSON.stringify(firstUserContent ?? '');
+      expect(inviteLlmUser).toContain('@游戏助手 签到');
+      expect(inviteLlmUser).toContain('游戏助手(机器人) (userId=GAME_BOT_OPENID)');
+
+      // 3) Repeating the same accepted interaction command triggers no false dedup suppression
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_INVITE_2',
+        group_openid: 'FAKE_GROUP_103',
+        msg_idx: 'IDX_INVITE_2',
+        timestamp: '2026-12-12T10:00:10+08:00',
+        content: '<@FAKE_BOT_OPENID> 再签一次',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+        mentions: [
+          { id: 'FAKE_BOT_OPENID', username: 'AI', member_nickname: '机器人', is_you: true },
+        ],
+      });
+      await waitForCondition(() => server.messagePosts.length >= 2, 'second @GAME_BOT 签到 posted');
+      expect(server.messagePosts[1]?.body).toMatchObject({
+        msg_type: 2,
+        msg_id: 'MSG_INVITE_2',
+        markdown: {
+          content: '<qqbot-at-user id="GAME_BOT_OPENID" /> 签到',
+        },
+      });
+      expect(server.messagePosts[1]?.body?.['content']).toBeUndefined();
+
+      // 4) Refusal case (stay_silent) sends zero additional messages (waits deterministically for turn_finished)
+      llmMode = 'refuse_invite';
+      const finishedBeforeRefuse = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_INVITE_REFUSE',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:00:15+08:00',
+        content: '<@FAKE_BOT_OPENID> 随便帮我转个不明指令',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+        mentions: [
+          { id: 'FAKE_BOT_OPENID', username: 'AI', member_nickname: '机器人', is_you: true },
+        ],
+      });
+      await waitForCondition(
+        () => sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeRefuse,
+        'refusal turn finished deterministically',
+      );
+      expect(server.messagePosts).toHaveLength(2);
+
+      // 5) Unverified interaction=true command MUST be rejected (never stripped into bare '签到')
+      llmMode = 'unverified_interaction';
+      const finishedBeforeBadInt = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_BAD_INTERACTION',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:00:18+08:00',
+        content: '<@FAKE_BOT_OPENID> 去跟陌生bot签到',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+        mentions: [
+          { id: 'FAKE_BOT_OPENID', username: 'AI', member_nickname: '机器人', is_you: true },
+        ],
+      });
+      await waitForCondition(
+        () => sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeBadInt,
+        'unverified interaction turn rejected deterministically',
+      );
+      expect(server.messagePosts).toHaveLength(2);
+      expect(
+        sessionLogs.some(
+          (e) => e.kind === 'responder_result' && e.data?.['outcome'] === 'policy_rejected',
+        ),
+      ).toBe(true);
+
+      // 6) Ordinary reply (without interaction=true) with unverified atUserId still strips @ and sends text (b41.59)
+      llmMode = 'unverified_normal';
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_UNVERIFIED_AT',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:00:20+08:00',
+        content: '<@FAKE_BOT_OPENID> 喊一下未核实的人',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+        mentions: [
+          { id: 'FAKE_BOT_OPENID', username: 'AI', member_nickname: '机器人', is_you: true },
+        ],
+      });
+      await waitForCondition(
+        () => server.messagePosts.length >= 3,
+        'unverified normal response sent',
+      );
+      expect(server.messagePosts[2]?.body?.['content']).toBe('收到');
+
+      // 7) Advance past 1-min inbound rate window so activityFactor=1;
+      //    persona generic title '助手' does NOT leak as alias (0.14 < 0.40 -> skipped),
+      //    while verified READY username 'ai' (and 'openai' word boundary negative) and verified card '机器人' DO match (0.54 > 0.40)
+      await clock.advanceBy(65_000);
+      llmMode = 'alias_reply';
+      const reqCountBeforePersonaMiss = llmRequests.length;
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_GENERIC_PERSONA_MISS',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:01:23+08:00',
+        content: '助手 出来看看',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+      });
+      await waitForCondition(
+        () =>
+          sessionLogs.some(
+            (e) =>
+              e.kind === 'gate_decision' &&
+              e.data?.['messageId'] === 'MSG_GENERIC_PERSONA_MISS' &&
+              e.data?.['reason'] === 'probability_miss',
+          ),
+        'generic persona title skipped by probability',
+      );
+      expect(llmRequests).toHaveLength(reqCountBeforePersonaMiss);
+
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_OPENAI_BOUNDARY_MISS',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:01:24+08:00',
+        content: 'openai 最近又更新了',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+      });
+      await waitForCondition(
+        () =>
+          sessionLogs.some(
+            (e) =>
+              e.kind === 'gate_decision' &&
+              e.data?.['messageId'] === 'MSG_OPENAI_BOUNDARY_MISS' &&
+              e.data?.['reason'] === 'probability_miss',
+          ),
+        'openai substring skipped by word boundary',
+      );
+      expect(llmRequests).toHaveLength(reqCountBeforePersonaMiss);
+
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_ALIAS_READY_AI',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:01:25+08:00',
+        content: 'ai 看下这个',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+      });
+      await waitForCondition(
+        () => server.messagePosts.length >= 4,
+        'READY display alias ai reply sent',
+      );
+      expect(server.messagePosts[3]?.body?.['content']).toMatch(/^在呢，啥事 \(\d+\)$/);
+
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_ALIAS_CARD_BOT',
+        group_openid: 'FAKE_GROUP_103',
+        timestamp: '2026-12-12T10:01:26+08:00',
+        content: '机器人 来一下',
+        author: { member_openid: 'ALICE_OPENID', username: 'Alice' },
+      });
+      await waitForCondition(
+        () => server.messagePosts.length >= 5,
+        'verified group card alias 机器人 reply sent',
+      );
+      expect(server.messagePosts[4]?.body?.['content']).toMatch(/^在呢，啥事 \(\d+\)$/);
+      expect(server.messagePosts[4]?.body?.['content']).not.toBe(
+        server.messagePosts[3]?.body?.['content'],
+      );
+      expect(infoLogs.join('\n')).toContain('概率未命中');
+    } finally {
+      ctrl.abort();
+      expect(await runPromise).toBe(0);
+    }
+  });
+
+  it('b41.104 E2E: sanitizes echoed/raw IDs in ordinary QQ text, propagates interaction flag to msg_type=2 Markdown, handles multi-segment and 304036 failure without fallback or fake persistence, and rejects author.id-only fallback', async () => {
+    const tempDir = createTempDir('b41-104-e2e');
+    const hexGameBot = '0123456789ABCDEF0123456789ABCDEF';
+    const hexAlice = 'FEDCBA9876543210FEDCBA9876543210';
+    let rejectMarkdownWith304036 = false;
+
+    const server = await startFakeOfficialQqbotServer({
+      onMessagePost: (body) => {
+        if (rejectMarkdownWith304036 && body['msg_type'] === 2) {
+          return { status: 400, body: { err_code: 304036, message: '无Markdown权限' } };
+        }
+        return {
+          status: 200,
+          body: {
+            id: `E2E_OUT_${server.messagePosts.length}`,
+            timestamp: '2026-12-13T12:00:00+08:00',
+            ext_info: { ref_idx: `REFIDX_E2E_OUT_${server.messagePosts.length}` },
+          },
+        };
+      },
+    });
+
+    let llmMode:
+      | 'ordinary_echo_and_hex'
+      | 'ordinary_native_reply'
+      | 'multi_interaction'
+      | 'omitted_interaction_bot'
+      | 'false_interaction_bot'
+      | 'trigger_bot_normal'
+      | 'id_only_interaction' = 'ordinary_echo_and_hex';
+
+    const fakeLlm = new FakeLlmClient(() => {
+      if (llmMode === 'ordinary_echo_and_hex') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_echo',
+              name: 'send_messages',
+              arguments: {
+                messages: [
+                  {
+                    text: `<@${hexAlice}> <qqbot-at-user id="${hexGameBot}" /> <@12345 A${hexAlice} 喝口水`,
+                  },
+                  {
+                    text: `${hexAlice}abc commit=1234567890abcdef1234567890abcdef12345678`,
+                  },
+                ],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'ordinary_native_reply') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_native',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '马上到', atUserId: hexAlice }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'omitted_interaction_bot') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_omitted_bot',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '签到', atUserId: hexGameBot }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'false_interaction_bot') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_false_bot',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '签到', atUserId: hexGameBot, interaction: false }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'trigger_bot_normal') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_trig_bot_ok',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '收到啦', atUserId: hexGameBot }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (llmMode === 'id_only_interaction') {
+        return {
+          text: '',
+          toolCalls: [
+            {
+              id: 'c_id_only',
+              name: 'send_messages',
+              arguments: {
+                messages: [{ text: '签到', atUserId: 'ONLY_AUTHOR_ID_E2E', interaction: true }],
+              },
+            },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return {
+        text: '',
+        toolCalls: [
+          {
+            id: 'c_multi_int',
+            name: 'send_messages',
+            arguments: {
+              messages: [
+                { text: '@游戏助手 签到', atUserId: hexGameBot, interaction: true },
+                { text: '顺便看一眼' },
+              ],
+            },
+          },
+        ],
+        stopReason: 'tool_use',
+      };
+    });
+
+    const dataDir = path.join(tempDir, 'data');
+    const cfg = createAppConfigWithDefaults({
+      adapter: 'qqbot',
+      llm: {
+        providers: [
+          {
+            name: 'main',
+            kind: 'openai',
+            baseUrl: 'https://api.example.com/v1',
+            apiKey: 'sk-fake-b41-104',
+            apiKeySource: 'config',
+          },
+        ],
+        slots: {
+          chat: { provider: 'main', model: 'fake-chat' },
+          vision: { provider: 'main', model: 'fake-vision' },
+        },
+      },
+      store: { dataDir },
+      groups: { allowlist: ['FAKE_GROUP_104'] },
+      behavior: {
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        maxBotMessagesPerMinute: 20,
+        knownBotIds: [hexGameBot],
+        allowReplyToBots: true,
+      },
+      humanize: {
+        enableSplit: false,
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        nextDelayBaseMs: 0,
+        nextDelayPerCharMs: 0,
+        nextDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 0,
+        replyProbabilityWhenMentioned: 0,
+        atProbabilityAmbient: 0,
+        replyProbabilityAmbient: 0,
+        dedupRecentCount: 0,
+      },
+      qqbot: {
+        enabled: true,
+        appId: 'APP_104',
+        allowSend: true,
+        readAllMessages: true,
+      },
+    });
+
+    const infoLogs: string[] = [];
+    const sessionLogs: SessionLogEntry[] = [];
+    const clock = new ManualClock(1_765_000_000_000);
+    const ctrl = new AbortController();
+    const runPromise = runBotCommand({
+      config: cfg,
+      verbose: true,
+      showContent: true,
+      clock,
+      llmClient: fakeLlm,
+      random: () => 0,
+      signal: ctrl.signal,
+      registerSignals: false,
+      info: (l) => infoLogs.push(l),
+      errorOut: () => undefined,
+      onSessionLog: (e) => sessionLogs.push(e),
+      qqbotTestOptions: {
+        clientSecretForTests: 'SEC_104',
+        unsafeApiBaseUrlForTests: server.apiBaseUrl,
+      },
+    });
+
+    try {
+      await waitForCondition(
+        () => infoLogs.some((l) => l.includes('已启动运行时')),
+        'b41.104 runtime started',
+      );
+
+      // Seed verified same-group member_openid speakers (hexGameBot with reliable name, hexAlice with nickname===ID)
+      // plus one speaker with ONLY author.id (missing member_openid)
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_104_GAME',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_GAME'] },
+        timestamp: '2026-12-13T12:00:00+08:00',
+        content: '上线啦',
+        author: { member_openid: hexGameBot, username: '游戏助手', bot: true },
+      });
+      server.pushDispatch('GROUP_MESSAGE_CREATE', {
+        id: 'MSG_104_ID_ONLY',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_ID_ONLY'] },
+        timestamp: '2026-12-13T12:00:01+08:00',
+        content: '我只有id',
+        author: { id: 'ONLY_AUTHOR_ID_E2E', username: 'NoMemberOpenId' },
+      });
+      await waitForCondition(
+        () =>
+          sessionLogs.some(
+            (e) => e.kind === 'gate_decision' && e.data?.['messageId'] === 'MSG_104_ID_ONLY',
+          ),
+        'seed messages processed',
+      );
+
+      // 1) Ordinary reply where LLM echoed <@hex>, <qqbot-at-user>, malformed <@12345, bare 32-hex ->
+      //    sanitized cleanly, emits ONLY useful body text '喝口水吧'
+      llmMode = 'ordinary_echo_and_hex';
+      const finishedBefore1 = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_ECHO',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_ECHO'] },
+        timestamp: '2026-12-13T12:00:05+08:00',
+        content: '<@FAKE_BOT_OPENID> 说句话',
+        author: { member_openid: hexAlice, username: hexAlice }, // nickname === ID
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () =>
+          server.messagePosts.length >= 2 &&
+          sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBefore1,
+        'ordinary sanitized post',
+      );
+      expect(server.messagePosts[0]?.body).toEqual({
+        msg_type: 0,
+        content: 'A 喝口水',
+        msg_id: 'MSG_104_ECHO',
+        msg_seq: 1,
+      });
+      expect(server.messagePosts[1]?.body).toEqual({
+        msg_type: 0,
+        content: 'abc commit=1234567890abcdef1234567890abcdef12345678',
+        msg_id: 'MSG_104_ECHO',
+        msg_seq: 2,
+      });
+
+      // 2) Ordinary reply targeting trigger speaker (nickname === ID) prefers native message_reference and omits raw ID
+      llmMode = 'ordinary_native_reply';
+      const finishedBefore2 = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_NATIVE',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_NATIVE'] },
+        timestamp: '2026-12-13T12:00:06+08:00',
+        content: '<@FAKE_BOT_OPENID> 叫我一下',
+        author: { member_openid: hexAlice, username: hexAlice },
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () =>
+          server.messagePosts.length >= 3 &&
+          sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBefore2,
+        'ordinary native reply post',
+      );
+      expect(server.messagePosts[2]?.body).toEqual({
+        msg_type: 0,
+        content: '马上到',
+        msg_id: 'MSG_104_NATIVE',
+        msg_seq: 1,
+        message_reference: { message_id: 'IDX_104_NATIVE' },
+      });
+
+      // 3) Multi-segment turn: seg 0 is verified interaction (msg_type=2, markdown.content, no top-level content),
+      //    seg 1 is ordinary text (msg_type=0)
+      await clock.advanceBy(65_000);
+      llmMode = 'multi_interaction';
+      const finishedBefore3 = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_MULTI_OK',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_MULTI_OK'] },
+        timestamp: '2026-12-13T12:01:12+08:00',
+        content: '<@FAKE_BOT_OPENID> 去签到并说一句',
+        author: { member_openid: hexAlice, username: hexAlice },
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () =>
+          server.messagePosts.length >= 5 &&
+          sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBefore3,
+        'multi-segment interaction + text posted',
+      );
+      expect(server.messagePosts[3]?.body).toEqual({
+        msg_type: 2,
+        markdown: { content: `<qqbot-at-user id="${hexGameBot}" /> 签到` },
+        msg_id: 'MSG_104_MULTI_OK',
+        msg_seq: 1,
+      });
+      expect('content' in (server.messagePosts[3]?.body ?? {})).toBe(false);
+      expect(server.messagePosts[4]?.body).toEqual({
+        msg_type: 0,
+        content: '顺便看一眼',
+        msg_id: 'MSG_104_MULTI_OK',
+        msg_seq: 2,
+      });
+
+      // 4) Advance past default 1-min send.groupPerMinute window; then platform rejects Markdown (304036)
+      //    on multi-segment interaction -> fails explicitly, NEVER retries as plain text, NEVER sends seg 1,
+      //    and NEVER fakes Store persistence
+      await clock.advanceBy(65_000);
+      rejectMarkdownWith304036 = true;
+      const finishedBeforeDeny = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_MD_DENY',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_MD_DENY'] },
+        timestamp: '2026-12-13T12:02:18+08:00',
+        content: '<@FAKE_BOT_OPENID> 再去签到',
+        author: { member_openid: hexAlice, username: hexAlice },
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () => sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeDeny,
+        '304036 rejected turn finished',
+      );
+      expect(server.messagePosts).toHaveLength(6);
+      expect(server.messagePosts[5]?.body?.['msg_type']).toBe(2);
+      expect(
+        sessionLogs.some(
+          (e) =>
+            e.kind === 'turn_finished' &&
+            e.data?.['reason'] === 'send_rejected:capability_unsupported',
+        ),
+      ).toBe(true);
+
+      // 5) Interaction targeting speaker with author.id only (no member_openid) ->
+      //    strictly rejected before any outbound HTTP call
+      rejectMarkdownWith304036 = false;
+      llmMode = 'id_only_interaction';
+      const finishedBeforeIdOnly = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_ID_ONLY_TRY',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_ID_ONLY_TRY'] },
+        timestamp: '2026-12-13T12:02:25+08:00',
+        content: '<@FAKE_BOT_OPENID> 去找他签到',
+        author: { member_openid: hexAlice, username: hexAlice },
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () => sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeIdOnly,
+        'author.id-only interaction rejected',
+      );
+      expect(server.messagePosts).toHaveLength(6);
+
+      // 6) Known non-trigger bot targeted by explicit atUserId with omitted or false interaction ->
+      //    MUST reject cleanly (policy_rejected) before strip fallback, sending ZERO messages!
+      for (const badBotMode of ['omitted_interaction_bot', 'false_interaction_bot'] as const) {
+        llmMode = badBotMode;
+        const finishedBeforeBadBot = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+        server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+          id: `MSG_104_${badBotMode}`,
+          group_openid: 'FAKE_GROUP_104',
+          message_scene: { source: 'default', ext: [`msg_idx=IDX_104_${badBotMode}`] },
+          timestamp: '2026-12-13T12:02:30+08:00',
+          content: '<@FAKE_BOT_OPENID> 去让游戏助手签到',
+          author: { member_openid: hexAlice, username: hexAlice },
+          mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+        });
+        await waitForCondition(
+          () => sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeBadBot,
+          `${badBotMode} rejected`,
+        );
+        expect(server.messagePosts).toHaveLength(6);
+      }
+
+      // 7) Control: trigger sender IS hexGameBot itself -> normal reply without interaction=true succeeds cleanly
+      llmMode = 'trigger_bot_normal';
+      await clock.advanceBy(65_000);
+      const finishedBeforeTrigBot = sessionLogs.filter((e) => e.kind === 'turn_finished').length;
+      server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
+        id: 'MSG_104_TRIG_BOT',
+        group_openid: 'FAKE_GROUP_104',
+        message_scene: { source: 'default', ext: ['msg_idx=IDX_104_TRIG_BOT'] },
+        timestamp: '2026-12-13T12:03:35+08:00',
+        content: '<@FAKE_BOT_OPENID> 在吗',
+        author: { member_openid: hexGameBot, username: '游戏助手', bot: true },
+        mentions: [{ id: 'FAKE_BOT_OPENID', username: 'iR1s官方测试', is_you: true }],
+      });
+      await waitForCondition(
+        () =>
+          server.messagePosts.length >= 7 &&
+          sessionLogs.filter((e) => e.kind === 'turn_finished').length > finishedBeforeTrigBot,
+        'trigger bot normal reply posted',
+      );
+      expect(server.messagePosts[6]?.body).toEqual({
+        msg_type: 0,
+        content: '收到啦',
+        msg_id: 'MSG_104_TRIG_BOT',
+        msg_seq: 1,
+        message_reference: { message_id: 'IDX_104_TRIG_BOT' },
+      });
+
+      ctrl.abort();
+      expect(await runPromise).toBe(0);
+
+      // Verify Store never persisted any fake message from rejected turns
+      const dbStore = await SqliteStore.open({ path: path.join(dataDir, `${APP_SLUG}.db`) });
+      try {
+        const recent = await dbStore.recentMessages('FAKE_GROUP_104', 50, 'qqbot');
+        const selfMessages = recent.filter((m) => m.isSelf);
+        expect(selfMessages.map((m) => m.messageId)).toEqual([
+          'E2E_OUT_1',
+          'E2E_OUT_2',
+          'E2E_OUT_3',
+          'E2E_OUT_4',
+          'E2E_OUT_5',
+          'E2E_OUT_7',
+        ]);
+      } finally {
+        await dbStore.close();
+      }
+    } finally {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort();
+      }
+      await runPromise;
+    }
   });
 });

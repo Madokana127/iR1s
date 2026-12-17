@@ -12,6 +12,8 @@ import {
   DEFAULT_QQBOT_INBOUND_MAX_CONTENT_LENGTH,
   DEFAULT_QQBOT_INBOUND_MAX_FACE_EXT_JSON_BYTES,
   DEFAULT_QQBOT_INBOUND_MAX_MSG_ELEMENTS,
+  isValidQqbotGroupOpenId,
+  isValidQqbotMemberOpenId,
 } from './constants.js';
 import type { QqbotDispatchEvent } from './gateway-client.js';
 import type { QqbotMsgIdxMap } from './msg-idx-map.js';
@@ -114,6 +116,10 @@ export interface QqbotAttachmentRaw {
 
 export interface NormalizedQqbotGroupMessage {
   readonly message: ChatMessage;
+  /** Real `d.author.member_openid` from gateway event (never falls back to `author.id`). */
+  readonly verifiedMemberOpenId?: string;
+  readonly observedBotIds?: readonly string[];
+  readonly observedRawIds?: readonly string[];
   readonly authorRole?: string;
   readonly authorIsBot: boolean;
   readonly msgIdx?: string;
@@ -182,24 +188,39 @@ export function sanitizeAttachmentFilename(raw: unknown): string | undefined {
   return base.slice(0, 255);
 }
 
-export function parseQqbotTimestampMs(
+export interface ParsedQqbotTimestamp {
+  readonly timestampMs: number;
+  readonly isFallback: boolean;
+  readonly fallbackReason?: 'missing' | 'invalid' | 'drift';
+}
+
+export function parseQqbotTimestampDetailed(
   rawTimestamp: unknown,
   fallbackMs: number,
   options?: {
     readonly maxDriftMs?: number;
     readonly onWarn?: (warning: string) => void;
   },
-): number {
+): ParsedQqbotTimestamp {
   const maxDriftMs = Math.max(1_000, options?.maxDriftMs ?? DEFAULT_INBOUND_MAX_TIMESTAMP_DRIFT_MS);
+  if (rawTimestamp === undefined || rawTimestamp === null) {
+    return { timestampMs: fallbackMs, isFallback: true, fallbackReason: 'missing' };
+  }
+  if (typeof rawTimestamp === 'string' && rawTimestamp.trim().length === 0) {
+    return { timestampMs: fallbackMs, isFallback: true, fallbackReason: 'missing' };
+  }
+
   let candidateMs: number | undefined;
 
-  if (typeof rawTimestamp === 'number' && Number.isFinite(rawTimestamp)) {
-    if (rawTimestamp <= 0) {
-      options?.onWarn?.(`[qqbot] 警告: 入站事件时间戳无效 (${rawTimestamp})，已回退为接收时间`);
-      return fallbackMs;
+  if (typeof rawTimestamp === 'number') {
+    if (!Number.isFinite(rawTimestamp) || rawTimestamp <= 0) {
+      if (Number.isFinite(rawTimestamp)) {
+        options?.onWarn?.(`[qqbot] 警告: 入站事件时间戳无效 (${rawTimestamp})，已回退为接收时间`);
+      }
+      return { timestampMs: fallbackMs, isFallback: true, fallbackReason: 'invalid' };
     }
     candidateMs = rawTimestamp < 1e12 ? rawTimestamp * 1000 : rawTimestamp;
-  } else if (typeof rawTimestamp === 'string' && rawTimestamp.trim().length > 0) {
+  } else if (typeof rawTimestamp === 'string') {
     const trimmed = rawTimestamp.trim();
     if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
       const numeric = Number(trimmed);
@@ -208,22 +229,33 @@ export function parseQqbotTimestampMs(
       }
     } else {
       const parsed = Date.parse(trimmed);
-      if (Number.isFinite(parsed)) {
+      if (Number.isFinite(parsed) && parsed > 0) {
         candidateMs = parsed;
       }
     }
   }
 
-  if (candidateMs === undefined || !Number.isFinite(candidateMs)) {
-    return fallbackMs;
+  if (candidateMs === undefined || !Number.isFinite(candidateMs) || candidateMs <= 0) {
+    return { timestampMs: fallbackMs, isFallback: true, fallbackReason: 'invalid' };
   }
   if (Math.abs(candidateMs - fallbackMs) > maxDriftMs) {
     options?.onWarn?.(
       `[qqbot] 警告: 入站事件时间戳与本地接收时间偏差超过 ${Math.round(maxDriftMs / 1000)}s，已回退为接收时间`,
     );
-    return fallbackMs;
+    return { timestampMs: fallbackMs, isFallback: true, fallbackReason: 'drift' };
   }
-  return candidateMs;
+  return { timestampMs: candidateMs, isFallback: false };
+}
+
+export function parseQqbotTimestampMs(
+  rawTimestamp: unknown,
+  fallbackMs: number,
+  options?: {
+    readonly maxDriftMs?: number;
+    readonly onWarn?: (warning: string) => void;
+  },
+): number {
+  return parseQqbotTimestampDetailed(rawTimestamp, fallbackMs, options).timestampMs;
 }
 
 export function parseMessageSceneExt(messageScene: unknown): {
@@ -389,17 +421,76 @@ function parseFaceTagAttributes(tag: string): {
   };
 }
 
+function extractQuoteNodeText(
+  item: Record<string, unknown>,
+  maxTextLen: number,
+  label: string,
+  index: number,
+  warn: (msg: string) => void,
+): { text?: string; updatedItem: Record<string, unknown> } {
+  const applyText = (
+    field: 'content' | 'text',
+    rawStr: string,
+  ): { text?: string; updatedItem: Record<string, unknown> } => {
+    const trimmed = rawStr.trim();
+    if (trimmed.length === 0) {
+      return { updatedItem: item };
+    }
+    const bounded = trimmed.length > maxTextLen ? trimmed.slice(0, maxTextLen) : trimmed;
+    if (trimmed.length > maxTextLen) {
+      warn(
+        `[qqbot] 警告: ${label}[${index}].${field} 长度超限 (${trimmed.length} > ${maxTextLen})，已截断`,
+      );
+    }
+    return { text: bounded, updatedItem: { ...item, [field]: bounded } };
+  };
+
+  if (typeof item['content'] === 'string' && item['content'].trim().length > 0) {
+    return applyText('content', item['content']);
+  }
+  if (typeof item['text'] === 'string' && item['text'].trim().length > 0) {
+    return applyText('text', item['text']);
+  }
+  const nestedParallel = isPlainObject(item['parallel_message'])
+    ? item['parallel_message']
+    : undefined;
+  if (nestedParallel !== undefined && typeof nestedParallel['text'] === 'string') {
+    const trimmed = nestedParallel['text'].trim();
+    if (trimmed.length > 0) {
+      const bounded = trimmed.length > maxTextLen ? trimmed.slice(0, maxTextLen) : trimmed;
+      if (trimmed.length > maxTextLen) {
+        warn(
+          `[qqbot] 警告: ${label}[${index}].parallel_message.text 长度超限 (${trimmed.length} > ${maxTextLen})，已截断`,
+        );
+      }
+      return {
+        text: bounded,
+        updatedItem: {
+          ...item,
+          parallel_message: { ...nestedParallel, text: bounded },
+        },
+      };
+    }
+  }
+  return { updatedItem: item };
+}
+
 function boundQuoteNodes(
   rawNodes: unknown,
   limits: ResolvedInboundLimits,
   label: string,
   warn: (msg: string) => void,
-): { readonly nodes: Record<string, unknown>[]; readonly texts: string[] } {
+): {
+  readonly nodes: Record<string, unknown>[];
+  readonly texts: string[];
+  readonly extraMentions: QqbotMentionRaw[];
+} {
   if (!Array.isArray(rawNodes)) {
-    return { nodes: [], texts: [] };
+    return { nodes: [], texts: [], extraMentions: [] };
   }
   const nodes: Record<string, unknown>[] = [];
   const texts: string[] = [];
+  const extraMentions: QqbotMentionRaw[] = [];
   if (rawNodes.length > limits.maxMsgElements) {
     warn(`[qqbot] 警告: ${label} 数量超限 (${rawNodes.length} > ${limits.maxMsgElements})，已截断`);
   }
@@ -410,27 +501,40 @@ function boundQuoteNodes(
     if (!isPlainObject(item)) {
       continue;
     }
-    const rawC = item['content'];
-    if (typeof rawC === 'string') {
-      const trimmed = rawC.trim();
-      if (trimmed.length > 0) {
-        const bounded =
-          trimmed.length > limits.maxMsgElementTextLength
-            ? trimmed.slice(0, limits.maxMsgElementTextLength)
-            : trimmed;
-        if (trimmed.length > limits.maxMsgElementTextLength) {
-          warn(
-            `[qqbot] 警告: ${label}[${i}].content 长度超限 (${trimmed.length} > ${limits.maxMsgElementTextLength})，已截断`,
-          );
-        }
-        texts.push(bounded);
-        nodes.push({ ...item, content: bounded });
-        continue;
-      }
+    const extracted = extractQuoteNodeText(item, limits.maxMsgElementTextLength, label, i, warn);
+    if (extracted.text !== undefined) {
+      texts.push(extracted.text);
     }
-    nodes.push(item);
+    const nestedParallel = isPlainObject(item['parallel_message'])
+      ? item['parallel_message']
+      : undefined;
+    if (nestedParallel !== undefined) {
+      extraMentions.push(...parseMentionsList(nestedParallel['mentions']));
+    }
+    nodes.push(extracted.updatedItem);
   }
-  return { nodes, texts };
+  return { nodes, texts, extraMentions };
+}
+
+function formatExternalQuoteTextWithMentions(
+  rawText: string,
+  mentions: readonly QqbotMentionRaw[],
+  selfUserId: string,
+): string {
+  if (mentions.length === 0 || !rawText.includes('<@')) {
+    return rawText;
+  }
+  return rawText.replace(/<@([^\s<>]{1,128})>/g, (fullTag, rawId: string) => {
+    const match = mentions.find((m) => m.id === rawId || m.member_openid === rawId);
+    if (match === undefined) {
+      return fullTag;
+    }
+    if (match.is_you === true || (selfUserId.length > 0 && rawId === selfUserId)) {
+      return '@你';
+    }
+    const name = asNonEmptyString(match.member_nickname) ?? asNonEmptyString(match.username);
+    return name !== undefined ? `@${name}` : fullTag;
+  });
 }
 
 function buildBoundedExternalReplyRaw(
@@ -438,16 +542,40 @@ function buildBoundedExternalReplyRaw(
   refMsgIdx: string,
   limits: ResolvedInboundLimits,
   warn: (msg: string) => void,
+  mentions: readonly QqbotMentionRaw[] = [],
+  selfUserId = '',
 ): { readonly preview?: string; readonly raw: Record<string, unknown> } {
   const boundedMsgElements = boundQuoteNodes(d['msg_elements'], limits, 'msg_elements', warn);
   const parallel = isPlainObject(d['parallel_message']) ? d['parallel_message'] : undefined;
   const boundedParallelNodes =
     parallel !== undefined
       ? boundQuoteNodes(parallel['msg_nodes'], limits, 'parallel_message.msg_nodes', warn)
-      : { nodes: [], texts: [] };
+      : { nodes: [], texts: [], extraMentions: [] };
 
-  const previewTexts =
-    boundedMsgElements.texts.length > 0 ? boundedMsgElements.texts : boundedParallelNodes.texts;
+  const parallelTopText =
+    parallel !== undefined &&
+    typeof parallel['text'] === 'string' &&
+    parallel['text'].trim().length > 0
+      ? [parallel['text'].trim().slice(0, limits.maxMsgElementTextLength)]
+      : [];
+  const parallelTopMentions = parallel !== undefined ? parseMentionsList(parallel['mentions']) : [];
+
+  const combinedMentions: QqbotMentionRaw[] = [
+    ...mentions,
+    ...boundedMsgElements.extraMentions,
+    ...boundedParallelNodes.extraMentions,
+    ...parallelTopMentions,
+  ];
+
+  const rawPreviewTexts =
+    boundedMsgElements.texts.length > 0
+      ? boundedMsgElements.texts
+      : boundedParallelNodes.texts.length > 0
+        ? boundedParallelNodes.texts
+        : parallelTopText;
+  const previewTexts = rawPreviewTexts.map((text) =>
+    formatExternalQuoteTextWithMentions(text, combinedMentions, selfUserId),
+  );
   const preview =
     previewTexts.length > 0
       ? previewTexts.join(' ').slice(0, limits.maxQuotePreviewLength)
@@ -765,6 +893,7 @@ export function normalizeQqbotGroupMessageEvent(params: {
   readonly msgIdxMap: QqbotMsgIdxMap;
   readonly nowMs?: number;
   readonly limits?: QqbotInboundLimits;
+  readonly strictGroupOpenId?: boolean;
   readonly onWarn?: (warning: string) => void;
 }): NormalizedQqbotGroupMessage | null {
   const { event, selfUserId, msgIdxMap } = params;
@@ -785,7 +914,15 @@ export function normalizeQqbotGroupMessageEvent(params: {
 
   const d = event.d;
   const messageId = asNonEmptyString(d['id']);
-  const groupId = asNonEmptyString(d['group_openid']);
+  let groupId: string | undefined;
+  if (params.strictGroupOpenId === true) {
+    const rawGroupId = d['group_openid'];
+    if (isValidQqbotGroupOpenId(rawGroupId)) {
+      groupId = rawGroupId;
+    }
+  } else {
+    groupId = asNonEmptyString(d['group_openid']);
+  }
   if (messageId === undefined || groupId === undefined) {
     return null;
   }
@@ -797,6 +934,10 @@ export function normalizeQqbotGroupMessageEvent(params: {
   if (userId.length === 0) {
     return null;
   }
+  const verifiedMemberOpenId =
+    authorMemberOpenId !== undefined && isValidQqbotMemberOpenId(authorMemberOpenId)
+      ? authorMemberOpenId
+      : undefined;
 
   const rawUsername = asNonEmptyString(authorRaw['username']);
   const card = asNonEmptyString(authorRaw['member_nickname']);
@@ -818,7 +959,7 @@ export function normalizeQqbotGroupMessageEvent(params: {
   // Maintain bounded per-group msg_idx <-> messageId map (never storing auth_token)
   const scene = parseMessageSceneExt(d['message_scene']);
   if (scene.msgIdx !== undefined) {
-    msgIdxMap.set(groupId, scene.msgIdx, messageId, nowMs);
+    msgIdxMap.set(groupId, scene.msgIdx, messageId, nowMs, userId);
   }
 
   // Collect unknown top-level fields on `d`
@@ -863,7 +1004,14 @@ export function normalizeQqbotGroupMessageEvent(params: {
       };
       segments.push(replySeg);
     } else {
-      const boundedQuote = buildBoundedExternalReplyRaw(d, scene.refMsgIdx, limits, warn);
+      const boundedQuote = buildBoundedExternalReplyRaw(
+        d,
+        scene.refMsgIdx,
+        limits,
+        warn,
+        mentions,
+        selfUserId,
+      );
       const externalReplySeg: UnknownSegment = {
         type: 'unknown',
         originalType: 'external_reply',
@@ -1010,8 +1158,39 @@ export function normalizeQqbotGroupMessageEvent(params: {
     isHistoryBackfill: false,
   };
 
+  const observedBotIds = new Set<string>();
+  const observedRawIds = new Set<string>();
+  if (authorMemberOpenId !== undefined) {
+    observedRawIds.add(authorMemberOpenId);
+  }
+  if (authorId !== undefined) {
+    observedRawIds.add(authorId);
+  }
+  if (authorIsBot && userId !== selfUserId) {
+    observedBotIds.add(userId);
+  }
+  for (const mention of mentions) {
+    const mOpenId = asNonEmptyString(mention.member_openid);
+    const mId = asNonEmptyString(mention.id);
+    if (mOpenId !== undefined && mOpenId !== 'all') {
+      observedRawIds.add(mOpenId);
+    }
+    if (mId !== undefined && mId !== 'all') {
+      observedRawIds.add(mId);
+    }
+    if (mention.bot === true && mention.is_you !== true) {
+      const botUid = mOpenId ?? mId;
+      if (botUid !== undefined && botUid !== 'all' && botUid !== selfUserId) {
+        observedBotIds.add(botUid);
+      }
+    }
+  }
+
   return {
     message: chatMessage,
+    ...(verifiedMemberOpenId !== undefined ? { verifiedMemberOpenId } : {}),
+    ...(observedBotIds.size > 0 ? { observedBotIds: [...observedBotIds] } : {}),
+    ...(observedRawIds.size > 0 ? { observedRawIds: [...observedRawIds] } : {}),
     ...(authorRole !== undefined ? { authorRole } : {}),
     authorIsBot,
     ...(scene.msgIdx !== undefined ? { msgIdx: scene.msgIdx } : {}),

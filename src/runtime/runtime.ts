@@ -30,6 +30,8 @@ import {
 } from '../config/index.js';
 import type { AdapterEvent, PlatformAdapter, Unsubscribe } from '../core/adapter.js';
 import { AdminCommandHandler, parseAdminCommandFromMessage } from '../core/admin.js';
+import type { AdminCommandResult, ParsedAdminCommand } from '../core/admin.js';
+import { mergeBotAliases } from '../core/addressing.js';
 import { BudgetLedger } from '../core/budget.js';
 import {
   extractPlainText,
@@ -38,14 +40,32 @@ import {
   type Platform,
 } from '../core/events.js';
 import { SpeakGate, type GateRandomSource } from '../core/gate.js';
-import { loadPersona, type Persona } from '../core/persona.js';
+import { extractPersonaAliases, loadPersona, type Persona } from '../core/persona.js';
+import {
+  classifyPersonaRefreshError,
+  PERSONA_REFRESH_ERROR_CATEGORY_LABELS,
+  PersonaState,
+  type PersonaRefreshErrorCategory,
+  type PersonaRefreshResult,
+  type PersonaSnapshot,
+} from '../core/persona-state.js';
 import {
   createResponderFromConfig,
   type Responder,
   type ResponderTurnRecord,
 } from '../core/responder.js';
 import { DailySendLedger, SendScheduler } from '../core/send.js';
-import { GroupSessionManager, type SessionLogEntry } from '../core/session.js';
+import { createSemanticJudgeFromConfig } from '../core/semantic-judge.js';
+import {
+  GroupSessionManager,
+  type PreGateExitReason,
+  type SessionLogEntry,
+} from '../core/session.js';
+import {
+  ShadowComparisonObserver,
+  createDisabledShadowComparisonReport,
+  type ShadowComparisonReport,
+} from '../core/shadow-comparison.js';
 import { loadExtensionProviders, type BuiltinProviderFactories } from '../extensions/index.js';
 import {
   collectProviderSecrets,
@@ -85,6 +105,44 @@ const MAX_TRANSLATE_OUTPUT_TOKENS = 2_048;
 /** A single memory job never gets a bigger output budget than this. */
 const MEMORY_MAX_OUTPUT_TOKENS_CEILING = 1_024;
 
+interface ShadowObserverHolder {
+  observer: ShadowComparisonObserver | null;
+}
+
+function createShadowObserver(params: {
+  readonly config: AppConfig;
+  readonly getPersona: () => Persona;
+  readonly adapter: PlatformAdapter;
+  readonly isGroupAllowed: (groupId: string) => boolean;
+  readonly simBotNickname?: string;
+  readonly enabledOverride?: boolean;
+}): ShadowComparisonObserver {
+  const customSimName = params.simBotNickname?.trim();
+  return new ShadowComparisonObserver({
+    config: params.config.shadowComparison,
+    behavior: params.config.behavior,
+    selfUserId: () => params.adapter.selfUserId,
+    personaAliases: () => extractPersonaAliases(params.getPersona()),
+    extraAliases: () => {
+      const name = params.adapter.selfDisplayName?.trim();
+      if (name === undefined || name.length === 0) {
+        return [];
+      }
+      if (
+        params.adapter.platform === 'sim' &&
+        (customSimName === undefined || customSimName.length === 0) &&
+        name === params.getPersona().name
+      ) {
+        return [];
+      }
+      return [name];
+    },
+    personaInterests: () => params.getPersona().interests ?? [],
+    isGroupAllowed: (_platform, groupId) => params.isGroupAllowed(groupId),
+    ...(params.enabledOverride !== undefined ? { enabled: params.enabledOverride } : {}),
+  });
+}
+
 export interface MediaRuntimeTestOptions {
   /** @internal Test-only loopback media download allowance. */
   readonly allowLoopbackForTests?: boolean;
@@ -114,6 +172,7 @@ export interface CreateRuntimeOptions {
   readonly store?: Store;
   readonly llmClient?: LlmClient;
   readonly visionLlmClient?: LlmClient;
+  readonly gateLlmClient?: LlmClient;
   readonly persona?: Persona;
   readonly clock?: SimClock;
   readonly random?: GateRandomSource;
@@ -173,6 +232,39 @@ export interface CreateRuntimeOptions {
 
 const GATE_REASON_LABELS: Readonly<Record<string, string>> = {
   direct_mention: '被点名(@/引用)',
+  strong_continuation: '强对话延续',
+  semantic_judgment_needed: '触发语义参与判断',
+  semantic_respond_now: '语义判断建议立即参与',
+  semantic_silent: '语义判断保持沉默',
+  semantic_observe: '语义判断仅观察',
+  semantic_wait: '语义判断暂缓等待',
+  semantic_unreliable_evidence: '语义证据不足已拦截',
+  semantic_timeout: '语义判断超时降级',
+  semantic_budget_exhausted: '语义判断预算不足降级',
+  semantic_rate_limited: '语义判断频控降级',
+  semantic_context_too_large: '语义判断上下文超限降级',
+  semantic_invalid_json: '语义判断输出非JSON降级',
+  semantic_invalid_shape: '语义判断结构非法降级',
+  semantic_invalid_target_ref: '语义判断目标代号无效降级',
+  semantic_truncated: '语义判断输出截断降级',
+  semantic_content_filter: '语义判断内容策略拦截降级',
+  semantic_empty_output: '语义判断空输出降级',
+  semantic_llm_error: '语义判断模型异常降级',
+  semantic_cancelled: '语义判断已取消',
+  semantic_evidence_recalled: '语义判断证据已撤回',
+  semantic_judgment_unavailable: '语义判断未就绪',
+  semantic_wait_scheduled: '语义等待合并窗口',
+  semantic_wait_exhausted: '语义等待次数/截止已耗尽',
+  already_handled_opportunity: '同机会已处理跳过',
+  pre_send_still_valid: '发送前复判仍有效',
+  pre_send_already_answered: '发送前复判已解答撤销',
+  pre_send_topic_ended: '发送前复判话题结束撤销',
+  pre_send_observe: '发送前复判转为观察',
+  pre_send_needs_supplement: '发送前复判重规划补充',
+  pre_send_needs_correction: '发送前复判重规划纠错',
+  pre_send_correction_replan_exhausted: '纠错重规划次数已达上限',
+  pre_send_supplement_replan_exhausted: '补充重规划次数已达上限',
+  pre_send_unconfirmed: '发送前复判未能确认撤销',
   probability_hit: '概率命中',
   probability_miss: '概率未命中',
   debounce_non_mention: '闲聊防抖合并',
@@ -194,8 +286,24 @@ const GATE_REASON_LABELS: Readonly<Record<string, string>> = {
   budget_exhausted: '预算耗尽降级',
   daily_send_limit_reached: '达到全局每日发送上限',
   repetition_suppressed: '短时复读抑制',
+  intent_retention_dropped: '插话意图留存未命中',
   non_mention_disabled: '非点名已关闭',
   no_pending_window: '无待处理窗口',
+};
+
+const PRE_GATE_EXIT_REASON_LABELS: Readonly<Record<PreGateExitReason, string>> = {
+  group_not_allowed: '群未被许可',
+  session_stopped: '会话已停止',
+  session_unavailable: '会话不可用',
+  admin_command_handled: '已被管理指令处理',
+  duplicate_message: '重复写入跳过',
+  updated_existing: '已有消息修订更新',
+  recalled_before_gate: '门控前已撤回',
+  admin_muted: '管理员静音',
+  platform_muted: '平台禁言/不可发',
+  platform_removed: '群已移除/退群状态',
+  admin_muted_and_unsendable: '管理员静音且平台不可发',
+  hydration_failed: '群状态水合失败',
 };
 
 const LOG_LEVEL_RANK: Readonly<Record<LoggingConfig['level'], number>> = {
@@ -204,6 +312,110 @@ const LOG_LEVEL_RANK: Readonly<Record<LoggingConfig['level'], number>> = {
   warn: 2,
   error: 3,
 };
+
+type AdminCommandResultCode =
+  | 'handled'
+  | 'unauthorized'
+  | 'duplicate_message'
+  | 'invalid_args'
+  | 'not_advanced'
+  | 'session_unavailable'
+  | 'reset_failed';
+
+function classifyAdminCommandResult(
+  parsed: ParsedAdminCommand,
+  inserted: boolean,
+  result: AdminCommandResult,
+): AdminCommandResultCode {
+  if (result.authorized !== true) {
+    return 'unauthorized';
+  }
+  if (!inserted) {
+    return 'duplicate_message';
+  }
+  if (result.sessionUnavailable === true) {
+    return 'session_unavailable';
+  }
+  if (result.resetFailed === true) {
+    return 'reset_failed';
+  }
+  if ((parsed.kind === 'reload' || parsed.kind === 'persona') && parsed.invalidArgs === true) {
+    return 'invalid_args';
+  }
+  if (parsed.kind === 'activity' && parsed.invalidArg !== undefined) {
+    return 'invalid_args';
+  }
+  if (parsed.kind === 'new_session' && result.sessionResetAdvanced === false) {
+    return 'not_advanced';
+  }
+  return 'handled';
+}
+
+type PersonaRefreshFailureLogEntry = {
+  readonly level: 'warn';
+  readonly component: string;
+  readonly prettyLine: string;
+  readonly jsonMessage: string;
+  readonly data: Readonly<Record<string, unknown>>;
+};
+
+interface PersonaAutoRefreshLogger {
+  refresh(): Promise<PersonaRefreshResult>;
+  reset(): void;
+}
+
+function createPersonaAutoRefreshLogger(
+  source: { refresh(): Promise<PersonaRefreshResult> },
+  emit: (entry: PersonaRefreshFailureLogEntry) => void,
+): PersonaAutoRefreshLogger {
+  let lastErrorCategory: PersonaRefreshErrorCategory | null = null;
+  const logFailure = (error: unknown): void => {
+    const failure = createPersonaRefreshFailureLog(error);
+    if (lastErrorCategory === failure.category) {
+      return;
+    }
+    lastErrorCategory = failure.category;
+    emit(failure.entry);
+  };
+  return {
+    async refresh(): Promise<PersonaRefreshResult> {
+      try {
+        const result = await source.refresh();
+        if (result.error !== undefined) {
+          logFailure(result.error);
+        } else {
+          lastErrorCategory = null;
+        }
+        return result;
+      } catch (error: unknown) {
+        logFailure(error);
+        throw error;
+      }
+    },
+    reset(): void {
+      lastErrorCategory = null;
+    },
+  };
+}
+
+function createPersonaRefreshFailureLog(error: unknown): {
+  readonly category: PersonaRefreshErrorCategory;
+  readonly entry: PersonaRefreshFailureLogEntry;
+} {
+  const category = classifyPersonaRefreshError(error);
+  const label = PERSONA_REFRESH_ERROR_CATEGORY_LABELS[category];
+  const message = `人格刷新失败（类别：${label}）`;
+  return {
+    category,
+    entry: {
+      level: 'warn',
+      component: 'persona',
+      prettyLine: `[runtime][persona] ${message}`,
+      jsonMessage: message,
+      data: { event: 'persona_refresh_failed', category },
+    },
+  };
+}
 
 function scrubLogValue<T>(
   value: T,
@@ -452,6 +664,9 @@ export function formatVerboseSessionLog(
       const reason = typeof data['reason'] === 'string' ? data['reason'] : '';
       const prob = typeof data['probability'] === 'number' ? data['probability'] : undefined;
       const delayMs = typeof data['delayMs'] === 'number' ? data['delayMs'] : undefined;
+      const intent = typeof data['intent'] === 'string' ? data['intent'] : undefined;
+      const effectiveIntent =
+        typeof data['effectiveIntent'] === 'string' ? data['effectiveIntent'] : undefined;
       const inCooldown = data['inCooldown'] === true;
       const extras: string[] = [];
       if (inCooldown) {
@@ -460,11 +675,25 @@ export function formatVerboseSessionLog(
       if (prob !== undefined) {
         extras.push(`p=${prob.toFixed(3)}`);
       }
+      if (intent !== undefined) {
+        extras.push(
+          effectiveIntent !== undefined && effectiveIntent !== intent
+            ? `intent=${intent}->${effectiveIntent}`
+            : `intent=${intent}`,
+        );
+      }
       if (delayMs !== undefined) {
         extras.push(`延迟=${delayMs}ms`);
       }
       const extraText = extras.length > 0 ? ` (${extras.join(', ')})` : '';
       return `[verbose][gate][${gid}] ${action} | 原因=${formatGateReason(reason)}${extraText}`;
+    }
+    case 'pre_gate_exit': {
+      const rawReason = typeof data['reason'] === 'string' ? data['reason'] : 'unknown';
+      const label = Object.prototype.hasOwnProperty.call(PRE_GATE_EXIT_REASON_LABELS, rawReason)
+        ? PRE_GATE_EXIT_REASON_LABELS[rawReason as PreGateExitReason]
+        : '未知原因';
+      return `[verbose][pre_gate][${gid}] 门控前退出 | 原因=${label}`;
     }
     case 'tool_call': {
       const toolName = typeof data['toolName'] === 'string' ? data['toolName'] : 'unknown';
@@ -496,9 +725,11 @@ export function formatVerboseSessionLog(
         const plannedTexts = Array.isArray(data['plannedTexts'])
           ? data['plannedTexts'].filter((item): item is string => typeof item === 'string')
           : [];
+        const intent = typeof data['intent'] === 'string' ? data['intent'] : undefined;
+        const intentNote = intent !== undefined ? `, intent=${intent}` : '';
         const previewSuffix =
           plannedTexts.length > 0 ? ` | 想说=${JSON.stringify(plannedTexts)}` : '';
-        return `[verbose][responder][${gid}] 结局=准备发送 ${messageCount} 条 (tokens=${settledTokens ?? '?'}${retryNote})${previewSuffix}`;
+        return `[verbose][responder][${gid}] 结局=准备发送 ${messageCount} 条 (tokens=${settledTokens ?? '?'}${retryNote}${intentNote})${previewSuffix}`;
       }
       return `[verbose][responder][${gid}] 结局=${outcome}${retryNote}${diagnostic ? ` | ${diagnostic}` : ''}`;
     }
@@ -573,6 +804,24 @@ export function createShutdownGuardedMediaStore(inner: Store): {
         () => inner.getMessage(p),
         () => Promise.resolve(null),
       ),
+    ...(inner.recentMessagesInSession !== undefined
+      ? {
+          recentMessagesInSession: (params) =>
+            track(
+              () => inner.recentMessagesInSession!(params),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.getMessageInSession !== undefined
+      ? {
+          getMessageInSession: (params) =>
+            track(
+              () => inner.getMessageInSession!(params),
+              () => Promise.resolve(null),
+            ),
+        }
+      : {}),
     searchText: (q, o) =>
       track(
         () => inner.searchText(q, o),
@@ -714,6 +963,28 @@ export function createShutdownGuardedMediaStore(inner: Store): {
       : {}),
     ...(inner.upsertGroupState !== undefined
       ? { upsertGroupState: (s) => track(() => inner.upsertGroupState!(s), rejectClosing) }
+      : {}),
+    ...(inner.getGroupSessionGeneration !== undefined
+      ? {
+          getGroupSessionGeneration: (params) =>
+            track(
+              () => inner.getGroupSessionGeneration!(params),
+              () =>
+                Promise.resolve({
+                  platform: params.platform,
+                  groupId: params.groupId,
+                  generation: 0,
+                  lastResetMessageId: null,
+                  updatedAt: null,
+                }),
+            ),
+        }
+      : {}),
+    ...(inner.resetGroupSession !== undefined
+      ? {
+          resetGroupSession: (params) =>
+            track(() => inner.resetGroupSession!(params), rejectClosing),
+        }
       : {}),
     ...(inner.getDailySendCount !== undefined
       ? {
@@ -915,7 +1186,6 @@ async function resolveSearchApiKey(
 
 export class BotRuntime {
   public readonly config: AppConfig;
-  public readonly persona: Persona;
   public readonly adapter: PlatformAdapter;
   public readonly store: Store;
   public readonly llmClient: LlmClient;
@@ -948,10 +1218,18 @@ export class BotRuntime {
   private lastMonotonicMs: number;
   private readonly showInboundSequence: boolean;
   private readonly logWriter: (line: string) => void;
+  private readonly onSessionLog: CreateRuntimeOptions['onSessionLog'];
   private readonly onAdminReplySettled: CreateRuntimeOptions['onAdminReplySettled'];
   private readonly clock: SimClock;
-  private readonly allowedGroupsSet: ReadonlySet<string>;
+  private readonly isGroupAllowedFn: (groupId: string) => boolean;
+  private readonly isGroupKnownFn: (groupId: string) => boolean;
+  private readonly getActiveGroupsFn: () => readonly string[];
+  private readonly usesDynamicQqbotGroups: boolean;
   private readonly ignoredGroupsLogged = new Map<string, number>();
+  private readonly shadowHolder: ShadowObserverHolder;
+  private readonly simBotNickname: string | undefined;
+  private readonly personaState: PersonaState;
+  private readonly personaAutoRefresh: PersonaAutoRefreshLogger;
 
   private unsubscribeAdapter: Unsubscribe | null = null;
   private eventQueueTail: Promise<void> = Promise.resolve();
@@ -960,7 +1238,8 @@ export class BotRuntime {
 
   private constructor(params: {
     config: AppConfig;
-    persona: Persona;
+    personaState: PersonaState;
+    personaAutoRefresh: PersonaAutoRefreshLogger;
     adapter: PlatformAdapter;
     store: Store;
     ownsStore: boolean;
@@ -980,6 +1259,10 @@ export class BotRuntime {
     stickerLibrary: StickerLibraryService;
     toolRegistry: ToolRegistry;
     allowedGroups: readonly string[];
+    isGroupAllowedFn: (groupId: string) => boolean;
+    isGroupKnownFn: (groupId: string) => boolean;
+    getActiveGroupsFn: () => readonly string[];
+    usesDynamicQqbotGroups: boolean;
     implicitlyAllowedSimGroup: string | null;
     secrets: readonly string[];
     showContent: boolean;
@@ -990,11 +1273,15 @@ export class BotRuntime {
     createdMonotonicMs: number;
     showInboundSequence: boolean;
     logWriter: (line: string) => void;
+    onSessionLog?: CreateRuntimeOptions['onSessionLog'];
     onAdminReplySettled?: CreateRuntimeOptions['onAdminReplySettled'];
     clock: SimClock;
+    shadowHolder: ShadowObserverHolder;
+    simBotNickname?: string;
   }) {
     this.config = params.config;
-    this.persona = params.persona;
+    this.personaState = params.personaState;
+    this.personaAutoRefresh = params.personaAutoRefresh;
     this.adapter = params.adapter;
     this.store = params.store;
     this.ownsStore = params.ownsStore;
@@ -1015,7 +1302,10 @@ export class BotRuntime {
     this.stickerSelector = params.stickerLibrary.getSelector();
     this.toolRegistry = params.toolRegistry;
     this.allowedGroups = params.allowedGroups;
-    this.allowedGroupsSet = new Set(params.allowedGroups);
+    this.isGroupAllowedFn = params.isGroupAllowedFn;
+    this.isGroupKnownFn = params.isGroupKnownFn;
+    this.getActiveGroupsFn = params.getActiveGroupsFn;
+    this.usesDynamicQqbotGroups = params.usesDynamicQqbotGroups;
     this.implicitlyAllowedSimGroup = params.implicitlyAllowedSimGroup;
     this.secrets = params.secrets;
     this.showContent = params.showContent;
@@ -1027,8 +1317,27 @@ export class BotRuntime {
     this.lastMonotonicMs = params.createdMonotonicMs;
     this.showInboundSequence = params.showInboundSequence;
     this.logWriter = params.logWriter;
+    this.onSessionLog = params.onSessionLog;
     this.onAdminReplySettled = params.onAdminReplySettled;
     this.clock = params.clock;
+    this.shadowHolder = params.shadowHolder;
+    this.simBotNickname = params.simBotNickname;
+  }
+
+  get persona(): Persona {
+    return this.personaState.persona;
+  }
+
+  get personaVersion(): string {
+    return this.personaState.version;
+  }
+
+  get personaLoadedAt(): number {
+    return this.personaState.loadedAt;
+  }
+
+  getPersonaSnapshot(): PersonaSnapshot {
+    return this.personaState.snapshot;
   }
 
   static async create(options: CreateRuntimeOptions): Promise<BotRuntime> {
@@ -1038,7 +1347,22 @@ export class BotRuntime {
     }
 
     const clock = options.clock ?? new SystemClock();
-    const persona = options.persona ?? (await loadPersona({ config }));
+    const explicitPersona = options.persona;
+    const initialPersona = explicitPersona ?? (await loadPersona({ config }));
+    const personaRefreshObserver: { notify: ((changed: boolean) => void) | undefined } = {
+      notify: undefined,
+    };
+    const personaState = new PersonaState({
+      initialPersona,
+      filePath: explicitPersona !== undefined ? null : config.persona.file,
+      now: () => clock.now(),
+      onRefreshSuccess: (info) => {
+        personaRefreshObserver.notify?.(info.changed);
+      },
+    });
+    const customSimNameRaw = options.simBotNickname?.trim();
+    const customSimName =
+      customSimNameRaw !== undefined && customSimNameRaw.length > 0 ? customSimNameRaw : undefined;
     const envForSecrets = options.env ?? process.env;
     const qqbotEnvSecret =
       config.qqbot.secretEnv !== undefined ? envForSecrets[config.qqbot.secretEnv] : undefined;
@@ -1149,7 +1473,23 @@ export class BotRuntime {
       }
     };
 
+    personaRefreshObserver.notify = (changed: boolean): void => {
+      emitStructuredLog({
+        level: 'debug',
+        component: 'persona',
+        prettyLine: '[runtime][persona] 人格刷新成功',
+        jsonMessage: '人格刷新成功',
+        data: {
+          event: 'persona_refresh_succeeded',
+          versionChanged: changed ? 'changed' : 'unchanged',
+        },
+      });
+    };
+
     const ownsStore = options.store === undefined;
+    const personaAutoRefresh = createPersonaAutoRefreshLogger(personaState, (entry) => {
+      emitStructuredLog(entry);
+    });
     let dataDirLock: DataDirLockHandle | null = null;
     let store: Store | null = null;
     try {
@@ -1188,6 +1528,15 @@ export class BotRuntime {
         (options.llmClient !== undefined
           ? options.llmClient
           : createLlmClientForSlot(config, 'vision'));
+      const gateSlot = config.llm.slots.gate;
+      const gateLlmClient = config.behavior.semanticJudgment.enabled
+        ? (options.gateLlmClient ??
+          (options.llmClient !== undefined
+            ? options.llmClient
+            : gateSlot !== undefined
+              ? createLlmClientForSlot(config, 'gate')
+              : llmClient))
+        : undefined;
       const stickersDir = path.join(config.store.dataDir, 'stickers');
       const stickerSendEnabled = config.stickers.enabled && config.stickers.send.enabled;
       const qqbotAllowedMediaRoots = stickerSendEnabled
@@ -1211,6 +1560,7 @@ export class BotRuntime {
               intents: config.qqbot.intents,
               sandbox: config.qqbot.sandbox,
               allowSend: config.qqbot.allowSend,
+              allowAllGroups: config.qqbot.allowAllGroups,
               allowedGroups: config.groups.allowlist,
               readAllMessages: config.qqbot.readAllMessages,
               sendMode: config.qqbot.sendMode,
@@ -1229,6 +1579,7 @@ export class BotRuntime {
               proactivePerGroupDaily: config.qqbot.proactivePerGroupDaily,
               dayResetOffsetMinutes: config.budget.dayResetOffsetMinutes,
               stopTimeoutMs: config.behavior.stopTimeoutMs,
+              knownBotIds: config.behavior.knownBotIds,
               showContent,
               ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
               ...(options.env !== undefined ? { env: options.env } : {}),
@@ -1275,17 +1626,19 @@ export class BotRuntime {
                 : {}),
             })
           : (() => {
-              const customSimName = options.simBotNickname?.trim();
-              const simDisplayName =
-                customSimName !== undefined && customSimName.length > 0
-                  ? customSimName
-                  : persona.name;
+              const resolveSimDisplayName = (): string =>
+                customSimName !== undefined ? customSimName : personaState.persona.name;
+              const resolveSimExtraBotMentions = (): readonly string[] =>
+                mergeBotAliases({
+                  manualAliases: config.behavior.aliases,
+                  personaAliases: extractPersonaAliases(personaState.persona),
+                  ...(customSimName !== undefined ? { selfDisplayName: customSimName } : {}),
+                });
               return new SimAdapter({
                 groupId: simGroupId,
-                botNickname: simDisplayName,
-                extraBotMentions: [
-                  ...new Set([persona.name, simDisplayName, ...config.behavior.aliases]),
-                ],
+                botNickname: resolveSimDisplayName,
+                extraBotMentions: resolveSimExtraBotMentions,
+                refreshBotIdentity: () => personaAutoRefresh.refresh(),
                 showMessageIndex: options.showInboundSequence ?? false,
                 clock,
                 enableStdin: options.simEnableStdin ?? options.simScriptPath === undefined,
@@ -1320,6 +1673,20 @@ export class BotRuntime {
         implicitlyAllowedSimGroup = simGroupId;
       }
       const allowedGroupsSet = new Set(allowedGroups);
+      const useDynamicQqbotGroups =
+        adapter.platform === 'qqbot' &&
+        config.qqbot.allowAllGroups &&
+        adapter instanceof QqbotAdapter &&
+        adapter.isAllowAllGroupsEnabled();
+      const isGroupAllowed = useDynamicQqbotGroups
+        ? (groupId: string) => adapter.isGroupAllowed(groupId)
+        : (groupId: string) => allowedGroupsSet.has(groupId);
+      const isGroupKnown = useDynamicQqbotGroups
+        ? (groupId: string) => adapter.isGroupKnown(groupId)
+        : (groupId: string) => allowedGroupsSet.has(groupId);
+      const getActiveGroups = useDynamicQqbotGroups
+        ? () => adapter.getAllowedGroups()
+        : () => allowedGroups;
 
       const onBudgetWarning = (warning: {
         readonly kind: string;
@@ -1386,14 +1753,51 @@ export class BotRuntime {
         });
       }
 
+      const shadowHolder: ShadowObserverHolder = {
+        observer: config.shadowComparison.enabled
+          ? createShadowObserver({
+              config,
+              getPersona: () => personaState.persona,
+              adapter,
+              isGroupAllowed,
+              simBotNickname: customSimName,
+            })
+          : null,
+      };
       const speakGate = new SpeakGate({
         selfUserId: () => adapter.selfUserId,
         behavior: config.behavior,
+        personaAliases: () => extractPersonaAliases(personaState.persona),
+        personaInterests: () => personaState.persona.interests ?? [],
+        extraAliases: () => {
+          const name = adapter.selfDisplayName?.trim();
+          if (name === undefined || name.length === 0) {
+            return [];
+          }
+          if (
+            adapter.platform === 'sim' &&
+            customSimName === undefined &&
+            name === personaState.persona.name
+          ) {
+            return [];
+          }
+          return [name];
+        },
         allowedGroups,
+        isGroupAllowed,
         store,
         clock,
         ...(options.random !== undefined ? { random: options.random } : {}),
       });
+      const semanticJudge =
+        gateLlmClient !== undefined
+          ? createSemanticJudgeFromConfig({
+              config,
+              llmClient: gateLlmClient,
+              budgetLedger,
+              clock,
+            })
+          : undefined;
 
       const toolAuditLogger =
         options.toolRegistry === undefined
@@ -1442,7 +1846,7 @@ export class BotRuntime {
         llmClient,
         budgetLedger,
         clock,
-        persona,
+        persona: () => personaState.persona,
         secrets,
         toolRegistry,
         ...(config.memory.enabled
@@ -1451,6 +1855,19 @@ export class BotRuntime {
                 memoryServiceRef?.getInjection(request) ?? Promise.resolve(undefined),
             }
           : {}),
+        onContextIsolation: (counts) => {
+          emitStructuredLog({
+            level: 'debug',
+            component: 'context',
+            prettyLine: '[runtime][context] 回复上下文隔离统计',
+            jsonMessage: '回复上下文隔离统计',
+            data: {
+              event: 'reply_context_isolation',
+              excludedStaleGenerationMessages: counts.excludedStaleGenerationMessages,
+              excludedStalePersonaMessages: counts.excludedStalePersonaMessages,
+            },
+          });
+        },
         ...(scrubbedResponderLog !== undefined
           ? {
               onLog: (entry: ResponderTurnRecord) => {
@@ -1684,7 +2101,7 @@ export class BotRuntime {
               memorySlot?.maxOutputTokens ?? config.llm.slots.chat.maxOutputTokens,
               MEMORY_MAX_OUTPUT_TOKENS_CEILING,
             );
-            const memoryGroups: MemoryGroupRef[] = allowedGroups.map((groupId) => ({
+            const memoryGroups: MemoryGroupRef[] = getActiveGroups().map((groupId) => ({
               platform: adapter.platform,
               groupId,
             }));
@@ -1695,8 +2112,18 @@ export class BotRuntime {
               budgetLedger,
               clock,
               groups: memoryGroups,
+              ...(useDynamicQqbotGroups
+                ? {
+                    getGroups: () =>
+                      getActiveGroups().map((groupId) => ({
+                        platform: adapter.platform,
+                        groupId,
+                      })),
+                  }
+                : {}),
               maxOutputTokens: memoryMaxOutputTokens,
               secrets,
+              knownBotIds: config.behavior.knownBotIds,
               onLog: (entry) => {
                 const safeGroupId =
                   entry.groupId !== undefined
@@ -1715,6 +2142,7 @@ export class BotRuntime {
                       : `[memory] ${entry.message}`,
                   jsonMessage: entry.message,
                   ...(safeGroupId !== undefined ? { groupId: safeGroupId } : {}),
+                  data: { event: entry.event },
                 });
               },
             });
@@ -1729,6 +2157,7 @@ export class BotRuntime {
         mediaCache,
         visionService,
         allowedGroups,
+        isGroupAllowed,
         knownBotIds: config.behavior.knownBotIds,
         selfUserId: () => adapter.selfUserId,
         clock,
@@ -1740,16 +2169,22 @@ export class BotRuntime {
       const scrubbedSessionLog = options.onSessionLog;
       const sessionManager = new GroupSessionManager({
         adapter,
-        botNickname: persona.name,
+        botNickname: () => personaState.persona.name,
+        personaAliases: () => extractPersonaAliases(personaState.persona),
+        persona: () => personaState.persona,
+        refreshPersona: () => personaState.refresh(),
         store,
         speakGate,
         responder,
         sendScheduler,
         budgetLedger,
         dailySendLedger,
+        ...(semanticJudge !== undefined ? { semanticJudge } : {}),
         behavior: config.behavior,
         humanize: config.humanize,
         allowedGroups,
+        isGroupAllowed,
+        isGroupKnown,
         clock,
         ...(options.random !== undefined ? { random: options.random } : {}),
         resolveMediaDescriptionsForTurn: ({ platform, groupId, messages, signal }) =>
@@ -1763,7 +2198,24 @@ export class BotRuntime {
         stickersConfig: config.stickers,
         isReadOnlyDryRun: adapter.platform === 'qqbot' && !config.qqbot.allowSend,
         degradeFixedReplyEnabled: config.budget.degradeAction === 'fixed_reply',
+        onGroupStateHydrationRetry: ({ recovered }) => {
+          emitStructuredLog({
+            level: 'debug',
+            component: 'session',
+            prettyLine: '[runtime][session] 群状态水合重试',
+            jsonMessage: '群状态水合重试',
+            data: {
+              event: 'group_state_hydration_retry',
+              result: recovered ? 'recovered' : 'failed',
+            },
+          });
+        },
         onLog: (entry) => {
+          try {
+            shadowHolder.observer?.observeMainLog(entry);
+          } catch {
+            // Shadow observation must never affect the main strategy or logging path.
+          }
           const safeEntry = scrubLogValue(entry, secrets);
           const logEntry = redactSessionEntryForLog(safeEntry, showContent);
           scrubbedSessionLog?.(logEntry);
@@ -1811,9 +2263,20 @@ export class BotRuntime {
         budgetLedger,
         getSession: (groupId) => sessionManager.getOrCreateSession(groupId),
         selfUserId: () => adapter.selfUserId,
-        isGroupAllowed: (groupId) => allowedGroupsSet.has(groupId),
+        isGroupAllowed,
         knownBotIds: config.behavior.knownBotIds,
+        personaState,
+        onPersonaRefreshError: (error) => {
+          emitStructuredLog(createPersonaRefreshFailureLog(error).entry);
+        },
         clock,
+        onSessionReset: (platform, groupId) => {
+          try {
+            shadowHolder.observer?.resetGroup(platform, groupId);
+          } catch {
+            void 0;
+          }
+        },
         ...(memoryService !== undefined
           ? {
               memory: {
@@ -1831,7 +2294,8 @@ export class BotRuntime {
 
       return new BotRuntime({
         config,
-        persona,
+        personaState,
+        personaAutoRefresh,
         adapter,
         store,
         ownsStore,
@@ -1851,6 +2315,10 @@ export class BotRuntime {
         stickerLibrary,
         toolRegistry,
         allowedGroups,
+        isGroupAllowedFn: isGroupAllowed,
+        isGroupKnownFn: isGroupKnown,
+        getActiveGroupsFn: getActiveGroups,
+        usesDynamicQqbotGroups: useDynamicQqbotGroups,
         implicitlyAllowedSimGroup,
         secrets,
         showContent,
@@ -1861,10 +2329,13 @@ export class BotRuntime {
         createdMonotonicMs,
         showInboundSequence: options.showInboundSequence ?? false,
         logWriter: safeLog,
+        ...(scrubbedSessionLog !== undefined ? { onSessionLog: scrubbedSessionLog } : {}),
         ...(options.onAdminReplySettled !== undefined
           ? { onAdminReplySettled: options.onAdminReplySettled }
           : {}),
         clock,
+        shadowHolder,
+        simBotNickname: customSimName,
       });
     } catch (error) {
       if (ownsStore && store !== null) {
@@ -1891,7 +2362,9 @@ export class BotRuntime {
     await this.stickerLibrary.start();
     await this.mediaCache.start();
     this.unsubscribeAdapter = this.adapter.onEvent((event) => {
-      this.enqueueEvent(event);
+      const personaFresh =
+        this.adapter instanceof SimAdapter ? this.adapter.consumeBotIdentityRefresh() : false;
+      this.enqueueEvent(event, { personaFresh });
     });
     await this.adapter.start();
   }
@@ -1993,6 +2466,12 @@ export class BotRuntime {
       let timedOut = false;
 
       const drainWork = (async () => {
+        try {
+          this.shadowHolder.observer?.stop(this.clock.now());
+          this.emitShadowSummaryLog();
+        } catch {
+          // Shadow shutdown is strictly best-effort and must not block runtime stop.
+        }
         const visionStopPromise = this.visionService.stop();
         // Start the memory stop together with the others, but await it last so an in-flight
         // job has settled its budget before the store is closed.
@@ -2055,7 +2534,7 @@ export class BotRuntime {
     return this.stoppingPromise;
   }
 
-  private enqueueEvent(event: AdapterEvent): void {
+  private enqueueEvent(event: AdapterEvent, options?: { readonly personaFresh?: boolean }): void {
     if (this.stoppingPromise !== null) {
       return;
     }
@@ -2064,7 +2543,7 @@ export class BotRuntime {
         return;
       }
       try {
-        await this.dispatchEvent(event);
+        await this.dispatchEvent(event, options);
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : String(error);
         const safeMsg = redactErrorTextForLog(msg, this.showContent);
@@ -2078,10 +2557,97 @@ export class BotRuntime {
     });
   }
 
-  private async dispatchEvent(event: AdapterEvent): Promise<void> {
+  getAllowedGroups(): readonly string[] {
+    return this.getActiveGroupsFn();
+  }
+
+  isGroupAllowed(groupId: string): boolean {
+    return this.isGroupAllowedFn(groupId);
+  }
+
+  isShadowComparisonEnabled(): boolean {
+    return this.shadowHolder.observer?.isActive() ?? false;
+  }
+
+  enableShadowComparison(): void {
+    if (this.stoppingPromise !== null) {
+      return;
+    }
+    if (this.shadowHolder.observer?.isActive() === true) {
+      return;
+    }
+    this.shadowHolder.observer = createShadowObserver({
+      config: this.config,
+      getPersona: () => this.personaState.persona,
+      adapter: this.adapter,
+      isGroupAllowed: this.isGroupAllowedFn,
+      simBotNickname: this.simBotNickname,
+      enabledOverride: true,
+    });
+  }
+
+  disableShadowComparison(): void {
+    const observer = this.shadowHolder.observer;
+    if (observer === null) {
+      return;
+    }
+    try {
+      observer.disable();
+      this.emitShadowSummaryLog();
+    } catch {
+      // One-click rollback must remain non-throwing for the main runtime.
+    }
+  }
+
+  setShadowComparisonEnabled(enabled: boolean): void {
+    if (enabled) {
+      this.enableShadowComparison();
+    } else {
+      this.disableShadowComparison();
+    }
+  }
+
+  getShadowComparisonReport(): ShadowComparisonReport {
+    const observer = this.shadowHolder.observer;
+    if (observer === null) {
+      return createDisabledShadowComparisonReport(this.config.shadowComparison);
+    }
+    return observer.getReport();
+  }
+
+  private async refreshPersonaBeforeMessage(): Promise<void> {
+    try {
+      await this.personaAutoRefresh.refresh();
+    } catch {
+      // Refresh failures are already classified and logged; keep event handling unchanged.
+    }
+  }
+
+  private async dispatchEvent(
+    event: AdapterEvent,
+    options?: { readonly personaFresh?: boolean },
+  ): Promise<void> {
     const groupId = event.type === 'message.created' ? event.message.groupId : event.groupId;
     const platform = event.type === 'message.created' ? event.message.platform : event.platform;
-    if (!this.allowedGroupsSet.has(groupId)) {
+    if (platform !== this.adapter.platform) {
+      return;
+    }
+    const groupAllowed = this.isGroupAllowedFn(groupId);
+    const isKnownRemoval =
+      !groupAllowed &&
+      event.type === 'group.sendabilityChanged' &&
+      event.status === 'removed' &&
+      (this.sessionManager.getSession(groupId) !== undefined || this.isGroupKnownFn(groupId));
+    if (!groupAllowed && !isKnownRemoval) {
+      if (
+        event.type === 'message.created' &&
+        event.message.isHistoryBackfill !== true &&
+        !event.message.isSelf &&
+        (this.adapter.selfUserId.length === 0 ||
+          event.message.sender.userId !== this.adapter.selfUserId)
+      ) {
+        this.emitPreGateExit(groupId, 'group_not_allowed', { emitLogWriter: false });
+      }
       const nowMs = this.clock.now();
       const lastLoggedAt = this.ignoredGroupsLogged.get(groupId);
       if (
@@ -2100,11 +2666,14 @@ export class BotRuntime {
         }
         this.ignoredGroupsLogged.set(groupId, nowMs);
         const loggedGroupId = redactGroupIdForLog(platform, groupId, this.showContent);
+        const ignoreMsg = this.usesDynamicQqbotGroups
+          ? `群 ${loggedGroupId} 未被网关接纳或已移除，已忽略`
+          : `群 ${loggedGroupId} 不在白名单，已忽略`;
         this.emitLog({
           level: 'warn',
           component: 'allowlist',
-          prettyLine: `[runtime][allowlist][${loggedGroupId}] 群 ${loggedGroupId} 不在白名单，已忽略`,
-          jsonMessage: `群 ${loggedGroupId} 不在白名单，已忽略`,
+          prettyLine: `[runtime][allowlist][${loggedGroupId}] ${ignoreMsg}`,
+          jsonMessage: ignoreMsg,
           groupId: loggedGroupId,
         });
       }
@@ -2207,8 +2776,46 @@ export class BotRuntime {
           return;
         }
 
-        const adminRes = await this.adminHandler.tryHandle(msg, { inserted });
+        const adminRes = await this.adminHandler.tryHandle(msg, { inserted, parsed: parsedCmd });
         if (adminRes.handled) {
+          this.emitLog({
+            level: 'debug',
+            component: 'admin',
+            prettyLine: '[runtime][admin] 管理指令处理结果',
+            jsonMessage: '管理指令处理结果',
+            data: {
+              event: 'admin_command_result',
+              command: parsedCmd.kind,
+              result: classifyAdminCommandResult(parsedCmd, inserted, adminRes),
+            },
+          });
+          if (
+            parsedCmd.kind === 'new_session' &&
+            inserted &&
+            adminRes.authorized === true &&
+            (adminRes.resetFailed === true || adminRes.sessionResetAdvanced !== undefined)
+          ) {
+            const failed = adminRes.resetFailed === true;
+            const advanced = !failed && adminRes.sessionResetAdvanced === true;
+            this.emitLog({
+              level: 'debug',
+              component: 'session',
+              prettyLine: '[runtime][session] 短期会话重置',
+              jsonMessage: '短期会话重置',
+              data: {
+                event: 'session_reset',
+                result: failed ? 'failed' : advanced ? 'success' : 'not_advanced',
+                generationAdvanced: advanced ? 'yes' : 'no',
+              },
+            });
+          }
+          // Compatibility exception: only an authorized duplicate /new keeps the pre-existing
+          // duplicate_message pre-gate exit reason instead of admin_command_handled.
+          if (parsedCmd.kind === 'new_session' && !inserted && adminRes.authorized === true) {
+            this.emitPreGateExit(msg.groupId, 'duplicate_message');
+            return;
+          }
+          this.emitPreGateExit(msg.groupId, 'admin_command_handled');
           if (adminRes.authorized !== true) {
             const loggedUserId =
               msg.platform !== 'sim' && !this.showContent
@@ -2225,6 +2832,12 @@ export class BotRuntime {
             return;
           }
 
+          if (parsedCmd.kind === 'reload') {
+            // Only an authorized admin reaches here. Clear auto-refresh failure dedup so a later
+            // same-category auto-refresh failure is recorded again after an admin reload.
+            this.personaAutoRefresh.reset();
+          }
+
           if (adminRes.sessionUnavailable === true) {
             this.emitLog({
               level: 'warn',
@@ -2236,22 +2849,244 @@ export class BotRuntime {
             });
           }
 
-          if (adminRes.replyText !== undefined) {
-            await this.deliverAdminReply(msg, adminRes.replyText);
+          if (adminRes.resetFailed === true) {
+            this.emitLog({
+              level: 'error',
+              component: 'admin',
+              prettyLine: `[runtime][admin][${loggedGroupId}] 重置短期会话失败`,
+              jsonMessage: '重置短期会话失败',
+              groupId: loggedGroupId,
+              data: { command: parsedCmd.kind, reason: 'session_reset_failed' },
+            });
           }
+
+          if (adminRes.replyText !== undefined) {
+            const activeSession = this.sessionManager.getSession(msg.groupId);
+            let platformSendable = true;
+            let adminMuted = false;
+            if (activeSession !== undefined) {
+              await activeSession.waitForHydration();
+              if (activeSession.isGroupStateHydrationFailed()) {
+                await activeSession.retryGroupStateHydrationIfDue();
+              }
+              if (activeSession.isGroupStateHydrationFailed()) {
+                // Persisted group state could not be read: keep the same conservative policy
+                // as the no-session fallback below and skip the reply entirely.
+                platformSendable = false;
+                adminMuted = false;
+              } else {
+                const activityStatus = activeSession.getActivityStatus();
+                platformSendable = activityStatus.platformSendable;
+                adminMuted = activityStatus.adminMuted;
+              }
+            } else if (this.store.getGroupState !== undefined) {
+              try {
+                const persistedState = await this.store.getGroupState({
+                  platform: this.adapter.platform,
+                  groupId: msg.groupId,
+                });
+                if (persistedState !== null) {
+                  platformSendable = persistedState.sendabilityStatus === 'sendable';
+                  adminMuted = persistedState.adminMuted;
+                }
+              } catch {
+                platformSendable = false;
+                this.emitLog({
+                  level: 'debug',
+                  component: 'admin',
+                  prettyLine: `[verbose][admin][${loggedGroupId}] 读取持久化群状态失败，按不可发送处理`,
+                  jsonMessage: '读取持久化群状态失败，按不可发送处理',
+                  groupId: loggedGroupId,
+                  data: { command: parsedCmd.kind, reason: 'group_state_read_failed' },
+                });
+              }
+            }
+            const canDeliverReply =
+              platformSendable && (!adminMuted || adminRes.replyAllowedWhenAdminMuted === true);
+            if (!canDeliverReply) {
+              const skipReason = platformSendable ? 'admin_muted' : 'platform_unsendable';
+              this.emitLog({
+                level: 'debug',
+                component: 'admin',
+                prettyLine: `[verbose][admin][${loggedGroupId}] 群当前不可发送，跳过管理员回复`,
+                jsonMessage: '群当前不可发送，跳过管理员回复',
+                groupId: loggedGroupId,
+                data: { command: parsedCmd.kind, status: 'skipped', reason: skipReason },
+              });
+              this.emitLog({
+                level: 'debug',
+                component: 'admin',
+                prettyLine: '[runtime][admin] 管理员回复跳过',
+                jsonMessage: '管理员回复跳过',
+                data: {
+                  event: 'admin_reply_skipped',
+                  command: parsedCmd.kind,
+                  reason: skipReason,
+                },
+              });
+              this.onAdminReplySettled?.({
+                platform: this.adapter.platform,
+                groupId: loggedGroupId,
+                status: 'skipped',
+                persisted: false,
+              });
+              return;
+            }
+            await this.deliverAdminReply(
+              msg,
+              adminRes.replyText,
+              adminRes.replySessionGeneration !== undefined
+                ? { sessionGeneration: adminRes.replySessionGeneration }
+                : undefined,
+            );
+          }
+          return;
+        }
+        if (parsedCmd.kind === 'new_session' && !inserted) {
+          this.emitPreGateExit(msg.groupId, 'duplicate_message');
           return;
         }
       }
     }
 
-    await this.sessionManager.handleEvent(event);
+    let messagePersonaFresh = false;
+    if (event.type === 'message.created') {
+      if (options?.personaFresh !== true) {
+        await this.refreshPersonaBeforeMessage();
+      }
+      messagePersonaFresh = true;
+    }
+
+    try {
+      this.shadowHolder.observer?.observeEvent(event);
+    } catch {
+      // Shadow observation must never block or alter main event handling.
+    }
+    await this.sessionManager.handleEvent(event, { personaFresh: messagePersonaFresh });
+    if (
+      event.type === 'group.sendabilityChanged' &&
+      this.adapter instanceof QqbotAdapter &&
+      ((event.status === 'sendable' && event.reason === 'group_add_robot') ||
+        event.status === 'removed')
+    ) {
+      const session = this.sessionManager.getSession(groupId);
+      if (session !== undefined) {
+        const snapshot = session.getSnapshot();
+        if (
+          (event.status === 'sendable' && snapshot.sendabilityStatus !== 'sendable') ||
+          (event.status === 'removed' && snapshot.sendabilityStatus === 'muted')
+        ) {
+          this.adapter.syncPersistedSendability(
+            groupId,
+            snapshot.sendabilityStatus,
+            session.getLastSendabilityTimestamp(),
+          );
+        }
+      } else if (this.store.getGroupState !== undefined) {
+        try {
+          const persisted = await this.store.getGroupState({
+            platform,
+            groupId,
+          });
+          if (
+            persisted !== null &&
+            ((event.status === 'sendable' && persisted.sendabilityStatus !== 'sendable') ||
+              (event.status === 'removed' && persisted.sendabilityStatus === 'muted'))
+          ) {
+            const persistedTs =
+              persisted.lastSendabilityTimestamp ??
+              (Number.isFinite(persisted.updatedAt) && persisted.updatedAt > 0
+                ? persisted.updatedAt
+                : null);
+            this.adapter.syncPersistedSendability(
+              groupId,
+              persisted.sendabilityStatus,
+              persistedTs,
+            );
+          }
+        } catch {
+          void 0;
+        }
+      }
+    }
   }
 
-  private async deliverAdminReply(triggerMsg: ChatMessage, replyText: string): Promise<void> {
+  private emitPreGateExit(
+    groupId: string,
+    reason: PreGateExitReason,
+    options: { readonly emitLogWriter?: boolean } = {},
+  ): void {
+    const entry: SessionLogEntry = {
+      timestamp: this.clock.now(),
+      platform: this.adapter.platform,
+      groupId,
+      kind: 'pre_gate_exit',
+      state: this.sessionManager.getSession(groupId)?.getState() ?? 'idle',
+      detail: `pre_gate_exit (${reason})`,
+      data: { reason },
+    };
+    const safeEntry = scrubLogValue(entry, this.secrets);
+    const logEntry = redactSessionEntryForLog(safeEntry, this.showContent);
+    try {
+      this.onSessionLog?.(logEntry);
+    } catch {
+      void 0;
+    }
+    if (options.emitLogWriter === false) {
+      return;
+    }
+    const entryLevel = getSessionLogLevel(safeEntry.kind);
+    if (!this.shouldEmitLog(entryLevel)) {
+      return;
+    }
+    const loggedGroupId = redactGroupIdForLog(
+      logEntry.platform,
+      logEntry.groupId,
+      this.showContent,
+    );
+    const line = formatVerboseSessionLog(logEntry, this.showContent);
+    if (line !== null) {
+      this.emitLog({
+        level: entryLevel,
+        component: logEntry.kind,
+        prettyLine: line,
+        jsonMessage: logEntry.detail,
+        groupId: loggedGroupId,
+        timestampMs: logEntry.timestamp,
+        ...(logEntry.data !== undefined ? { data: logEntry.data } : {}),
+      });
+    }
+  }
+
+  private emitShadowSummaryLog(): void {
+    const observer = this.shadowHolder.observer;
+    if (observer === null) {
+      return;
+    }
+    try {
+      const report = observer.getReport();
+      const json = JSON.stringify(report);
+      this.emitLog({
+        level: 'info',
+        component: 'shadow',
+        prettyLine: `[shadow] aggregate ${json}`,
+        jsonMessage: json,
+      });
+    } catch {
+      // Aggregate shadow logging is best-effort only.
+    }
+  }
+
+  private async deliverAdminReply(
+    triggerMsg: ChatMessage,
+    replyText: string,
+    options?: { readonly sessionGeneration?: number },
+  ): Promise<void> {
     if (this.stoppingPromise !== null) {
       return;
     }
 
+    const replyPersonaSnapshot = this.personaState.snapshot;
     const outgoing = {
       replyTo: triggerMsg.messageId,
       segments: [{ type: 'text' as const, text: replyText }],
@@ -2271,12 +3106,16 @@ export class BotRuntime {
         messageId: first.messageId,
         sender: {
           userId: this.adapter.selfUserId,
-          nickname: this.persona.name,
+          nickname: replyPersonaSnapshot.persona.name,
         },
         timestamp: first.timestamp ?? this.clock.now(),
         segments: outgoing.segments,
         replyToMessageId: triggerMsg.messageId,
         isSelf: true,
+        personaVersion: replyPersonaSnapshot.version,
+        ...(options?.sessionGeneration !== undefined
+          ? { sessionGeneration: options.sessionGeneration }
+          : {}),
       };
       const loggedGroupId = redactGroupIdForLog(
         this.adapter.platform,

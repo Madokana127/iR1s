@@ -3,12 +3,18 @@ import { readFile } from 'node:fs/promises';
 import { APP_NAME, type AppConfig } from '../config/index.js';
 import { sanitizeUserText } from './context.js';
 
+export interface PersonaInterest {
+  readonly label: string;
+  readonly keywords: readonly string[];
+}
+
 export interface Persona {
   readonly name: string;
   readonly personality: string;
   readonly style: string;
   readonly examples: readonly string[];
   readonly taboos: readonly string[];
+  readonly interests?: readonly PersonaInterest[];
   readonly source: string;
 }
 
@@ -42,10 +48,12 @@ export const DEFAULT_PERSONA: Persona = {
     '不要说“请问有什么可以帮您”“作为一个人工智能”等模板话术',
     '不要无端说教或把简单闲聊写成百科全书',
   ],
+  interests: [],
   source: 'builtin',
 };
 
-type PersonaSectionKey = 'name' | 'personality' | 'style' | 'examples' | 'taboos';
+type PersonaSectionKey =
+  'name' | 'personality' | 'style' | 'examples' | 'taboos' | 'interests' | 'banter';
 
 const SECTION_HEADING_MAP: ReadonlyMap<string, PersonaSectionKey> = new Map<
   string,
@@ -76,7 +84,121 @@ const SECTION_HEADING_MAP: ReadonlyMap<string, PersonaSectionKey> = new Map<
   ['禁止', 'taboos'],
   ['注意事项', 'taboos'],
   ['taboos', 'taboos'],
+  ['兴趣', 'interests'],
+  ['兴趣爱好', 'interests'],
+  ['爱好', 'interests'],
+  ['喜欢的话题', 'interests'],
+  ['话题兴趣', 'interests'],
+  ['interests', 'interests'],
+  ['topics', 'interests'],
+  ['接梗', 'banter'],
+  ['梗', 'banter'],
+  ['幽默', 'banter'],
+  ['banter', 'banter'],
+  ['humor', 'banter'],
 ]);
+
+const MAX_PERSONA_INTERESTS = 32;
+const MAX_INTEREST_KEYWORDS = 16;
+const MAX_INTEREST_LABEL_CHARS = 32;
+const MAX_INTEREST_KEYWORD_CHARS = 64;
+
+function splitInterestTokens(raw: string): string[] {
+  return raw
+    .split(/[,，、;；]/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function addInterestKeyword(
+  entry: { label: string; keywords: string[]; seen: Set<string> },
+  rawKeyword: string,
+): void {
+  const clean = rawKeyword.trim().slice(0, MAX_INTEREST_KEYWORD_CHARS);
+  if (clean.length === 0 || entry.keywords.length >= MAX_INTEREST_KEYWORDS) {
+    return;
+  }
+  const key = clean.toLowerCase();
+  if (entry.seen.has(key)) {
+    return;
+  }
+  entry.seen.add(key);
+  entry.keywords.push(clean);
+}
+
+function parsePersonaInterests(
+  interestLines: readonly string[],
+  banterLines: readonly string[],
+): PersonaInterest[] {
+  const entries = new Map<string, { label: string; keywords: string[]; seen: Set<string> }>();
+  const getEntry = (rawLabel: string) => {
+    const label = rawLabel.trim().slice(0, MAX_INTEREST_LABEL_CHARS);
+    if (label.length === 0) {
+      return undefined;
+    }
+    const key = label.toLowerCase();
+    let entry = entries.get(key);
+    if (entry === undefined) {
+      if (entries.size >= MAX_PERSONA_INTERESTS) {
+        return undefined;
+      }
+      entry = { label, keywords: [], seen: new Set<string>() };
+      entries.set(key, entry);
+    }
+    addInterestKeyword(entry, label);
+    return entry;
+  };
+
+  for (const rawLine of interestLines) {
+    const trimmed = rawLine.trim().replace(/^(?:[-*+•]|\d+[.)])\s+/, '');
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const colonMatch = /^([^:：]{1,32})[:：](.+)$/.exec(trimmed);
+    if (colonMatch?.[1] !== undefined && colonMatch[2] !== undefined) {
+      const entry = getEntry(colonMatch[1]);
+      if (entry !== undefined) {
+        for (const token of splitInterestTokens(colonMatch[2])) {
+          addInterestKeyword(entry, token);
+        }
+      }
+      continue;
+    }
+    const tokens = splitInterestTokens(trimmed);
+    const entry = getEntry(tokens[0] ?? trimmed);
+    if (entry !== undefined) {
+      for (const token of tokens) {
+        addInterestKeyword(entry, token);
+      }
+    }
+  }
+
+  const banterTokens: string[] = [];
+  for (const rawLine of banterLines) {
+    const trimmed = rawLine.trim().replace(/^(?:[-*+•]|\d+[.)])\s+/, '');
+    if (trimmed.length === 0) {
+      continue;
+    }
+    const colonMatch = /^([^:：]{1,32})[:：](.+)$/.exec(trimmed);
+    const source = colonMatch?.[2] ?? trimmed;
+    for (const token of splitInterestTokens(source)) {
+      banterTokens.push(token);
+    }
+  }
+  if (banterTokens.length > 0) {
+    const entry = getEntry('接梗');
+    if (entry !== undefined) {
+      for (const token of banterTokens) {
+        addInterestKeyword(entry, token);
+      }
+    }
+  }
+
+  return [...entries.values()].map((entry) => ({
+    label: entry.label,
+    keywords: [...entry.keywords],
+  }));
+}
 
 function stripUtf8Bom(text: string): string {
   return text.replace(/^\uFEFF/, '');
@@ -111,9 +233,42 @@ function joinParagraphLines(lines: readonly string[]): string {
     .join('\n');
 }
 
-export function parsePersonaMarkdown(markdown: string, source = 'inline'): Persona {
-  const clean = stripUtf8Bom(markdown);
-  const lines = clean.split(/\r?\n/);
+export function isSoulPersonaFile(source: string): boolean {
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || trimmed === 'builtin' || trimmed === 'inline') {
+    return false;
+  }
+  const parts = trimmed.split(/[/\\]+/).filter((part) => part.length > 0);
+  const fileName = parts[parts.length - 1];
+  return fileName !== undefined && fileName.toLowerCase() === 'soul.md';
+}
+
+function isSoulPlaceholderName(candidate: string): boolean {
+  const lower = candidate.trim().toLowerCase();
+  return lower === 'soul' || lower === 'soul.md';
+}
+
+function stripHtmlComments(markdown: string): string {
+  return markdown.replace(/<!--[\s\S]*?(?:-->|$)/g, '');
+}
+
+function stripLeadingFrontmatter(markdown: string): string {
+  return markdown.replace(/^(?:[ \t]*\r?\n)*---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+}
+
+function preparePersonaMarkdown(markdown: string): string {
+  let prepared = stripUtf8Bom(markdown);
+  for (;;) {
+    const next = stripLeadingFrontmatter(stripHtmlComments(prepared));
+    if (next === prepared) {
+      return prepared;
+    }
+    prepared = next;
+  }
+}
+
+function parseStructuredPersonaMarkdown(cleanMarkdown: string, source: string): Persona {
+  const lines = cleanMarkdown.split(/\r?\n/);
 
   let h1Name: string | undefined;
   let currentSection: PersonaSectionKey | null = null;
@@ -123,6 +278,8 @@ export function parsePersonaMarkdown(markdown: string, source = 'inline'): Perso
     style: [],
     examples: [],
     taboos: [],
+    interests: [],
+    banter: [],
   };
 
   for (const rawLine of lines) {
@@ -153,6 +310,7 @@ export function parsePersonaMarkdown(markdown: string, source = 'inline'): Perso
   const style = joinParagraphLines(buffers.style);
   const examples = parseListItems(buffers.examples);
   const taboos = parseListItems(buffers.taboos);
+  const interests = parsePersonaInterests(buffers.interests, buffers.banter);
 
   if (name.length === 0) {
     throw new PersonaLoadError(
@@ -172,8 +330,82 @@ export function parsePersonaMarkdown(markdown: string, source = 'inline'): Perso
     style: style.length > 0 ? style : DEFAULT_PERSONA.style,
     examples,
     taboos,
+    interests,
     source,
   };
+}
+
+function parseSoulFreeformMarkdown(
+  cleanMarkdown: string,
+  source: string,
+  structuredError: PersonaLoadError,
+): Persona {
+  const lines = cleanMarkdown.split(/\r?\n/);
+
+  for (const rawLine of lines) {
+    const h2Match = /^##\s+(.+)$/.exec(rawLine.trim());
+    if (h2Match?.[1] !== undefined && SECTION_HEADING_MAP.has(normalizeHeadingKey(h2Match[1]))) {
+      throw structuredError;
+    }
+  }
+
+  let titleIndex = -1;
+  let rawTitle: string | undefined;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const h1Match = /^#\s+(.+)$/.exec((lines[lineIndex] ?? '').trim());
+    if (h1Match?.[1] !== undefined) {
+      titleIndex = lineIndex;
+      rawTitle = h1Match[1].replace(/^(?:人设|persona)\s*[:：]\s*/i, '').trim();
+      break;
+    }
+  }
+
+  const bodyLines = lines.filter((line, lineIndex) => lineIndex !== titleIndex);
+  const visibleBody = bodyLines
+    .filter((line) => !/^\s{0,3}#{1,6}(?:\s|$)/.test(line))
+    .join('\n')
+    .trim();
+  if (visibleBody.length === 0 || !/[\p{L}\p{N}]/u.test(visibleBody)) {
+    throw new PersonaLoadError(
+      `Invalid persona file (${source}): markdown must contain non-empty body content`,
+    );
+  }
+
+  const name =
+    rawTitle !== undefined &&
+    rawTitle.length > 0 &&
+    !isSoulPlaceholderName(rawTitle) &&
+    !isGenericAliasName(rawTitle)
+      ? rawTitle
+      : DEFAULT_PERSONA.name;
+  const personality = bodyLines.join('\n').trim();
+
+  return {
+    name,
+    personality,
+    style: DEFAULT_PERSONA.style,
+    examples: [],
+    taboos: [],
+    interests: [],
+    source,
+  };
+}
+
+export function parsePersonaMarkdown(markdown: string, source = 'inline'): Persona {
+  const soulFile = isSoulPersonaFile(source);
+  const clean = soulFile ? preparePersonaMarkdown(markdown) : stripUtf8Bom(markdown);
+  try {
+    const structured = parseStructuredPersonaMarkdown(clean, source);
+    if (soulFile && isSoulPlaceholderName(structured.name)) {
+      return { ...structured, name: DEFAULT_PERSONA.name };
+    }
+    return structured;
+  } catch (error: unknown) {
+    if (!soulFile || !(error instanceof PersonaLoadError)) {
+      throw error;
+    }
+    return parseSoulFreeformMarkdown(clean, source, error);
+  }
 }
 
 export interface LoadPersonaOptions {
@@ -224,6 +456,105 @@ export function loadPersonaSync(options: LoadPersonaOptions = {}): Persona {
   }
 
   return parsePersonaMarkdown(content, filePath);
+}
+
+const GENERIC_AUTO_ALIAS_NAMES: ReadonlySet<string> = new Set([
+  'persona',
+  'persona.example',
+  'example',
+  'sample',
+  'template',
+  'default',
+  'readme',
+  'index',
+  'config',
+  'bot',
+  'character',
+  'role',
+  'assistant',
+  'agent',
+  'prompt',
+  'system',
+  'ai',
+  'test',
+  'demo',
+  'builtin',
+  'inline',
+  'soul',
+  'soul.md',
+  '人设',
+  '默认人设',
+  '默认',
+  '示例',
+  '模板',
+  '角色',
+  '助手',
+  '机器人',
+  '测试',
+]);
+
+export function isGenericAliasName(candidate: string): boolean {
+  const lower = candidate.trim().toLowerCase();
+  if (lower.length === 0) {
+    return true;
+  }
+  if (GENERIC_AUTO_ALIAS_NAMES.has(lower)) {
+    return true;
+  }
+  if (/^[a-z0-9_]$/i.test(lower) || /^\d+$/.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+function extractValidPersonaFilenameAlias(source: string): string | undefined {
+  const trimmed = source.trim();
+  if (trimmed.length === 0 || trimmed === 'builtin' || trimmed === 'inline') {
+    return undefined;
+  }
+  const parts = trimmed.split(/[/\\]+/).filter((part) => part.length > 0);
+  const fileName = parts[parts.length - 1];
+  if (fileName === undefined || fileName.length === 0) {
+    return undefined;
+  }
+  const dotIdx = fileName.lastIndexOf('.');
+  let stem = dotIdx > 0 ? fileName.slice(0, dotIdx).trim() : fileName.trim();
+  if (isGenericAliasName(stem)) {
+    return undefined;
+  }
+  const secondaryMatch = /^(.+)\.(?:example|sample|template|default|persona)$/i.exec(stem);
+  if (secondaryMatch?.[1] !== undefined) {
+    stem = secondaryMatch[1].trim();
+  }
+  return isGenericAliasName(stem) ? undefined : stem;
+}
+
+/**
+ * Extracts non-generic persona aliases from a loaded Persona (title name plus valid filename stem
+ * without extension, excluding generic placeholders like "persona", "default", "example", etc.),
+ * deduplicated case-insensitively.
+ */
+export function extractPersonaAliases(persona?: Pick<Persona, 'name' | 'source'>): string[] {
+  if (persona === undefined) {
+    return [];
+  }
+  const result: string[] = [];
+  const seenLower = new Set<string>();
+  const addIfValid = (raw: string | undefined): void => {
+    const clean = raw?.trim();
+    if (clean === undefined || isGenericAliasName(clean)) {
+      return;
+    }
+    const lower = clean.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      result.push(clean);
+    }
+  };
+
+  addIfValid(persona.name);
+  addIfValid(extractValidPersonaFilenameAlias(persona.source));
+  return result;
 }
 
 export interface BuildSystemPromptExtras {

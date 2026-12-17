@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ManualClock } from '../../src/adapters/sim/clock.js';
 import { SimAdapter } from '../../src/adapters/sim/sim-adapter.js';
 import {
@@ -11,6 +11,7 @@ import {
   createDefaultHumanizeConfig,
   createDefaultSendConfig,
   createDefaultToolsConfig,
+  type BehaviorConfig,
 } from '../../src/config/index.js';
 import { ToolRegistry, type ToolOutput } from '../../src/tools/index.js';
 import { BotRuntime } from '../../src/runtime/index.js';
@@ -21,11 +22,35 @@ import {
   type SendPolicyQueryContext,
 } from '../../src/core/adapter.js';
 import { BudgetLedger } from '../../src/core/budget.js';
-import type { ChatMessage, OutgoingMessage, Segment } from '../../src/core/events.js';
+import {
+  extractPlainText,
+  type ChatMessage,
+  type OutgoingMessage,
+  type Segment,
+} from '../../src/core/events.js';
 import { SpeakGate } from '../../src/core/gate.js';
-import { Responder, type ResponderTurnResult } from '../../src/core/responder.js';
+import {
+  STALE_SELF_AUTHOR_LABEL,
+  STALE_SELF_MESSAGE_PLACEHOLDER,
+  STALE_SELF_REPLY_TARGET_LABEL,
+} from '../../src/core/context.js';
+import { parsePersonaMarkdown, type Persona } from '../../src/core/persona.js';
+import { computePersonaVersion } from '../../src/core/persona-state.js';
+import { SemanticJudge } from '../../src/core/semantic-judge.js';
+import {
+  Responder,
+  markResolvedReplyTarget,
+  type RespondTurnInput,
+  type ResponderTurnResult,
+  type ValidatedReplyItem,
+} from '../../src/core/responder.js';
 import { SendScheduler } from '../../src/core/send.js';
-import { GroupSession, GroupSessionManager, type SessionLogEntry } from '../../src/core/session.js';
+import {
+  GroupSession,
+  GroupSessionManager,
+  PRE_GATE_EXIT_REASONS,
+  type SessionLogEntry,
+} from '../../src/core/session.js';
 import {
   LlmError,
   type LlmChatRequest,
@@ -116,6 +141,7 @@ async function createHarness(options: {
   cooldownMs?: number;
   turnTimeoutMs?: number;
   replanNewMessageThreshold?: number;
+  retryProactivePlainText?: boolean;
   randomValue?: number;
   onSend?: (
     groupId: string,
@@ -156,6 +182,7 @@ async function createHarness(options: {
     cooldownMs: options.cooldownMs ?? 5_000,
     turnTimeoutMs: options.turnTimeoutMs ?? 30_000,
     replanNewMessageThreshold: options.replanNewMessageThreshold ?? 3,
+    retryProactivePlainText: options.retryProactivePlainText ?? false,
     mentionQuota: {
       windowMs: 60_000,
       perUser: 20,
@@ -195,6 +222,7 @@ async function createHarness(options: {
   const responder = new Responder({
     llmClient,
     protocolMode: 'tools',
+    retryProactivePlainText: behavior.retryProactivePlainText,
     budgetLedger,
     clock,
   });
@@ -4265,6 +4293,9810 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
       scheduler.stop();
       await toolRegistry.close();
       await adapter.stop();
+      await store.close();
+    }
+  });
+
+  it('M8-2 forwards captured turn.personaVersion to PreSendJudge and isolates stale/legacy self messages in actual judge requests', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const personaA: Persona = parsePersonaMarkdown(
+      ['# 小橘', '', '## 性格', '第一版傲娇猫娘。', '', '## 说话风格', '句尾带喵。'].join('\n'),
+      'ps-a.md',
+    );
+    const personaB: Persona = parsePersonaMarkdown(
+      ['# 小橘', '', '## 性格', '第二版冷静技术群友。', '', '## 说话风格', '简洁直白。'].join('\n'),
+      'ps-b.md',
+    );
+    const versionA = computePersonaVersion(personaA);
+    const versionB = computePersonaVersion(personaB);
+
+    let activePersona: Persona = personaB;
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['小橘'],
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: true,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 4,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: true,
+        directMentionWaitMs: 0,
+        questionWaitMs: 0,
+        preSendReevalEnabled: true,
+        preSendUseSemanticJudge: true,
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 500,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 500,
+    };
+    const gateRequests: LlmChatRequest[] = [];
+    const sends: OutgoingMessage[] = [];
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-m82-ps',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (_gid: string, message: OutgoingMessage) => {
+        sends.push(message);
+        return Promise.resolve({ messageId: `ps-sent-${sends.length}`, timestamp: clock.now() });
+      },
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-presend-session',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: (req) => {
+        gateRequests.push(req);
+        return Promise.resolve({
+          text: JSON.stringify({
+            status: 'still_valid',
+            evidenceStrength: 'strong',
+            newInfoRelation: 'unrelated',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        });
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-m82-ps',
+      behavior,
+      allowedGroups: ['g-m82-ps'],
+      clock,
+      store,
+      random: () => 0.01,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: () => activePersona.name,
+      persona: () => activePersona,
+      store,
+      speakGate,
+      semanticJudge,
+      budgetLedger,
+      responder: {
+        respond: () =>
+          Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: '新版计划回复：跑 lsof -i :8443 即可' }],
+            llmCalled: true,
+          }),
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-m82-ps'],
+      clock,
+      random: () => 0.99,
+    });
+    try {
+      await store.insertMessage({
+        platform: 'sim',
+        groupId: 'g-m82-ps',
+        messageId: 'seed-human-port',
+        sender: { userId: 'u-alice', nickname: '甲' },
+        timestamp: BASE_TIME - 35_000,
+        segments: [{ type: 'text', text: '端口 8443 启动时提示被占用，怎么排查？' }],
+        isSelf: false,
+      });
+      await store.insertMessage({
+        platform: 'sim',
+        groupId: 'g-m82-ps',
+        messageId: 'seed-legacy-self',
+        sender: { userId: 'bot-m82-ps', nickname: '小橘' },
+        timestamp: BASE_TIME - 30_000,
+        segments: [{ type: 'text', text: '遗留旧自发言_SESSION_LEGACY_LEAK' }],
+        isSelf: true,
+      });
+      await store.insertMessage({
+        platform: 'sim',
+        groupId: 'g-m82-ps',
+        messageId: 'seed-v1-self',
+        sender: { userId: 'bot-m82-ps', nickname: '小橘' },
+        timestamp: BASE_TIME - 20_000,
+        replyToMessageId: 'seed-human-port',
+        segments: [{ type: 'text', text: '旧版猫娘自发言喵_SESSION_V1_LEAK' }],
+        isSelf: true,
+        personaVersion: versionA,
+      });
+      await store.insertMessage({
+        platform: 'sim',
+        groupId: 'g-m82-ps',
+        messageId: 'seed-v2-self',
+        sender: { userId: 'bot-m82-ps', nickname: '小橘' },
+        timestamp: BASE_TIME - 10_000,
+        segments: [
+          { type: 'text', text: '当前版已确认回复_SESSION_V2_KEEP，端口 8443 可先核对进程' },
+        ],
+        isSelf: true,
+        personaVersion: versionB,
+      });
+
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-ps',
+          messageId: 'ps-sess-trig',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          replyToMessageId: 'seed-v1-self',
+          segments: [{ type: 'text', text: '端口 8443 怎么查占用？' }],
+        }),
+      });
+      await clock.flush();
+
+      activePersona = personaA;
+      await clock.advanceBy(100);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-ps',
+          messageId: 'ps-sess-new',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '刚泡了杯咖啡继续看' }],
+        }),
+      });
+      await clock.advanceBy(1_000);
+      await manager.waitForAllIdle();
+
+      expect(gateRequests).toHaveLength(1);
+      const userContent = gateRequests[0]!.messages[0]!.content;
+      const prompt = typeof userContent === 'string' ? userContent : '';
+      expect(prompt).not.toContain('SESSION_LEGACY_LEAK');
+      expect(prompt).not.toContain('SESSION_V1_LEAK');
+      expect(prompt).toContain(
+        `${STALE_SELF_REPLY_TARGET_LABEL}: ${STALE_SELF_MESSAGE_PLACEHOLDER}`,
+      );
+      expect(prompt).toContain('self(你/机器人): 当前版已确认回复_SESSION_V2_KEEP');
+      expect(prompt).toContain('新版计划回复：跑 lsof -i :8443 即可');
+      expect(prompt).toContain('端口 8443 怎么查占用？');
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+});
+
+describe('b41.103 GroupSession post-response intent stratification, older quote lookup, and fail-closed @ verification', () => {
+  it('applies postResponseIntentRetention (1 / 0.7 / 0.3) only to post-response turns with intent, exempting casual chat, unanswered questions, direct mentions, and missing intent', async () => {
+    const setupTurn = async (options: {
+      trigger: ChatMessage;
+      priorMessages?: ChatMessage[];
+      randomValue: number;
+      intent?: 'correction' | 'supplement' | 'agreement';
+      hasUnansweredQuestion?: boolean;
+      overrideIntentRetention?: Partial<Record<'correction' | 'supplement' | 'agreement', number>>;
+    }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const debounceMs = options.hasUnansweredQuestion === true ? 50 : 0;
+      const behavior = {
+        ...createDefaultBehaviorConfig(),
+        aliases: ['小鸢'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        tiers: {
+          ...createDefaultBehaviorConfig().tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 1,
+            debounceMs,
+            maxCoalesceMs: debounceMs * 2,
+          },
+        },
+        ...(options.overrideIntentRetention !== undefined
+          ? {
+              postResponseIntentRetention: {
+                ...createDefaultBehaviorConfig().postResponseIntentRetention,
+                ...options.overrideIntentRetention,
+              },
+            }
+          : {}),
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      };
+      const logs: SessionLogEntry[] = [];
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot',
+        behavior,
+        allowedGroups: ['g-intent'],
+        clock,
+        store: storage,
+        random: () => 0, // always pass gate initial probability=1
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-intent',
+        selfUserId: 'bot',
+        store: storage,
+        speakGate,
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '回复内容' }],
+              ...(options.intent !== undefined ? { intent: options.intent } : {}),
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => options.randomValue,
+        onLog: (e) => logs.push(e),
+      });
+
+      try {
+        for (const pre of options.priorMessages ?? []) {
+          await storage.insertMessage(pre);
+        }
+        await session.handleEvent({ type: 'message.created', message: options.trigger });
+        await clock.advanceBy(100);
+        await session.waitForTurnIdle();
+        return { respondCalls, sends, logs };
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    };
+
+    const qMsg = makeMessage({
+      messageId: 'm-pre-q',
+      groupId: 'g-intent',
+      sender: { userId: 'u-alice', nickname: 'Alice' },
+      timestamp: BASE_TIME - 5_000,
+      segments: [{ type: 'text', text: '周末聚会几号呀？' }],
+    });
+    const ansMsg = makeMessage({
+      messageId: 'm-post-ans',
+      groupId: 'g-intent',
+      sender: { userId: 'u-bob', nickname: 'Bob' },
+      timestamp: BASE_TIME - 1_000,
+      segments: [{ type: 'text', text: '周六晚上七点' }],
+    });
+
+    // Post-response agreement: prob=0.3 -> dropped at random=0.5 with single LLM call, kept at random=0.1
+    const agreeDropped = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.5,
+      intent: 'agreement',
+    });
+    expect(agreeDropped.respondCalls).toBe(1);
+    expect(agreeDropped.sends).toHaveLength(0);
+    expect(
+      agreeDropped.logs.some(
+        (l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'intent_retention_dropped',
+      ),
+    ).toBe(true);
+
+    const agreeKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.1,
+      intent: 'agreement',
+    });
+    expect(agreeKept.respondCalls).toBe(1);
+    expect(agreeKept.sends).toHaveLength(1);
+
+    // Post-response supplement: prob=0.7 -> dropped at 0.8, kept at 0.5
+    const suppDropped = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.8,
+      intent: 'supplement',
+    });
+    expect(suppDropped.sends).toHaveLength(0);
+
+    const suppKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.5,
+      intent: 'supplement',
+    });
+    expect(suppKept.sends).toHaveLength(1);
+
+    // Post-response correction: prob=1 -> always kept even at random=0.99
+    const corrKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.99,
+      intent: 'correction',
+    });
+    expect(corrKept.sends).toHaveLength(1);
+
+    // Missing or unknown intent on post-response turn defaults to lowest 'agreement' tier (0.3 -> dropped at 0.5, kept at 0.1) without extra LLM calls
+    const missingPostDropped = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.5,
+    });
+    expect(missingPostDropped.respondCalls).toBe(1);
+    expect(missingPostDropped.sends).toHaveLength(0);
+    expect(
+      missingPostDropped.logs.some(
+        (l) =>
+          l.kind === 'gate_decision' &&
+          l.data?.['reason'] === 'intent_retention_dropped' &&
+          l.data?.['intent'] === 'missing' &&
+          l.data?.['effectiveIntent'] === 'agreement',
+      ),
+    ).toBe(true);
+
+    const missingPostKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.1,
+    });
+    expect(missingPostKept.respondCalls).toBe(1);
+    expect(missingPostKept.sends).toHaveLength(1);
+
+    const customAgreeFallbackDropped = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: ansMsg,
+      randomValue: 0.3,
+      overrideIntentRetention: { agreement: 0.25 },
+    });
+    expect(customAgreeFallbackDropped.respondCalls).toBe(1);
+    expect(customAgreeFallbackDropped.sends).toHaveLength(0);
+
+    // Exemptions (random=0.99 still sends even when intent is missing or agreement):
+    // 1) Direct mention
+    const directMentionKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: makeMessage({
+        messageId: 'm-direct-agree',
+        groupId: 'g-intent',
+        sender: { userId: 'u-bob', nickname: 'Bob' },
+        timestamp: BASE_TIME,
+        segments: [
+          { type: 'at', userId: 'bot' },
+          { type: 'text', text: '你也同意吧' },
+        ],
+      }),
+      randomValue: 0.99,
+    });
+    expect(directMentionKept.sends).toHaveLength(1);
+
+    // 2) Ordinary first casual message (not post-response)
+    const ordinaryCasualKept = await setupTurn({
+      priorMessages: [],
+      trigger: makeMessage({
+        messageId: 'm-casual-first',
+        groupId: 'g-intent',
+        sender: { userId: 'u-bob', nickname: 'Bob' },
+        timestamp: BASE_TIME,
+        segments: [{ type: 'text', text: '今天天气真不错' }],
+      }),
+      randomValue: 0.99,
+    });
+    expect(ordinaryCasualKept.sends).toHaveLength(1);
+
+    // 3) Unanswered human question in debounce window is exempt even when model omits intent or labels agreement
+    const unansweredQuestionKept = await setupTurn({
+      priorMessages: [],
+      trigger: makeMessage({
+        messageId: 'm-unanswered-ex',
+        groupId: 'g-intent',
+        sender: { userId: 'u-bob', nickname: 'Bob' },
+        timestamp: BASE_TIME,
+        segments: [{ type: 'text', text: '这个脚本怎么跑呀？' }],
+      }),
+      hasUnansweredQuestion: true,
+      randomValue: 0.99,
+    });
+    expect(unansweredQuestionKept.sends).toHaveLength(1);
+
+    // 4) Weak alias call in post-response context is exempt from secondary suppression even when intent is missing
+    const weakAliasPostKept = await setupTurn({
+      priorMessages: [qMsg],
+      trigger: makeMessage({
+        messageId: 'm-weak-post',
+        groupId: 'g-intent',
+        sender: { userId: 'u-bob', nickname: 'Bob' },
+        timestamp: BASE_TIME,
+        segments: [{ type: 'text', text: '小鸢，我也选周六吧' }],
+      }),
+      randomValue: 0.99,
+    });
+    expect(weakAliasPostKept.sends).toHaveLength(1);
+  });
+
+  it('b41.103: shares non-answer filtering between gate and session (emoji/laughter/@third/quote-third keep unanswered status while quoting asker resolves it) and rejects unverified interaction commands', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const storage = await SqliteStore.open({ path: ':memory:' });
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      tiers: {
+        ...createDefaultBehaviorConfig().tiers,
+        normal: {
+          allowNonMention: true,
+          baseProbability: 0.14,
+          debounceMs: 50,
+          maxCoalesceMs: 200,
+        },
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+      atProbabilityWhenMentioned: 0,
+      replyProbabilityWhenMentioned: 0,
+    };
+    const reqs: RespondTurnInput[] = [];
+    const logs: SessionLogEntry[] = [];
+    const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+
+    let responderMode: 'normal_missing_intent' | 'bad_interaction' = 'normal_missing_intent';
+    const adapter = {
+      platform: 'qqbot' as const,
+      selfUserId: 'bot-qq',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+        sends.push({ groupId, message });
+        return Promise.resolve({ messageId: `sent-${sends.length}` });
+      },
+      getMemberInfo: (groupId: string, userId: string) =>
+        Promise.resolve(
+          groupId === 'g-shared' && userId === 'u-alice'
+            ? { groupId, userId, nickname: 'Alice' }
+            : null,
+        ),
+    };
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-qq',
+      behavior,
+      allowedGroups: ['g-shared'],
+      clock,
+      store: storage,
+      random: () => 0.3, // passes boosted 0.44, skips 0.14
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const session = new GroupSession({
+      platform: 'qqbot',
+      groupId: 'g-shared',
+      selfUserId: 'bot-qq',
+      store: storage,
+      speakGate,
+      getMemberInfo: adapter.getMemberInfo,
+      responder: {
+        respond: (req): Promise<ResponderTurnResult> => {
+          reqs.push(req);
+          if (responderMode === 'bad_interaction') {
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '签到', atUserId: 'u-unverified-bot', interaction: true }],
+              llmCalled: true,
+            });
+          }
+          return Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: '我来回答' }],
+            llmCalled: true,
+          });
+        },
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      clock,
+      random: () => 0.99, // would drop any post-response turn, keeps unanswered question turns
+      onLog: (e) => logs.push(e),
+    });
+
+    try {
+      // 1) Question + pure emoji + pure laughter + @thirdParty + quoting third party
+      //    Must STILL qualify as unanswered question (prob=0.44 > 0.30) and exempt from post-response suppression (random=0.99 sends!)
+      await storage.insertMessage(
+        makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-third-base',
+          sender: { userId: 'u-third', nickname: 'Charlie' },
+          timestamp: BASE_TIME - 10_000,
+          segments: [{ type: 'text', text: '我出门了' }],
+        }),
+      );
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-q-open',
+          sender: { userId: 'u-alice', nickname: 'Alice' },
+          timestamp: BASE_TIME,
+          segments: [{ type: 'text', text: '下午几点开会？' }],
+        }),
+      });
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-emoji-noise',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          timestamp: BASE_TIME + 10,
+          segments: [{ type: 'text', text: '😂😂' }],
+        }),
+      });
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-laugh-noise',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          timestamp: BASE_TIME + 20,
+          segments: [{ type: 'text', text: '哈哈哈 2333' }],
+        }),
+      });
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-at-third',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          timestamp: BASE_TIME + 30,
+          segments: [
+            { type: 'at', userId: 'u-third', name: 'Charlie' },
+            { type: 'text', text: '路上慢点' },
+          ],
+        }),
+      });
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-quote-third',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          replyToMessageId: 'm-third-base',
+          timestamp: BASE_TIME + 40,
+          segments: [
+            { type: 'reply', messageId: 'm-third-base' },
+            { type: 'text', text: '顺便带杯水' },
+          ],
+        }),
+      });
+
+      await clock.advanceBy(200);
+      await session.waitForTurnIdle();
+      expect(reqs).toHaveLength(1);
+      expect(reqs[0]?.isPostResponse).toBeUndefined();
+      expect(sends).toHaveLength(1);
+
+      // 2) Quoting the original questioner with a substantive answer in the same window DOES cancel boost (0.14 < 0.30 -> probability_miss)
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-q-open-2',
+          sender: { userId: 'u-alice', nickname: 'Alice' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '明天还要交周报吗？' }],
+        }),
+      });
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-quote-ans-2',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          replyToMessageId: 'm-q-open-2',
+          timestamp: clock.now() + 10,
+          segments: [
+            { type: 'reply', messageId: 'm-q-open-2' },
+            { type: 'text', text: '要交，下午五点前发就行' },
+          ],
+        }),
+      });
+      await clock.advanceBy(200);
+      await session.waitForTurnIdle();
+      expect(
+        logs.some(
+          (l) =>
+            l.kind === 'gate_decision' &&
+            l.data?.['reason'] === 'probability_miss' &&
+            l.data?.['triggerMessageId'] === 'm-quote-ans-2',
+        ),
+      ).toBe(true);
+
+      // 3) Unverified interaction=true command is rejected by humanize/session policy and sends NOTHING
+      responderMode = 'bad_interaction';
+      const sendsBeforeBadInteraction = sends.length;
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-shared',
+          messageId: 'm-bad-int-mention',
+          sender: { userId: 'u-alice', nickname: 'Alice' },
+          timestamp: BASE_TIME + 50_000,
+          segments: [
+            { type: 'at', userId: 'bot-qq', name: 'Bot' },
+            { type: 'text', text: '去签个到' },
+          ],
+        }),
+      });
+      await clock.advanceBy(50);
+      await session.waitForTurnIdle();
+      expect(sends).toHaveLength(sendsBeforeBadInteraction);
+      expect(
+        logs.some(
+          (l) =>
+            l.kind === 'plan_invalidated' &&
+            l.data?.['reason'] === 'post_segmentation_policy_rejected',
+        ),
+      ).toBe(true);
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await storage.close();
+    }
+  });
+
+  it('loads older quoted message from Store beyond recent context window and enforces getMemberInfo fail-closed @ verification', async () => {
+    const runQuotedTest = async (options: { withGetMemberInfo: boolean }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const behavior = {
+        ...createDefaultBehaviorConfig(),
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        contextMessages: 2,
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 0,
+        replyProbabilityWhenMentioned: 0,
+      };
+      const reqs: RespondTurnInput[] = [];
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+
+      const adapter = {
+        platform: 'qqbot' as const,
+        selfUserId: 'bot-qq',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `qq-sent-${sends.length}` });
+        },
+        ...(options.withGetMemberInfo
+          ? {
+              getMemberInfo: (groupId: string, userId: string) =>
+                Promise.resolve(
+                  groupId === 'g-qq' &&
+                    (userId === 'u-bob' || userId === 'u-game-bot' || userId === 'u-alice')
+                    ? {
+                        groupId,
+                        userId,
+                        nickname:
+                          userId === 'u-game-bot'
+                            ? '游戏助手'
+                            : userId === 'u-bob'
+                              ? 'Bob'
+                              : 'Alice',
+                      }
+                    : null,
+                ),
+            }
+          : {}),
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-qq',
+        behavior,
+        allowedGroups: ['g-qq'],
+        clock,
+        store: storage,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'qqbot',
+        groupId: 'g-qq',
+        selfUserId: 'bot-qq',
+        store: storage,
+        speakGate,
+        ...(options.withGetMemberInfo ? { getMemberInfo: adapter.getMemberInfo } : {}),
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            reqs.push(req);
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '帮你叫了', atUserId: 'u-bob' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+      });
+
+      try {
+        // Older quoted message mentioning human u-bob followed by >2 filler messages
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            platform: 'qqbot',
+            groupId: 'g-qq',
+            messageId: 'm-old-cmd',
+            sender: { userId: 'u-alice', nickname: 'Alice' },
+            timestamp: BASE_TIME - 40_000,
+            segments: [
+              {
+                type: 'at',
+                userId: 'u-bob',
+                name: 'Bob',
+              },
+              { type: 'text', text: ' 看看这个' },
+            ],
+          }),
+        });
+        for (let i = 1; i <= 3; i += 1) {
+          await session.handleEvent({
+            type: 'message.created',
+            message: makeMessage({
+              platform: 'qqbot',
+              groupId: 'g-qq',
+              messageId: `m-filler-${i}`,
+              sender: { userId: 'u-alice', nickname: 'Alice' },
+              timestamp: BASE_TIME - 30_000 + i * 1_000,
+              segments: [{ type: 'text', text: `闲聊 ${i}` }],
+            }),
+          });
+        }
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            platform: 'qqbot',
+            groupId: 'g-qq',
+            messageId: 'm-invite-old',
+            sender: { userId: 'u-alice', nickname: 'Alice' },
+            replyToMessageId: 'm-old-cmd',
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'reply', messageId: 'm-old-cmd' },
+              { type: 'at', userId: 'bot-qq', name: 'Bot' },
+              { type: 'text', text: ' 你也叫下Bob' },
+            ],
+          }),
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+        return { reqs, sends };
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    };
+
+    const verified = await runQuotedTest({ withGetMemberInfo: true });
+    expect(verified.reqs).toHaveLength(1);
+    expect(verified.reqs[0]?.messages.map((m) => m.messageId)).toContain('m-old-cmd');
+    expect(verified.reqs[0]?.allowedAtUserIds).toEqual(new Set(['u-alice', 'u-bob']));
+    expect(verified.sends[0]?.message.segments).toEqual([
+      { type: 'at', userId: 'u-bob' },
+      { type: 'text', text: '帮你叫了' },
+    ]);
+
+    // When getMemberInfo is undefined, fail closed: structural @ must be stripped instead of forging unverified @
+    const failClosed = await runQuotedTest({ withGetMemberInfo: false });
+    expect(failClosed.sends).toHaveLength(1);
+    expect(failClosed.sends[0]?.message.segments).toEqual([{ type: 'text', text: '帮你叫了' }]);
+  });
+
+  it('b41.104: rejects non-trigger known bot atUserId when interaction is omitted or false before any strip fallback, while preserving trigger bot replies, valid interaction=true, and sim', async () => {
+    const runScenario = async (params: {
+      platform: 'qqbot' | 'sim';
+      withGetMemberInfo: boolean;
+      botSource: 'isBot' | 'mention_bot' | 'knownBotIds';
+      triggerByBot?: boolean;
+      replyItem: { text: string; atUserId: string; interaction?: boolean };
+    }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const behavior = {
+        ...createDefaultBehaviorConfig(),
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        allowReplyToBots: true,
+        ...(params.botSource === 'knownBotIds' ? { knownBotIds: ['u-game-bot'] } : {}),
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 0,
+        replyProbabilityWhenMentioned: 0,
+      };
+      const logs: SessionLogEntry[] = [];
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const adapter = {
+        platform: params.platform,
+        selfUserId: 'bot-qq',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `sent-${sends.length}` });
+        },
+        ...(params.withGetMemberInfo
+          ? {
+              getMemberInfo: (groupId: string, userId: string) =>
+                Promise.resolve(
+                  groupId === 'g-104' && (userId === 'u-game-bot' || userId === 'u-alice')
+                    ? { groupId, userId, nickname: userId === 'u-game-bot' ? '游戏助手' : 'Alice' }
+                    : null,
+                ),
+            }
+          : {}),
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-qq',
+        behavior,
+        allowedGroups: ['g-104'],
+        clock,
+        store: storage,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: params.platform,
+        groupId: 'g-104',
+        selfUserId: 'bot-qq',
+        store: storage,
+        speakGate,
+        ...(params.withGetMemberInfo ? { getMemberInfo: adapter.getMemberInfo } : {}),
+        responder: {
+          respond: () =>
+            Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [params.replyItem],
+              llmCalled: true,
+            }),
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        onLog: (e) => logs.push(e),
+      });
+
+      try {
+        if (params.botSource === 'isBot') {
+          await session.handleEvent({
+            type: 'message.created',
+            message: makeMessage({
+              platform: params.platform,
+              groupId: 'g-104',
+              messageId: 'm-bot-1',
+              sender: { userId: 'u-game-bot', nickname: '游戏助手', isBot: true },
+              timestamp: BASE_TIME - 5_000,
+              segments: [{ type: 'text', text: '签到完成' }],
+            }),
+          });
+        } else if (params.botSource === 'mention_bot') {
+          await session.handleEvent({
+            type: 'message.created',
+            message: makeMessage({
+              platform: params.platform,
+              groupId: 'g-104',
+              messageId: 'm-mention-bot',
+              sender: { userId: 'u-alice', nickname: 'Alice' },
+              timestamp: BASE_TIME - 5_000,
+              segments: [
+                {
+                  type: 'at',
+                  userId: 'u-game-bot',
+                  name: '游戏助手',
+                  raw: { mention: { bot: true } },
+                },
+                { type: 'text', text: ' 签到' },
+              ],
+            }),
+          });
+        } else {
+          await session.handleEvent({
+            type: 'message.created',
+            message: makeMessage({
+              platform: params.platform,
+              groupId: 'g-104',
+              messageId: 'm-known-bot',
+              sender: { userId: 'u-game-bot', nickname: '游戏助手' },
+              timestamp: BASE_TIME - 5_000,
+              segments: [{ type: 'text', text: '签到完成' }],
+            }),
+          });
+        }
+
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            platform: params.platform,
+            groupId: 'g-104',
+            messageId: 'm-trig',
+            sender: params.triggerByBot
+              ? { userId: 'u-game-bot', nickname: '游戏助手', isBot: true }
+              : { userId: 'u-alice', nickname: 'Alice' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-qq', name: 'Bot' },
+              { type: 'text', text: ' 来一下' },
+            ],
+          }),
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+        return { sends, logs };
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    };
+
+    // Omitted or false interaction on qqbot non-trigger known bot MUST reject (NEVER strip @ to bare text!)
+    for (const botSource of ['isBot', 'mention_bot', 'knownBotIds'] as const) {
+      for (const withGetMemberInfo of [true, false]) {
+        for (const replyItem of [
+          { text: '签到', atUserId: 'u-game-bot' },
+          { text: '签到', atUserId: 'u-game-bot', interaction: false },
+          { text: '早上好呀', atUserId: 'u-game-bot' },
+        ]) {
+          const rejected = await runScenario({
+            platform: 'qqbot',
+            withGetMemberInfo,
+            botSource,
+            replyItem,
+          });
+          expect(rejected.sends).toHaveLength(0);
+          expect(
+            rejected.logs.some(
+              (l) =>
+                l.kind === 'plan_invalidated' &&
+                l.data?.['reason'] === 'post_segmentation_policy_rejected',
+            ),
+          ).toBe(true);
+        }
+      }
+    }
+
+    // Controls:
+    // 1) Valid interaction: true with verified member succeeds
+    const validInteraction = await runScenario({
+      platform: 'qqbot',
+      withGetMemberInfo: true,
+      botSource: 'isBot',
+      replyItem: { text: '签到', atUserId: 'u-game-bot', interaction: true },
+    });
+    expect(validInteraction.sends).toHaveLength(1);
+    expect(validInteraction.sends[0]?.message.interaction).toBe(true);
+
+    // 2) Trigger sender is the bot itself -> ordinary reply succeeds
+    const triggerBotReply = await runScenario({
+      platform: 'qqbot',
+      withGetMemberInfo: true,
+      botSource: 'isBot',
+      triggerByBot: true,
+      replyItem: { text: '收到啦', atUserId: 'u-game-bot' },
+    });
+    expect(triggerBotReply.sends).toHaveLength(1);
+
+    // 3) sim platform remains unaffected
+    const simOk = await runScenario({
+      platform: 'sim',
+      withGetMemberInfo: true,
+      botSource: 'isBot',
+      replyItem: { text: '签到', atUserId: 'u-game-bot' },
+    });
+    expect(simOk.sends).toHaveLength(1);
+  });
+
+  it('b41.105: GroupSession applies proactive plain-text retry end-to-end with outbound validation and skips standalone [SILENT]', async () => {
+    let callNum = 0;
+    const h = await createHarness({
+      retryProactivePlainText: true,
+      cooldownMs: 0,
+      llmHandler: (_req, idx) => {
+        callNum = idx;
+        if (idx === 1) {
+          return { text: '确实挺有意思的', toolCalls: [], stopReason: 'stop' };
+        }
+        if (idx === 2) {
+          return makeToolReplyResponse(['确实挺有意思的']);
+        }
+        return { text: '[SILENT]', toolCalls: [], stopReason: 'stop' };
+      },
+    });
+
+    try {
+      await h.session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'm-sess-pro-1',
+          sender: { userId: 'u-alice', nickname: 'Alice' },
+          segments: [{ type: 'text', text: '今天天气真不错' }],
+          timestamp: BASE_TIME,
+        }),
+      });
+      await h.clock.advanceBy(1_000);
+      await h.clock.advanceBy(1_000);
+      await h.session.waitForTurnIdle();
+
+      expect(callNum).toBe(2);
+      expect(h.sentMessages).toHaveLength(1);
+      expect(h.sentMessages[0]?.message.segments).toEqual([
+        { type: 'text', text: '确实挺有意思的' },
+      ]);
+      const responderLogs = h.logs.filter((l) => l.kind === 'responder_result');
+      expect(responderLogs).toHaveLength(1);
+      expect(responderLogs[0]?.data?.['firstExplicitSilenceMarker']).toBeUndefined();
+      expect(responderLogs[0]?.data).toMatchObject({
+        outcome: 'send_messages',
+        firstOutcome: 'plain_text_ignored',
+        finalOutcome: 'send_messages',
+        retried: true,
+        isDirectMention: false,
+        protocolMode: 'tools',
+      });
+
+      // Turn 2: standalone [SILENT] -> no retry, no extra speech
+      await h.session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'm-sess-pro-2',
+          sender: { userId: 'u-bob', nickname: 'Bob' },
+          segments: [{ type: 'text', text: '大家晚安' }],
+          timestamp: h.clock.now(),
+        }),
+      });
+      await h.clock.advanceBy(1_000);
+      await h.session.waitForTurnIdle();
+
+      expect(callNum).toBe(3);
+      expect(h.sentMessages).toHaveLength(1);
+      const secondLog = h.logs.filter((l) => l.kind === 'responder_result')[1];
+      expect(secondLog?.data).toMatchObject({
+        outcome: 'plain_text_ignored',
+        firstOutcome: 'plain_text_ignored',
+        finalOutcome: 'plain_text_ignored',
+        firstExplicitSilenceMarker: true,
+        retried: false,
+      });
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('b41.106.1 (old path baseline): GroupSession drops 20s delayed continuation after bot question due to cooldown/sampling and post-response intent retention', async () => {
+    const runOldSession = async (params: {
+      gateRandomValues: readonly number[];
+      sessionRandom: number;
+      aliceAnswer: ChatMessage;
+      extraPriorAfterBot?: ChatMessage[];
+    }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 30_000,
+        cooldownProbabilityFactor: 0.2,
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 2_000,
+            maxCoalesceMs: 6_000,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const logs: SessionLogEntry[] = [];
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let respondCalls = 0;
+      let gateRollIdx = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-old-sess'],
+        clock,
+        store: storage,
+        random: () => {
+          const v = params.gateRandomValues[gateRollIdx] ?? 0.5;
+          gateRollIdx += 1;
+          return v;
+        },
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-old-sess',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob', 'u-charlie'],
+        groupMemberIds: ['u-alice', 'u-bob', 'u-charlie'],
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const firstItem = markResolvedReplyTarget(
+                {
+                  text: '用的什么系统？',
+                  atUserId: 'u-alice',
+                  replyToMessageId: 'old-sess-a0',
+                },
+                'old-sess-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [firstItem],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '那你试试检查下权限' }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => params.sessionRandom,
+        onLog: (entry) => logs.push(entry),
+      });
+
+      try {
+        // Turn 1: Alice @mio -> mio confirms sending targeted question "用的什么系统？" at BASE_TIME
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-old-sess',
+            messageId: 'old-sess-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+        expect(sends).toHaveLength(1);
+
+        for (const extra of params.extraPriorAfterBot ?? []) {
+          await storage.insertMessage(extra);
+        }
+
+        // Bob interrupts talking about dinner at +5s
+        await clock.advanceBy(5_000);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-old-sess',
+            messageId: 'old-sess-yi',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '晚上去吃火锅吧' }],
+          }),
+        });
+        await clock.advanceBy(2_000);
+        await session.waitForTurnIdle();
+
+        // 20s after mio's question, Alice answers (without @, quoting her anchor old-sess-a0 or using alias)
+        await clock.advanceBy(13_000);
+        await session.handleEvent({
+          type: 'message.created',
+          message: {
+            ...params.aliceAnswer,
+            timestamp: clock.now(),
+          },
+        });
+        await clock.advanceBy(2_000);
+        await session.waitForTurnIdle();
+
+        return { respondCalls, sends, logs };
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    };
+
+    // 1) Under normal random=0.5, Alice answering "mio，Mac，重启也没用" is skipped at gate due to cooldown attenuation
+    const aliasBlocked = await runOldSession({
+      gateRandomValues: [0.5, 0.5],
+      sessionRandom: 0.5,
+      aliceAnswer: makeMessage({
+        groupId: 'g-old-sess',
+        messageId: 'old-sess-a1-alias',
+        sender: { userId: 'u-alice', nickname: '甲' },
+        segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+      }),
+    });
+    expect(aliasBlocked.respondCalls).toBe(1);
+    expect(aliasBlocked.sends).toHaveLength(1);
+    expect(
+      aliasBlocked.logs.some(
+        (l) =>
+          l.kind === 'gate_decision' &&
+          l.data?.['reason'] === 'probability_miss' &&
+          l.data?.['triggerMessageId'] === 'old-sess-a1-alias',
+      ),
+    ).toBe(true);
+
+    // 2) Even if gate passes on Alice's turn (roll 0.5 for Bob, 0.001 for Alice), quoting her own anchor
+    //    after Bob answered a peer question is dropped by postResponseIntentRetention (agreement=0.3 < 0.5)
+    const peerQ = makeMessage({
+      groupId: 'g-old-sess',
+      messageId: 'old-sess-peer-q',
+      sender: { userId: 'u-charlie', nickname: '丙' },
+      timestamp: BASE_TIME + 3_000,
+      segments: [{ type: 'text', text: '晚饭定几号桌？' }],
+    });
+    const peerA = makeMessage({
+      groupId: 'g-old-sess',
+      messageId: 'old-sess-peer-a',
+      sender: { userId: 'u-bob', nickname: '乙' },
+      replyToMessageId: 'old-sess-peer-q',
+      timestamp: BASE_TIME + 4_000,
+      segments: [
+        { type: 'reply', messageId: 'old-sess-peer-q' },
+        { type: 'text', text: '三号桌' },
+      ],
+    });
+    const quoteIntentDropped = await runOldSession({
+      gateRandomValues: [0.5, 0.001],
+      sessionRandom: 0.5,
+      extraPriorAfterBot: [peerQ, peerA],
+      aliceAnswer: makeMessage({
+        groupId: 'g-old-sess',
+        messageId: 'old-sess-a1-quote',
+        sender: { userId: 'u-alice', nickname: '甲' },
+        replyToMessageId: 'old-sess-a0',
+        segments: [
+          { type: 'reply', messageId: 'old-sess-a0' },
+          { type: 'text', text: 'Mac，重启也没用' },
+        ],
+      }),
+    });
+    expect(quoteIntentDropped.respondCalls).toBe(2);
+    expect(quoteIntentDropped.sends).toHaveLength(1);
+    expect(
+      quoteIntentDropped.logs.some(
+        (l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'intent_retention_dropped',
+      ),
+    ).toBe(true);
+
+    // 3) Contrast: Alice explicitly turns to ask Bob -> stays silent
+    const turnToBob = await runOldSession({
+      gateRandomValues: [0.5, 0.5],
+      sessionRandom: 0.5,
+      aliceAnswer: makeMessage({
+        groupId: 'g-old-sess',
+        messageId: 'old-sess-a1-turn-bob',
+        sender: { userId: 'u-alice', nickname: '甲' },
+        segments: [
+          { type: 'at', userId: 'u-bob', name: '乙' },
+          { type: 'text', text: '晚上去哪吃？' },
+        ],
+      }),
+    });
+    expect(turnToBob.respondCalls).toBe(1);
+    expect(turnToBob.sends).toHaveLength(1);
+  });
+
+  it('b41.106.1 (M7-1 enabled): strong continuation skips sampling/cooldown/post-response while preserving boundaries and retaining ambiguous candidates', async () => {
+    const createM7Session = async (opts?: {
+      platform?: 'sim' | 'qqbot';
+      groupId?: string;
+      ttlMs?: number;
+      allowNonMention?: boolean;
+      gateRandom?: number;
+      sessionRandom?: number;
+      failFirstSend?: boolean;
+      dailyBudgetTokens?: number;
+      reservedForMentionsRatio?: number;
+      knownBotIds?: string[];
+      askQuestionUntilCall?: number;
+      silenceAfterCall?: number;
+    }) => {
+      const platform = opts?.platform ?? 'sim';
+      const groupId = opts?.groupId ?? 'g-m7';
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        knownBotIds: opts?.knownBotIds ?? [],
+        mentionDebounceMs: 0,
+        cooldownMs: 30_000,
+        cooldownProbabilityFactor: 0.2,
+        conversationContinuation: {
+          ...defaults.conversationContinuation,
+          enabled: true,
+          ttlMs: opts?.ttlMs ?? 120_000,
+        },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: opts?.allowNonMention ?? true,
+            baseProbability: 0.14,
+            debounceMs: 2_000,
+            maxCoalesceMs: 6_000,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const logs: SessionLogEntry[] = [];
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const responderInputs: RespondTurnInput[] = [];
+      let respondCalls = 0;
+
+      const adapter = {
+        platform,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (gid: string, message: OutgoingMessage) => {
+          if (opts?.failFirstSend && sends.length === 0 && respondCalls === 1) {
+            return Promise.reject(
+              new RejectedError({ reason: 'other', retryable: false, message: 'send failed' }),
+            );
+          }
+          sends.push({ groupId: gid, message });
+          return Promise.resolve({ messageId: `sent-${sends.length}` });
+        },
+      };
+      const budgetConfig = createDefaultBudgetConfig();
+      const budgetLedger = new BudgetLedger({
+        config: {
+          ...budgetConfig,
+          dailyTokens: opts?.dailyBudgetTokens ?? budgetConfig.dailyTokens,
+          reservedForMentionsRatio:
+            opts?.reservedForMentionsRatio ?? budgetConfig.reservedForMentionsRatio,
+        },
+        store: storage,
+        clock,
+      });
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: [groupId],
+        clock,
+        store: storage,
+        random: () => opts?.gateRandom ?? 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform,
+        groupId,
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        budgetLedger,
+        allowedAtUserIds: ['u-alice', 'u-bob', 'u-charlie', 'u-other-bot'],
+        groupMemberIds: ['u-alice', 'u-bob', 'u-charlie', 'u-other-bot'],
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            responderInputs.push(req);
+            respondCalls += 1;
+            const askUntil = opts?.askQuestionUntilCall ?? 1;
+            if (respondCalls <= askUntil) {
+              const targetUser =
+                req.triggerMessage.sender.userId === 'u-other-bot' ? 'u-other-bot' : 'u-alice';
+              const firstItem = markResolvedReplyTarget(
+                {
+                  text: '用的什么系统？',
+                  atUserId: targetUser,
+                  replyToMessageId: req.triggerMessage.messageId,
+                },
+                req.triggerMessage.messageId,
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [firstItem],
+                llmCalled: true,
+              });
+            }
+            if (opts?.silenceAfterCall !== undefined && respondCalls >= opts.silenceAfterCall) {
+              return Promise.resolve({
+                outcome: 'stay_silent',
+                firstOutcome: 'stay_silent',
+                finalOutcome: 'stay_silent',
+                silenceReason: '不需要再插话',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: 'Mac 重启没用可以看看权限日志' }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => opts?.sessionRandom ?? 0.99,
+        onLog: (entry) => logs.push(entry),
+      });
+
+      return {
+        clock,
+        storage,
+        speakGate,
+        budgetLedger,
+        scheduler,
+        session,
+        logs,
+        sends,
+        responderInputs,
+        getRespondCalls: () => respondCalls,
+        cleanup: async () => {
+          await session.stop();
+          scheduler.stop();
+          await storage.close();
+        },
+      };
+    };
+
+    // 1) Strong continuation via alias: Alice @mio -> bot asks -> Bob interrupts about dinner -> 20s later
+    //    Alice replies "mio，Mac，重启也没用" -> skips random=0.99, cooldown, and post-response intent sampling,
+    //    without forging isDirectMention or consuming mentionQuota!
+    {
+      const h = await createM7Session({ gateRandom: 0.99, sessionRandom: 0.99 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.sends).toHaveLength(1);
+        const quotaAfterFirst = h.speakGate
+          .getMentionQuotaTracker()
+          .checkQuota({ platform: 'sim', groupId: 'g-m7', userId: 'u-alice' }, h.clock.now());
+        expect(quotaAfterFirst.remaining.user).toBe(59);
+
+        // Bob interrupts at +5s
+        await h.clock.advanceBy(5_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-yi-dinner',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '晚上吃什么火锅呀' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+
+        // +20s from bot question: Alice replies using alias (NOT @bot)
+        await h.clock.advanceBy(13_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-alias',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+
+        expect(h.getRespondCalls()).toBe(2);
+        expect(h.sends).toHaveLength(2);
+        // Must NOT forge @ direct mention and must NOT consume mentionQuota
+        expect(h.responderInputs[1]?.isDirectMention).toBe(false);
+        expect(h.responderInputs[1]?.isPostResponse).toBeUndefined();
+        const quotaAfterCont = h.speakGate
+          .getMentionQuotaTracker()
+          .checkQuota({ platform: 'sim', groupId: 'g-m7', userId: 'u-alice' }, h.clock.now());
+        expect(quotaAfterCont.remaining.user).toBe(59);
+        expect(
+          h.logs.some(
+            (l) =>
+              l.kind === 'gate_decision' &&
+              l.data?.['reason'] === 'strong_continuation' &&
+              l.data?.['continuationEvidence'] === 'alias_with_open_question',
+          ),
+        ).toBe(true);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 2) Strong continuation via quoting anchor message m7-a0 (even when peer Q&A happened in between)
+    {
+      const h = await createM7Session({ gateRandom: 0.99, sessionRandom: 0.99 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+
+        await h.storage.insertMessage(
+          makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-peer-q',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: h.clock.now() + 1_000,
+            segments: [{ type: 'text', text: '晚饭定几号桌？' }],
+          }),
+        );
+        await h.storage.insertMessage(
+          makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-peer-a',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            replyToMessageId: 'm7-peer-q',
+            timestamp: h.clock.now() + 2_000,
+            segments: [
+              { type: 'reply', messageId: 'm7-peer-q' },
+              { type: 'text', text: '三号桌' },
+            ],
+          }),
+        );
+
+        await h.clock.advanceBy(20_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-quote-anchor',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'm7-a0',
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'reply', messageId: 'm7-a0' },
+              { type: 'text', text: 'Mac，重启也没用' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+
+        expect(h.getRespondCalls()).toBe(2);
+        expect(h.sends).toHaveLength(2);
+        expect(h.responderInputs[1]?.isDirectMention).toBe(false);
+        expect(
+          h.logs.some(
+            (l) =>
+              l.kind === 'gate_decision' &&
+              l.data?.['reason'] === 'strong_continuation' &&
+              l.data?.['continuationEvidence'] === 'reply_to_thread_anchor',
+          ),
+        ).toBe(true);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 3) Ambiguous plain answer (no @, no quote, no alias) MUST NOT falsely force-skip random/cooldown,
+    //    and MUST retain candidate metadata for M7-2; explicit turn to Bob is NOT a candidate!
+    {
+      const h = await createM7Session({ gateRandom: 0.99, sessionRandom: 0.99 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+
+        await h.clock.advanceBy(20_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-ambiguous',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+
+        // Does NOT bypass sampling (no LLM call!)
+        expect(h.getRespondCalls()).toBe(1);
+        expect(h.sends).toHaveLength(1);
+        expect(
+          h.logs.some(
+            (l) =>
+              l.kind === 'gate_decision' &&
+              l.data?.['reason'] === 'probability_miss' &&
+              l.data?.['continuationStatus'] === 'candidate',
+          ),
+        ).toBe(true);
+
+        // Explicit turn to Bob is neither strong nor candidate
+        await h.clock.advanceBy(3_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-turn-bob',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'u-bob', name: '乙' },
+              { type: 'text', text: '晚上去哪吃？' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(1);
+        expect(
+          h.logs.some(
+            (l) =>
+              l.kind === 'gate_decision' &&
+              l.data?.['triggerMessageId'] === 'm7-a1-turn-bob' &&
+              l.data?.['continuationStatus'] === 'none',
+          ),
+        ).toBe(true);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 4) Failed send NEVER opens a continuation thread
+    {
+      const h = await createM7Session({ failFirstSend: true, gateRandom: 0.99 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.sends).toHaveLength(0);
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(0);
+
+        await h.clock.advanceBy(20_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-after-fail',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(1);
+        expect(h.sends).toHaveLength(0);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 5) Recall of bot question OR anchor invalidates thread; replay is skipped; TTL expiry stops continuation
+    {
+      const h = await createM7Session({ gateRandom: 0.99, ttlMs: 25_000 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(1);
+
+        // Replay of m7-a0 is ignored as duplicate
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我这边程序打不开' },
+            ],
+          }),
+        });
+        expect(h.getRespondCalls()).toBe(1);
+
+        // Recall bot's question (sent-1) -> thread cleared immediately
+        await h.session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-m7',
+          messageId: 'sent-1',
+          timestamp: h.clock.now() + 1_000,
+        });
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(0);
+
+        await h.clock.advanceBy(10_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-after-recall',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(1);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 5b) Recall of anchor message AND TTL expiration in GroupSession invalidate continuation
+    {
+      const h = await createM7Session({ gateRandom: 0.99, ttlMs: 25_000, askQuestionUntilCall: 2 });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-anchor-rec',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(1);
+
+        // Recalling anchor m7-anchor-rec removes the thread
+        await h.session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-m7',
+          messageId: 'm7-anchor-rec',
+          timestamp: h.clock.now() + 100,
+        });
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(0);
+
+        // Open a fresh thread, then expire it past ttlMs=25_000
+        await h.clock.advanceBy(1_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-anchor-ttl',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '又报错了' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(1);
+
+        await h.clock.advanceBy(26_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-after-ttl',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(2);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 6) Non-mention budget exhaustion blocks continuation (never consumes reserved mention budget!)
+    {
+      const h = await createM7Session({
+        gateRandom: 0.99,
+        dailyBudgetTokens: 1_000,
+        reservedForMentionsRatio: 0.2, // non-mention ceiling = 800, mention ceiling = 1000
+      });
+      try {
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序报错' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+
+        // Spend 800 tokens so regular non-mention budget is exhausted while 200 mention tokens remain
+        const reserveRes = await h.budgetLedger.reserveForAttempt({
+          platform: 'sim',
+          groupId: 'g-m7',
+          estimatedInputTokens: 400,
+          maxOutputTokens: 200,
+          isMention: true,
+        });
+        expect(reserveRes.allowed).toBe(true);
+        if (reserveRes.allowed) {
+          await h.budgetLedger.settleAttempt(reserveRes.reservation, {
+            type: 'usage',
+            usage: { inputTokens: 500, outputTokens: 300, totalTokens: 800 },
+          });
+        }
+
+        await h.clock.advanceBy(20_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-budget-hit',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(1);
+        expect(
+          h.logs.some(
+            (l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'budget_exhausted',
+          ),
+        ).toBe(true);
+
+        // True @mio direct mention CAN still consume reserved mention budget
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-real-at',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: 'Mac，重启也没用' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(2);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 7) Bot-to-bot protection & model stay_silent right preserved
+    {
+      const h = await createM7Session({
+        gateRandom: 0.99,
+        knownBotIds: ['u-other-bot'],
+        askQuestionUntilCall: 2,
+        silenceAfterCall: 3,
+      });
+      try {
+        // Known bot @mio -> mio asks a question -> MUST NOT open a continuation thread for the bot
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0',
+            sender: { userId: 'u-other-bot', nickname: 'OtherBot', isBot: true },
+            timestamp: BASE_TIME,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '帮我看看' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(0);
+
+        // Human @mio -> opens thread -> strong continuation reaches responder, which stays silent cleanly
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a0-human',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now() + 1_000,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序报错了' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.session.waitForTurnIdle();
+        expect(h.speakGate.getContinuationSnapshot('sim', 'g-m7').openThreads).toHaveLength(1);
+
+        // Known bot trying to hijack with alias is blocked as known_bot
+        await h.clock.advanceBy(5_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-bot-hijack',
+            sender: { userId: 'u-other-bot', nickname: 'OtherBot', isBot: true },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac' }],
+          }),
+        });
+        expect(
+          h.logs.some((l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'known_bot'),
+        ).toBe(true);
+
+        // Human strong continuation calls responder -> responder chooses stay_silent -> 0 extra sends
+        await h.clock.advanceBy(15_000);
+        await h.session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-m7',
+            messageId: 'm7-a1-silent',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio，我自己查到了' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.session.waitForTurnIdle();
+        expect(h.getRespondCalls()).toBe(3);
+        expect(h.sends).toHaveLength(2);
+      } finally {
+        await h.cleanup();
+      }
+    }
+  });
+
+  it('b41.106.1 (M7-1 enabled): handles multi-bubble questions, scrolled question context loading, and GroupSessionManager cross-group isolation', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const storage = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['mio'],
+      mentionDebounceMs: 0,
+      maxBotMessagesPerMinute: 10,
+      cooldownMs: 30_000,
+      cooldownProbabilityFactor: 0.2,
+      contextMessages: 3, // Small window so b1 scrolls out before Alice answers!
+      conversationContinuation: {
+        ...defaults.conversationContinuation,
+        enabled: true,
+        ttlMs: 120_000,
+      },
+      tiers: {
+        ...defaults.tiers,
+        normal: {
+          allowNonMention: true,
+          baseProbability: 0.14,
+          debounceMs: 1_000,
+          maxCoalesceMs: 3_000,
+        },
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+      nextDelayBaseMs: 0,
+      nextDelayPerCharMs: 0,
+      nextDelayMaxMs: 0,
+      atProbabilityWhenMentioned: 1,
+      replyProbabilityWhenMentioned: 1,
+    };
+
+    const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+    const reqs: RespondTurnInput[] = [];
+    let respondCalls = 0;
+
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-mio',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+        sends.push({ groupId, message });
+        return Promise.resolve({ messageId: `mgr-sent-${sends.length}` });
+      },
+    };
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-mio',
+      behavior,
+      allowedGroups: ['g-alpha', 'g-beta'],
+      clock,
+      store: storage,
+      random: () => 0.99,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: 'mio',
+      store: storage,
+      speakGate,
+      responder: {
+        respond: (req): Promise<ResponderTurnResult> => {
+          reqs.push(req);
+          respondCalls += 1;
+          if (respondCalls === 1) {
+            // Multi-bubble reply: bubble 0 has @/replyTo, bubble 1 is the question (inherits target),
+            // bubble 2 is a non-question reminder (must NOT resolve same-turn bubble 1!)
+            const b0 = markResolvedReplyTarget(
+              { text: '收到啦', atUserId: 'u-alice', replyToMessageId: 'mgr-a0' },
+              'mgr-a0',
+            ) as ValidatedReplyItem;
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [b0, { text: '你用的什么系统？' }, { text: '方便看下报错截图' }],
+              llmCalled: true,
+            });
+          }
+          return Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: '收到，我查一下 Mac 兼容性' }],
+            llmCalled: true,
+          });
+        },
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-alpha', 'g-beta'],
+      clock,
+      random: () => 0.99,
+    });
+
+    try {
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-alpha',
+          messageId: 'mgr-a0',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: BASE_TIME,
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '我程序崩溃了' },
+          ],
+        }),
+      });
+      await clock.advanceBy(50);
+      await manager.waitForAllIdle();
+      expect(sends).toHaveLength(3);
+
+      // Bubble 1 (mgr-sent-2) opened the thread, and bubble 2 (non-question) did NOT close it!
+      const alphaSnap = speakGate.getContinuationSnapshot('sim', 'g-alpha');
+      expect(alphaSnap.openThreads).toHaveLength(1);
+      expect(alphaSnap.openThreads[0]?.questionMessageId).toBe('mgr-sent-2');
+
+      // 4 unrelated messages in g-alpha push mgr-sent-2 past contextMessages=3
+      for (let i = 1; i <= 4; i += 1) {
+        await clock.advanceBy(3_000);
+        await manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: `mgr-noise-${i}`,
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: `闲聊消息 ${i}` }],
+          }),
+        });
+      }
+      await clock.advanceBy(2_000);
+      await manager.waitForAllIdle();
+
+      // Same user speaking in g-beta must NOT trigger g-alpha's thread
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-beta',
+          messageId: 'mgr-beta-alias',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+        }),
+      });
+      await clock.advanceBy(1_500);
+      await manager.waitForAllIdle();
+      expect(respondCalls).toBe(1);
+
+      // Alice answers in g-alpha -> triggers strong continuation and still loads scrolled mgr-sent-2 into context!
+      await clock.advanceBy(5_000);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-alpha',
+          messageId: 'mgr-a1-answer',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+        }),
+      });
+      await clock.advanceBy(1_500);
+      await manager.waitForAllIdle();
+
+      expect(respondCalls).toBe(2);
+      expect(sends).toHaveLength(4);
+      expect(reqs[1]?.messages.some((m) => m.messageId === 'mgr-sent-2')).toBe(true);
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await storage.close();
+    }
+  });
+
+  it('b41.106.1 (M7-1 repair): SpeakGate window & GroupSession context/replan preserve same-author parallel questions against unrelated chat', async () => {
+    // 1) Real SpeakGate window + GroupSession context (session.ts:2853) + replan context (session.ts:2836):
+    //    Same author asks q1 and q2; Bob quotes ONLY q1; Charlie sends unrelated chat.
+    //    q2 MUST remain unanswered so both SpeakGate (random=0.3) and GroupSession (random=0.99, intent='agreement') respond!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        cooldownMs: 0,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 2_000,
+            maxCoalesceMs: 6_000,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `par-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-par-sess'],
+        clock,
+        store: storage,
+        random: () => 0.3, // passes boosted 0.44 (q2 still open), fails 0.14 (if q2 falsely cleared)
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-par-sess',
+        selfUserId: 'bot-mio',
+        store: storage,
+        speakGate,
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '另一个配置文件问题看这里' }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99, // would drop if GroupSession thought all questions were answered (isPostResponse=true)
+      });
+
+      try {
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-par-sess',
+            messageId: 'par-s-q1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '日志在哪查看？' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-par-sess',
+            messageId: 'par-s-q2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() + 100,
+            segments: [{ type: 'text', text: '环境变量怎么配置？' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-par-sess',
+            messageId: 'par-s-ans-q1',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            replyToMessageId: 'par-s-q1',
+            timestamp: clock.now() + 200,
+            segments: [
+              { type: 'reply', messageId: 'par-s-q1' },
+              { type: 'text', text: '日志在 logs 目录' },
+            ],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-par-sess',
+            messageId: 'par-s-unrelated',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: clock.now() + 300,
+            segments: [{ type: 'text', text: '晚上吃烤肉' }],
+          }),
+        });
+
+        await clock.advanceBy(2_000);
+        await session.waitForTurnIdle();
+        expect(respondCalls).toBe(1);
+        expect(sends).toHaveLength(1);
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+
+    // 2) Direct GroupSession context check (debounceMs=0 so trigger is unrelated statement -> tests session.ts:2853)
+    //    AND typing replan context check (tests session.ts:2836):
+    {
+      const clock = new ManualClock(BASE_TIME + 50_000);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        cooldownMs: 0,
+        replanNewMessageThreshold: 2,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 200,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 200,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `ctx-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-ctx-par'],
+        clock,
+        store: storage,
+        random: () => 0.05, // triggers directly even on plain statement
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-ctx-par',
+        selfUserId: 'bot-mio',
+        store: storage,
+        speakGate,
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: `第${respondCalls}版回复` }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99, // drops if isPostResponse becomes true
+      });
+
+      try {
+        await storage.insertMessage(
+          makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-q1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() - 3_000,
+            segments: [{ type: 'text', text: '日志在哪？' }],
+          }),
+        );
+        await storage.insertMessage(
+          makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-q2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() - 2_000,
+            segments: [{ type: 'text', text: '配置怎么改？' }],
+          }),
+        );
+        await storage.insertMessage(
+          makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-ans-q1',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            replyToMessageId: 'ctx-q1',
+            timestamp: clock.now() - 1_000,
+            segments: [
+              { type: 'reply', messageId: 'ctx-q1' },
+              { type: 'text', text: '在 logs 里' },
+            ],
+          }),
+        );
+
+        // Plain trigger -> hits session.ts:2853 hasPriorResponseInContext(..., preserveParallelQuestions)
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-trigger-plain',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '大家晚上好' }],
+          }),
+        });
+        await clock.advanceBy(250);
+        await session.waitForTurnIdle();
+        expect(respondCalls).toBe(1);
+        expect(sends).toHaveLength(1);
+
+        // Replan context check (session.ts:2836):
+        // Trigger on ctx-q3 + ctx-q4 (both u-alice), enter typing, then during typing Bob quotes ONLY ctx-q3 + Charlie unrelated -> replan!
+        await clock.advanceBy(1_000);
+        await storage.insertMessage(
+          makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-q3',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() - 500,
+            segments: [{ type: 'text', text: '报错码 500 啥意思？' }],
+          }),
+        );
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-q4',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '要重启吗？' }],
+          }),
+        });
+        await clock.flush();
+        expect(session.getState()).toBe('typing');
+
+        // During typing (firstDelay=200ms), Bob quotes ctx-q3 and Charlie sends plain chat -> replan triggers!
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-ans-q3',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            replyToMessageId: 'ctx-q3',
+            timestamp: clock.now() + 50,
+            segments: [
+              { type: 'reply', messageId: 'ctx-q3' },
+              { type: 'text', text: '500 是服务端异常' },
+            ],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-ctx-par',
+            messageId: 'ctx-chat-replan',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: clock.now() + 80,
+            segments: [{ type: 'text', text: '我先去拿快递' }],
+          }),
+        });
+        await clock.advanceBy(250);
+        await session.waitForTurnIdle();
+        expect(respondCalls).toBe(3); // v1 + v2 replan (NOT dropped by postResponseIntentRetention)
+        expect(sends).toHaveLength(2);
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+  });
+
+  it('b41.106.1 (critic hypothesis 1): drains & re-verifies queued strong continuation after concurrent mention turn timeout and makes session idle-evictable', async () => {
+    const silentTurnResult: ResponderTurnResult = {
+      outcome: 'stay_silent',
+      firstOutcome: 'stay_silent',
+      finalOutcome: 'stay_silent',
+      retried: false,
+      protocolMode: 'tools',
+      messages: [],
+      llmCalled: true,
+    };
+    const setupTimeoutCase = async (options: { expireBeforeTimeout: boolean }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        turnTimeoutMs: 2_000,
+        sessionIdleTtlMs: 5_000,
+        conversationContinuation: {
+          ...defaults.conversationContinuation,
+          enabled: true,
+          ttlMs: options.expireBeforeTimeout ? 1_500 : 30_000,
+        },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 500,
+            maxCoalesceMs: 1_500,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const hangBob = Promise.withResolvers<ResponderTurnResult>();
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `h1-sent-${sends.length}` });
+        },
+        getMemberInfo: (groupId: string, userId: string) =>
+          Promise.resolve(
+            groupId === 'g-h1' && (userId === 'u-alice' || userId === 'u-bob')
+              ? { groupId, userId, nickname: userId }
+              : null,
+          ),
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-h1'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const manager = new GroupSessionManager({
+        adapter,
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const qItem = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'h1-a0' },
+                'h1-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (req.triggerMessage.sender.userId === 'u-bob') {
+              return hangBob.promise;
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: 'Mac 重启没用可以看下权限' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        allowedGroups: ['g-h1'],
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        // 1) Alice @mio -> bot sends question h1-sent-1 (opens thread for Alice)
+        await manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h1',
+            messageId: 'h1-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await clock.advanceBy(50);
+        await manager.waitForAllIdle();
+        expect(sends).toHaveLength(1);
+
+        // 2) Bob @mio -> enters thinking and hangs past turnTimeoutMs (pendingMentions stays empty)
+        await clock.advanceBy(200);
+        await manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h1',
+            messageId: 'h1-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '帮我看段代码' },
+            ],
+          }),
+        });
+        expect(manager.getSession('g-h1')?.getState()).toBe('thinking');
+
+        // 3) While Bob's turn is thinking, Alice sends strong continuation -> queued into pendingContinuations
+        await clock.advanceBy(200);
+        await manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h1',
+            messageId: 'h1-alice-cont',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+
+        // 4) Bob's turn times out -> queued continuation MUST drain, re-verify, and leave session evictable
+        await clock.advanceBy(2_000);
+        await clock.advanceBy(600);
+        await manager.waitForAllIdle();
+
+        const session = manager.getSession('g-h1');
+        expect(session).toBeDefined();
+        expect(session?.isIdleEvictable()).toBe(true);
+
+        // 5) Advance past sessionIdleTtlMs -> GroupSessionManager idle sweep timer MUST evict it cleanly
+        await clock.advanceBy(5_500);
+        expect(manager.getSession('g-h1')).toBeUndefined();
+
+        return { respondCalls, sends };
+      } finally {
+        hangBob.resolve(silentTurnResult);
+        await manager.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    };
+
+    const validCase = await setupTimeoutCase({ expireBeforeTimeout: false });
+    expect(validCase.respondCalls).toBe(3); // Alice q + Bob hung + Alice continuation drained!
+    expect(validCase.sends).toHaveLength(2);
+
+    const expiredCase = await setupTimeoutCase({ expireBeforeTimeout: true });
+    expect(expiredCase.respondCalls).toBe(2); // Alice q + Bob hung; expired continuation re-verified & skipped!
+    expect(expiredCase.sends).toHaveLength(1);
+  });
+
+  it('b41.106.1 (critic hypothesis 2): recall of bot question or anchor during thinking discards strong continuation without replan, and new direct mention clears stale continuation links', async () => {
+    const silentTurnResult: ResponderTurnResult = {
+      outcome: 'stay_silent',
+      firstOutcome: 'stay_silent',
+      finalOutcome: 'stay_silent',
+      retried: false,
+      protocolMode: 'tools',
+      messages: [],
+      llmCalled: true,
+    };
+    // Part A: Bot question recalled during thinking -> MUST NOT replan v2 or send
+    // Part B: Thread anchor recalled during thinking -> MUST NOT replan v2 or send
+    for (const recallTarget of ['bot_question', 'anchor'] as const) {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        contextInvalidationAction: 'replan',
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const holdThinking = Promise.withResolvers<ResponderTurnResult>();
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `h2-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-h2'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-h2',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice'],
+        groupMemberIds: ['u-alice'],
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const qItem = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'h2-a0' },
+                'h2-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              return holdThinking.promise;
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '不应凭借已撤回证据重规划发送' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2',
+            messageId: 'h2-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序崩溃了' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+        expect(sends).toHaveLength(1);
+
+        // Alice replies quoting her own anchor h2-a0 -> strong_continuation enters thinking
+        await clock.advanceBy(1_000);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2',
+            messageId: 'h2-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'h2-a0',
+            timestamp: clock.now(),
+            segments: [
+              { type: 'reply', messageId: 'h2-a0' },
+              { type: 'text', text: 'Mac，重启也没用' },
+            ],
+          }),
+        });
+        await clock.flush();
+        expect(session.getState()).toBe('thinking');
+        expect(respondCalls).toBe(2);
+
+        // Recall bot's question (h2-sent-1) or anchor (h2-a0) BEFORE sending -> MUST discard without replanning!
+        await session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-h2',
+          messageId: recallTarget === 'bot_question' ? 'h2-sent-1' : 'h2-a0',
+          timestamp: clock.now() + 100,
+        });
+        holdThinking.resolve(silentTurnResult);
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+
+        expect(respondCalls).toBe(2); // MUST NOT trigger v2 replan!
+        expect(sends).toHaveLength(1);
+      } finally {
+        holdThinking.resolve(silentTurnResult);
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+
+    // Part C: New @mio direct mention takes over strong continuation turn -> clears stale continuation links
+    // so recalling old anchor/bot-question/old-continuation no longer kills the new direct-mention turn!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        contextMessages: 2, // Old anchor/bot-question/old-continuation scroll out of Bob takeover's context window
+        contextInvalidationAction: 'replan',
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 20,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 20,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const reqs: RespondTurnInput[] = [];
+      const holdV1 = Promise.withResolvers<ResponderTurnResult>();
+      const holdV2 = Promise.withResolvers<ResponderTurnResult>();
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `h2c-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-h2c'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-h2c',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob'],
+        groupMemberIds: ['u-alice', 'u-bob'],
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            reqs.push(req);
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const qItem = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'h2c-a0' },
+                'h2c-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              return holdV1.promise;
+            }
+            return holdV2.promise;
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        // Turn 1: Alice @mio -> bot sends question h2c-sent-1
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2c',
+            messageId: 'h2c-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await clock.advanceBy(30);
+        await session.waitForTurnIdle();
+
+        // Turn 2 v1: Alice strong continuation -> thinking
+        await clock.advanceBy(1_000);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2c',
+            messageId: 'h2c-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'h2c-a0',
+            timestamp: clock.now(),
+            segments: [
+              { type: 'reply', messageId: 'h2c-a0' },
+              { type: 'text', text: 'Mac，重启也没用' },
+            ],
+          }),
+        });
+        await clock.flush();
+        expect(respondCalls).toBe(2);
+
+        // Bob sends @mio after a buffer message (so h2c-a0/h2c-sent-1/h2c-a1 scroll out of contextMessages=2)
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2c',
+            messageId: 'h2c-buf-1',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 30,
+            segments: [{ type: 'text', text: '我也来看看配置' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h2c',
+            messageId: 'h2c-bob-takeover',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 50,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '先帮我看下端口配置' },
+            ],
+          }),
+        });
+        holdV1.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '旧计划' }],
+          llmCalled: true,
+        });
+        await clock.flush();
+        expect(respondCalls).toBe(3); // Bob takeover v2 is now thinking!
+        // Stale continuation question/anchors MUST NOT be injected into Bob takeover's context
+        expect(reqs[2]?.messages.some((m) => m.messageId === 'h2c-sent-1')).toBe(false);
+        expect(reqs[2]?.messages.some((m) => m.messageId === 'h2c-a0')).toBe(false);
+
+        // Now recall old anchor h2c-a0, old bot question h2c-sent-1, AND old continuation h2c-a1
+        // Bob's v2 turn MUST NOT be killed by old continuation links!
+        await session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-h2c',
+          messageId: 'h2c-a0',
+          timestamp: clock.now() + 60,
+        });
+        await session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-h2c',
+          messageId: 'h2c-sent-1',
+          timestamp: clock.now() + 65,
+        });
+        await session.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-h2c',
+          messageId: 'h2c-a1',
+          timestamp: clock.now() + 70,
+        });
+        holdV2.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '默认监听 3000 端口' }],
+          llmCalled: true,
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+
+        expect(sends).toHaveLength(2);
+        expect(sends[1]?.message.segments).toContainEqual({
+          type: 'text',
+          text: '默认监听 3000 端口',
+        });
+      } finally {
+        holdV1.resolve(silentTurnResult);
+        holdV2.resolve(silentTurnResult);
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+  });
+
+  it('b41.106.1 (critic hypothesis 3 & safety): avoids replaying queued continuation already answered via confirmed replan replyTo, never clears threads on read/failed-send/same-user-only, and allows multi-bubble question replan', async () => {
+    const silentTurnResult: ResponderTurnResult = {
+      outcome: 'stay_silent',
+      firstOutcome: 'stay_silent',
+      finalOutcome: 'stay_silent',
+      retried: false,
+      protocolMode: 'tools',
+      messages: [],
+      llmCalled: true,
+    };
+    // Part A: Replan in Bob's turn explicitly replyTo Alice's queued continuation AND confirms -> NO replay, thread resolved!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        replanNewMessageThreshold: 2,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const holdBobV1 = Promise.withResolvers<ResponderTurnResult>();
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `h3-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-h3'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-h3',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob'],
+        groupMemberIds: ['u-alice', 'u-bob'],
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const qItem = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'h3-a0' },
+                'h3-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              return holdBobV1.promise;
+            }
+            // Replan v2 explicitly answers Alice's queued continuation via replyToMessageId
+            const replyAlice = markResolvedReplyTarget(
+              {
+                text: 'Mac 的话试试重装权限描述文件',
+                atUserId: 'u-alice',
+                replyToMessageId: 'h3-alice-cont',
+              },
+              'h3-alice-cont',
+            ) as ValidatedReplyItem;
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [replyAlice],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h3',
+            messageId: 'h3-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+
+        // Bob @mio starts Turn 2 thinking
+        await clock.advanceBy(500);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h3',
+            messageId: 'h3-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '看下这行配置' },
+            ],
+          }),
+        });
+        await clock.flush();
+
+        // Alice sends strong continuation + Bob sends one more chat hitting replanNewMessageThreshold=2
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h3',
+            messageId: 'h3-alice-cont',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() + 10,
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-h3',
+            messageId: 'h3-bob-extra',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 20,
+            segments: [{ type: 'text', text: '顺便看下顺便' }],
+          }),
+        });
+        holdBobV1.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '旧计划' }],
+          llmCalled: true,
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+
+        // Replan v2 answered Alice's h3-alice-cont with replyTo AND confirmed -> NO replay Turn 3!
+        expect(respondCalls).toBe(3);
+        expect(sends).toHaveLength(2);
+        expect(sends[1]?.message.replyTo).toBe('h3-alice-cont');
+        expect(speakGate.getContinuationSnapshot('sim', 'g-h3').openThreads).toHaveLength(0);
+      } finally {
+        holdBobV1.resolve(silentTurnResult);
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+
+    // Part B: Negative controls — merely reading in replan OR failed send OR replying only to Bob OR same-user other threads MUST NOT falsely clear open threads!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        maxBotMessagesPerMinute: 20,
+        replanNewMessageThreshold: 2,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let failNextSend = false;
+      let gateRandomValue = 0.99;
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          if (failNextSend) {
+            failNextSend = false;
+            return Promise.reject(
+              new RejectedError({ reason: 'other', retryable: false, message: 'reject' }),
+            );
+          }
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `neg-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-neg'],
+        clock,
+        store: storage,
+        random: () => gateRandomValue,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const holdV1 = Promise.withResolvers<ResponderTurnResult>();
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-neg',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob'],
+        groupMemberIds: ['u-alice', 'u-bob'],
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const q1 = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'neg-a0-1' },
+                'neg-a0-1',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [q1],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              const q2 = markResolvedReplyTarget(
+                { text: '方便贴下错误码吗？', atUserId: 'u-alice', replyToMessageId: 'neg-a0-2' },
+                'neg-a0-2',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [q2],
+                llmCalled: true,
+              });
+            }
+            if (req.triggerMessage.messageId === 'neg-alice-ans-q1') {
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [{ text: 'Mac 我记下了' }],
+                llmCalled: true,
+              });
+            }
+            if (req.triggerMessage.messageId === 'neg-alice-casual') {
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [{ text: '确实挺冷的' }],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 5) {
+              return holdV1.promise;
+            }
+            if (respondCalls === 6) {
+              // Bob replan tries replyTo neg-alice-cont2, but send FAILS!
+              const failTarget = markResolvedReplyTarget(
+                { text: '尝试回复', atUserId: 'u-alice', replyToMessageId: 'neg-alice-cont2' },
+                'neg-alice-cont2',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [failTarget],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '已收到错误码' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        // Open TWO threads for Alice: q1 (anchor neg-a0-1) and q2 (anchor neg-a0-2)
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-a0-1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序打不开' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+
+        await clock.advanceBy(200);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-a0-2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '日志好像报错了' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+        expect(speakGate.getContinuationSnapshot('sim', 'g-neg').openThreads).toHaveLength(2);
+
+        // 1) Alice answers ONLY q1 by quoting neg-a0-1 -> bot replies to Alice -> q2 MUST STAY OPEN (not wiped by same-user!)
+        await clock.advanceBy(500);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-alice-ans-q1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'neg-a0-1',
+            timestamp: clock.now(),
+            segments: [
+              { type: 'reply', messageId: 'neg-a0-1' },
+              { type: 'text', text: 'Mac 系统' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+        expect(
+          speakGate
+            .getContinuationSnapshot('sim', 'g-neg')
+            .openThreads.map((t) => t.questionMessageId),
+        ).toEqual(['neg-sent-2']);
+
+        // 2) Same user Alice sends unrelated casual chat (passes random=0.05) -> bot replies -> q2 MUST STILL STAY OPEN!
+        gateRandomValue = 0.05;
+        await clock.advanceBy(500);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-alice-casual',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: '今天降温了有点冷' }],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+        gateRandomValue = 0.99;
+        expect(
+          speakGate
+            .getContinuationSnapshot('sim', 'g-neg')
+            .openThreads.map((t) => t.questionMessageId),
+        ).toEqual(['neg-sent-2']);
+
+        // 3) Bob's turn replans and reads Alice's neg-alice-cont2, sends replyTo neg-alice-cont2 which FAILS!
+        //    Unconfirmed send MUST NOT clear q2, so end-of-turn drain still responds to neg-alice-cont2!
+        await clock.advanceBy(500);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '帮我看个问题' },
+            ],
+          }),
+        });
+        await clock.flush();
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-alice-cont2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() + 10,
+            segments: [{ type: 'text', text: 'mio，错误码是 EACCES' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-neg',
+            messageId: 'neg-bob-noise',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 20,
+            segments: [{ type: 'text', text: '顺便看下' }],
+          }),
+        });
+        failNextSend = true;
+        holdV1.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '旧计划' }],
+          llmCalled: true,
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+        // Failed replan send did NOT discard neg-alice-cont2 -> drained & answered cleanly on next turn!
+        expect(respondCalls).toBe(7);
+        expect(
+          sends.some((s) =>
+            s.message.segments.some((seg) => seg.type === 'text' && seg.text === '已收到错误码'),
+          ),
+        ).toBe(true);
+      } finally {
+        holdV1.resolve(silentTurnResult);
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+
+    // Part B2: Replan in Bob's turn merely READS Alice's queued continuation (replies ONLY to Bob) -> MUST NOT clear thread or skip Alice's continuation!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        replanNewMessageThreshold: 2,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const holdBobV1 = Promise.withResolvers<ResponderTurnResult>();
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `read-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-read-only'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-read-only',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob'],
+        groupMemberIds: ['u-alice', 'u-bob'],
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const qItem = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'ro-a0' },
+                'ro-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              return holdBobV1.promise;
+            }
+            if (respondCalls === 3) {
+              // Bob replan reads ro-alice-cont in context, but ONLY replies to Bob!
+              expect(req.messages.some((m) => m.messageId === 'ro-alice-cont')).toBe(true);
+              const replyBob = markResolvedReplyTarget(
+                { text: '乙先改下端口试试', atUserId: 'u-bob', replyToMessageId: 'ro-bob' },
+                'ro-bob',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [replyBob],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '收到甲是 Mac' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-read-only',
+            messageId: 'ro-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await clock.advanceBy(20);
+        await session.waitForTurnIdle();
+
+        await clock.advanceBy(500);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-read-only',
+            messageId: 'ro-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '端口报错' },
+            ],
+          }),
+        });
+        await clock.flush();
+
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-read-only',
+            messageId: 'ro-alice-cont',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now() + 10,
+            segments: [{ type: 'text', text: 'mio，Mac，重启也没用' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-read-only',
+            messageId: 'ro-bob-extra',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 20,
+            segments: [{ type: 'text', text: '我等等看' }],
+          }),
+        });
+        holdBobV1.resolve({
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: '旧计划' }],
+          llmCalled: true,
+        });
+        await clock.advanceBy(50);
+        await session.waitForTurnIdle();
+
+        expect(respondCalls).toBe(4); // v2 replied to Bob AND drained Alice's continuation cleanly!
+        expect(sends).toHaveLength(3);
+      } finally {
+        holdBobV1.resolve(silentTurnResult);
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+
+    // Part C: Multi-bubble v1 already sent Bubble 0 question, then replan in Bubble 1 typing IS reachable
+    //         and preserves open question thread when v2 sends a non-question for same trigger,
+    //         while resolving it when Alice's @mio takeover answer is confirmed!
+    {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        cooldownMs: 0,
+        replanNewMessageThreshold: 2,
+        maxBotMessagesPerMinute: 10,
+        conversationContinuation: { ...defaults.conversationContinuation, enabled: true },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: 0,
+            maxCoalesceMs: 0,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        nextDelayBaseMs: 200,
+        nextDelayPerCharMs: 0,
+        nextDelayMaxMs: 200,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      let respondCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `mb-sent-${sends.length}` });
+        },
+      };
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-mb-replan'],
+        clock,
+        store: storage,
+        random: () => 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const session = new GroupSession({
+        platform: 'sim',
+        groupId: 'g-mb-replan',
+        selfUserId: 'bot-mio',
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        allowedAtUserIds: ['u-alice', 'u-bob'],
+        groupMemberIds: ['u-alice', 'u-bob'],
+        responder: {
+          respond: (): Promise<ResponderTurnResult> => {
+            respondCalls += 1;
+            if (respondCalls === 1) {
+              const q0 = markResolvedReplyTarget(
+                { text: '用的什么系统？', atUserId: 'u-alice', replyToMessageId: 'mb-a0' },
+                'mb-a0',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [q0, { text: '顺便看下日志' }],
+                llmCalled: true,
+              });
+            }
+            if (respondCalls === 2) {
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [{ text: '我先记录着' }],
+                llmCalled: true,
+              });
+            }
+            // Second multi-bubble turn where Alice answers @mio during Bubble 1 typing -> v2 confirms non-question -> resolves thread!
+            if (respondCalls === 3) {
+              const q0 = markResolvedReplyTarget(
+                { text: '版本号多少？', atUserId: 'u-alice', replyToMessageId: 'mb-a2' },
+                'mb-a2',
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [q0, { text: '或者发截图' }],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: '14.5 收到，我排查下' }],
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        clock,
+        random: () => 0.99,
+      });
+
+      try {
+        // 1) Multi-bubble v1 sends Bubble 0 question (mb-sent-1), then Bob sends 2 chat messages during Bubble 1 typing -> replan v2!
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-mb-replan',
+            messageId: 'mb-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序报错' },
+            ],
+          }),
+        });
+        await clock.flush();
+        expect(sends).toHaveLength(1);
+        expect(session.getState()).toBe('typing');
+
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-mb-replan',
+            messageId: 'mb-bob-1',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 50,
+            segments: [{ type: 'text', text: '我这边也等等看' }],
+          }),
+        });
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-mb-replan',
+            messageId: 'mb-bob-2',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: clock.now() + 60,
+            segments: [{ type: 'text', text: '顺便水一句' }],
+          }),
+        });
+        await clock.advanceBy(250);
+        await session.waitForTurnIdle();
+        // Replan v2 ran and sent non-question "我先记录着"; mb-sent-1 MUST remain open!
+        expect(respondCalls).toBe(2);
+        expect(sends).toHaveLength(2);
+        expect(
+          speakGate
+            .getContinuationSnapshot('sim', 'g-mb-replan')
+            .openThreads.map((t) => t.questionMessageId),
+        ).toEqual(['mb-sent-1']);
+
+        // 2) Turn 2: multi-bubble v1 sends Bubble 0 question (mb-sent-3), then Alice @mio answers during Bubble 1 typing -> replan v2 confirms -> resolves mb-sent-3!
+        await clock.advanceBy(1_000);
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-mb-replan',
+            messageId: 'mb-a2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '还是 macOS 的问题' },
+            ],
+          }),
+        });
+        await clock.flush();
+        expect(sends).toHaveLength(3);
+        expect(session.getState()).toBe('typing');
+
+        await session.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-mb-replan',
+            messageId: 'mb-a2-ans',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'mb-sent-3',
+            timestamp: clock.now() + 50,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'reply', messageId: 'mb-sent-3' },
+              { type: 'text', text: '14.5' },
+            ],
+          }),
+        });
+        await clock.advanceBy(250);
+        await session.waitForTurnIdle();
+        expect(respondCalls).toBe(4);
+        expect(sends).toHaveLength(4);
+        // mb-sent-3 resolved by Alice's reply + confirmed v2 send!
+        expect(
+          speakGate
+            .getContinuationSnapshot('sim', 'g-mb-replan')
+            .openThreads.map((t) => t.questionMessageId),
+        ).not.toContain('mb-sent-3');
+      } finally {
+        await session.stop();
+        scheduler.stop();
+        await storage.close();
+      }
+    }
+  });
+
+  it('b41.106.2 (M7-2 GroupSession & Manager): covers delayed continuation, peer turn, pronoun/alias, homonym/relay, questioning, interleaved batch, preemption, recall, budget, timeout, invalid output, and cross-group isolation', async () => {
+    const silentTurnResult: ResponderTurnResult = {
+      outcome: 'stay_silent',
+      firstOutcome: 'stay_silent',
+      finalOutcome: 'stay_silent',
+      retried: false,
+      protocolMode: 'tools',
+      messages: [],
+      llmCalled: true,
+    };
+
+    interface JudgeModeConfig {
+      readonly semanticEnabled?: boolean;
+      readonly continuationEnabled?: boolean;
+      readonly debounceMs?: number;
+      readonly gateRandom?: number;
+      readonly sessionRandom?: number;
+      readonly timeoutMs?: number;
+      readonly maxCallsPerMinute?: number;
+      readonly dailyBudgetTokens?: number;
+      readonly reservedForMentionsRatio?: number;
+      readonly responderSilenceOnNonMention?: boolean;
+      readonly onJudgeRequest?: (
+        req: LlmChatRequest,
+        callIndex: number,
+      ) => Promise<LlmChatResponse> | LlmChatResponse;
+    }
+
+    const findCandidateRefByText = (userPrompt: string, snippet: string): string => {
+      const lines = userPrompt.split('\n');
+      for (const line of lines) {
+        if (line.includes('[待判]') && line.includes(snippet)) {
+          const m = /\[(m\d+)\s/.exec(line);
+          if (m?.[1] !== undefined) {
+            return m[1];
+          }
+        }
+      }
+      const fallback = /当前待判消息代号:\s*(m\d+)/.exec(userPrompt);
+      return fallback?.[1] ?? 'm1';
+    };
+
+    const setupM72 = async (opts: JudgeModeConfig = {}) => {
+      const clock = new ManualClock(BASE_TIME);
+      const storage = await SqliteStore.open({ path: ':memory:' });
+      const defaults = createDefaultBehaviorConfig();
+      const debounceMs = opts.debounceMs ?? 2_000;
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        maxBotMessagesPerMinute: 20,
+        cooldownMs: 30_000,
+        cooldownProbabilityFactor: 0.2,
+        conversationContinuation: {
+          ...defaults.conversationContinuation,
+          enabled: opts.continuationEnabled ?? true,
+          ttlMs: 120_000,
+        },
+        semanticJudgment: {
+          ...defaults.semanticJudgment,
+          enabled: opts.semanticEnabled ?? true,
+          recentBotWindowMs: 120_000,
+          timeoutMs: opts.timeoutMs ?? 3_000,
+          maxCallsPerMinute: opts.maxCallsPerMinute ?? 12,
+        },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs,
+            maxCoalesceMs: debounceMs * 3,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const logs: SessionLogEntry[] = [];
+      const judgeRequests: LlmChatRequest[] = [];
+      const responderInputs: RespondTurnInput[] = [];
+      let askQuestionNext = true;
+      let responderCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `m72-sent-${sends.length}` });
+        },
+      };
+      const budgetCfg = createDefaultBudgetConfig();
+      const budgetLedger = new BudgetLedger({
+        config: {
+          ...budgetCfg,
+          dailyTokens: opts.dailyBudgetTokens ?? budgetCfg.dailyTokens,
+          reservedForMentionsRatio:
+            opts.reservedForMentionsRatio ?? budgetCfg.reservedForMentionsRatio,
+        },
+        store: storage,
+        clock,
+      });
+      const gateClient: LlmClient = {
+        provider: 'fake-gate',
+        kind: 'openai',
+        model: 'gate-mini',
+        chat: async (req): Promise<LlmChatResponse> => {
+          judgeRequests.push(req);
+          if (opts.onJudgeRequest !== undefined) {
+            return await opts.onJudgeRequest(req, judgeRequests.length);
+          }
+          return {
+            text: JSON.stringify({
+              target: 'other_member',
+              topicRelation: 'unrelated',
+              evidenceStrength: 'none',
+              intent: 'chitchat',
+              decision: 'silent',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      };
+      const semanticJudge = new SemanticJudge({
+        config: behavior.semanticJudgment,
+        llmClient: gateClient,
+        budgetLedger,
+        clock,
+      });
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-alpha', 'g-beta'],
+        clock,
+        store: storage,
+        random: () => opts.gateRandom ?? 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const manager = new GroupSessionManager({
+        adapter,
+        botNickname: 'mio',
+        store: storage,
+        speakGate,
+        semanticJudge,
+        budgetLedger,
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            responderInputs.push(req);
+            responderCalls += 1;
+            if (askQuestionNext) {
+              askQuestionNext = false;
+              const qItem = markResolvedReplyTarget(
+                {
+                  text: '用的什么系统？',
+                  atUserId: req.triggerMessage.sender.userId,
+                  replyToMessageId: req.triggerMessage.messageId,
+                },
+                req.triggerMessage.messageId,
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            if (opts.responderSilenceOnNonMention && !req.isDirectMention) {
+              return Promise.resolve(silentTurnResult);
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: `已回应:${req.triggerMessage.messageId}` }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        allowedGroups: ['g-alpha', 'g-beta'],
+        clock,
+        random: () => opts.sessionRandom ?? 0.99,
+        onLog: (entry) => logs.push(entry),
+      });
+
+      return {
+        clock,
+        storage,
+        speakGate,
+        budgetLedger,
+        scheduler,
+        manager,
+        sends,
+        logs,
+        judgeRequests,
+        responderInputs,
+        getResponderCalls: () => responderCalls,
+        setAskQuestionNext: (val: boolean) => {
+          askQuestionNext = val;
+        },
+        cleanup: async () => {
+          await manager.stop();
+          scheduler.stop();
+          await storage.close();
+        },
+      };
+    };
+
+    // 1) Default disabled -> zero calls to gate judge
+    {
+      const h = await setupM72({ semanticEnabled: false, debounceMs: 0 });
+      try {
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'off-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序崩了' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+        await h.clock.advanceBy(20_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'off-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(0);
+        expect(h.getResponderCalls()).toBe(1);
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 2) Full positive & negative contrast in real GroupSessionManager:
+    //    - 20s delayed plain text answer after Bob interruption (interleaved window -> 1 judge call)
+    //    - Cross-group isolation (g-beta does not match g-alpha's open question)
+    //    - Plain-text turn to Bob, explicit @Bob, homonym, third-person relay -> 0 extra replies
+    //    - Pronoun, weak alias, direct questioning -> respond_now without forging @ or consuming mentionQuota
+    {
+      const h = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 2_000,
+        gateRandom: 0.99,
+        sessionRandom: 0.99,
+        onJudgeRequest: (req) => {
+          const userPrompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const pendingText = userPrompt
+            .split('\n')
+            .filter((line) => line.includes('[待判]'))
+            .join('\n');
+          if (pendingText.includes('重启也没用')) {
+            const ref = findCandidateRefByText(userPrompt, '重启也没用');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_thread_continuation',
+                evidenceStrength: 'strong',
+                intent: 'answer_question',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 100, outputTokens: 25, totalTokens: 125 },
+            };
+          }
+          if (pendingText.includes('你刚才说的命令参数')) {
+            const ref = findCandidateRefByText(userPrompt, '你刚才说的命令参数');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_topic_followup',
+                evidenceStrength: 'strong',
+                intent: 'clarification',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 90, outputTokens: 25, totalTokens: 115 },
+            };
+          }
+          if (pendingText.includes('mio 帮看下')) {
+            const ref = findCandidateRefByText(userPrompt, 'mio 帮看下');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'new_topic_to_bot',
+                evidenceStrength: 'strong',
+                intent: 'seek_help',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 90, outputTokens: 25, totalTokens: 115 },
+            };
+          }
+          if (pendingText.includes('不对吧')) {
+            const ref = findCandidateRefByText(userPrompt, '不对吧');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_topic_followup',
+                evidenceStrength: 'strong',
+                intent: 'direct_questioning',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 90, outputTokens: 25, totalTokens: 115 },
+            };
+          }
+          if (pendingText.includes('转述') || pendingText.includes('跟我说')) {
+            return {
+              text: JSON.stringify({
+                target: 'other_member',
+                topicRelation: 'talking_about_bot',
+                evidenceStrength: 'weak',
+                intent: 'third_party_relay',
+                decision: 'observe',
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 90, outputTokens: 20, totalTokens: 110 },
+            };
+          }
+          return {
+            text: JSON.stringify({
+              target: 'other_member',
+              topicRelation: 'unrelated',
+              evidenceStrength: 'none',
+              intent: 'chitchat',
+              decision: 'silent',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+
+      try {
+        // Direct @mio -> fast path (0 judge calls)
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(0);
+        expect(h.getResponderCalls()).toBe(1);
+
+        // +5s Bob unrelated interruption -> 0 judge calls
+        await h.clock.advanceBy(5_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-yi-noise',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '晚饭吃什么' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(0);
+
+        // Cross-group check in g-beta -> no open thread, no judge call
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-beta',
+            messageId: 'm-beta-plain',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(0);
+        expect(h.getResponderCalls()).toBe(1);
+
+        // +20s in g-alpha: Alice sends "Mac" + Bob interrupts "烧烤吧" + Alice adds "重启也没用" in SAME window!
+        // Merged into 1 judge call -> selects Alice's "重启也没用" -> 1 responder reply!
+        await h.clock.advanceBy(11_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-a1-part1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac' }],
+          }),
+        });
+        await h.clock.advanceBy(300);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-yi-interleave',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '烧烤吧' }],
+          }),
+        });
+        await h.clock.advanceBy(300);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-a1-part2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '重启也没用' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+
+        expect(h.judgeRequests).toHaveLength(1);
+        expect(h.getResponderCalls()).toBe(2);
+        expect(h.responderInputs[1]?.triggerMessage.messageId).toBe('m-a1-part2');
+        expect(h.responderInputs[1]?.isDirectMention).toBe(false);
+        expect(h.responderInputs[1]?.messages.some((m) => m.messageId === 'm72-sent-1')).toBe(true);
+        expect(h.sends).toHaveLength(2);
+        // Mention quota untouched by semantic judgment
+        expect(
+          h.speakGate
+            .getMentionQuotaTracker()
+            .checkQuota({ platform: 'sim', groupId: 'g-alpha', userId: 'u-alice' }, h.clock.now())
+            .remaining.user,
+        ).toBe(59);
+
+        // Pronoun follow-up inside recentBotWindowMs -> responds
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-pronoun',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '你刚才说的命令参数是哪个？' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(2);
+        expect(h.getResponderCalls()).toBe(3);
+
+        // Direct questioning -> responds
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-questioning',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '不对吧，新版根本没有这个参数' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(3);
+        expect(h.getResponderCalls()).toBe(4);
+
+        // Weak alias seek-help -> responds (not forged as @)
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-alias-help',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio 帮看下这个报错' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(4);
+        expect(h.getResponderCalls()).toBe(5);
+
+        // Negative controls:
+        // A) Explicit @other -> 0 judge calls, 0 responder calls
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-at-other',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'u-bob', name: '乙' },
+              { type: 'text', text: '晚上去哪吃？' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(4);
+        expect(h.getResponderCalls()).toBe(5);
+
+        // B) Homonym member named mio -> judge silent -> 0 responder calls
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-homonym-intro',
+            sender: { userId: 'u-homonym', nickname: 'mio' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '我买好奶茶了' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-homonym-call',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'mio帮我多拿一根吸管' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(5);
+
+        // C) Third-person relay -> judge observe -> 0 responder calls
+        await h.clock.advanceBy(3_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-relay',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '乙，刚才mio跟我说先查日志' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(5);
+
+        // D) Plain-text turn to Bob while bot has an open question to Alice -> judge silent -> 0 responder calls
+        h.setAskQuestionNext(true);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-a-reopen',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '还有个报错' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(50);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(6);
+
+        await h.clock.advanceBy(10_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'm-turn-to-bob-plain',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '乙，你晚上吃面还是吃饭？' }],
+          }),
+        });
+        await h.clock.advanceBy(2_000);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(6);
+
+        // Ensure logs contain ZERO raw message text ("不记录原文")
+        const serializedLogs = JSON.stringify(h.logs);
+        expect(serializedLogs).not.toContain('重启也没用');
+        expect(serializedLogs).not.toContain('你刚才说的命令参数');
+      } finally {
+        await h.cleanup();
+      }
+    }
+
+    // 3) Preemption by @bot, concurrent recall during judgment, and model stay_silent respect
+    {
+      const pendingJudge = Promise.withResolvers<LlmChatResponse>();
+      const h = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 0,
+        timeoutMs: 5_000,
+        onJudgeRequest: () => pendingJudge.promise,
+      });
+      try {
+        // Put bot in recent window via a direct mention first
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'p-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(1);
+
+        // Start hanging semantic judgment on Alice's ambiguous message
+        await h.clock.advanceBy(5_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'p-a1-ambig',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.flush();
+        expect(h.judgeRequests).toHaveLength(1);
+        expect(h.manager.getSession('g-alpha')?.getState()).toBe('thinking');
+
+        // Direct @mio arrives from Bob while semantic judgment is hanging -> MUST NOT BE BLOCKED!
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'p-bob-mention',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now() + 100,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '帮我看下权限' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(2);
+        expect(h.sends).toHaveLength(2);
+
+        // Late resolution of preempted semantic judge MUST NOT trigger extra reply
+        pendingJudge.resolve({
+          text: JSON.stringify({
+            target: 'me',
+            topicRelation: 'bot_thread_continuation',
+            evidenceStrength: 'strong',
+            intent: 'answer_question',
+            decision: 'respond_now',
+            targetMessageRef: 'm2',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await h.clock.flush();
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(2);
+        expect(h.sends).toHaveLength(2);
+      } finally {
+        pendingJudge.resolve({
+          text: '{}',
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await h.cleanup();
+      }
+    }
+
+    // 4) Concurrent recall aborts in-flight semantic judgment with 0 extra responder calls
+    {
+      const pendingJudge = Promise.withResolvers<LlmChatResponse>();
+      const h = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 0,
+        timeoutMs: 5_000,
+        onJudgeRequest: () => pendingJudge.promise,
+      });
+      try {
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rec-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '报错了' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+
+        await h.clock.advanceBy(5_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rec-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await h.clock.flush();
+        expect(h.judgeRequests).toHaveLength(1);
+
+        await h.manager.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-alpha',
+          messageId: 'rec-a1',
+          timestamp: h.clock.now() + 50,
+        });
+        pendingJudge.resolve({
+          text: JSON.stringify({
+            target: 'me',
+            topicRelation: 'bot_thread_continuation',
+            evidenceStrength: 'strong',
+            intent: 'answer_question',
+            decision: 'respond_now',
+            targetMessageRef: 'm3',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(1);
+        expect(h.sends).toHaveLength(1);
+      } finally {
+        pendingJudge.resolve({ text: '{}', toolCalls: [], stopReason: 'stop' });
+        await h.cleanup();
+      }
+    }
+
+    // 5) Timeout, invalid output, unreliable output, and non-mention budget exhaustion degrade to 0 extra sends (even with random=0.01!),
+    //    and Responder stay_silent veto is never bypassed!
+    {
+      const hTimeout = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 0,
+        timeoutMs: 300,
+        gateRandom: 0.01,
+        sessionRandom: 0.01,
+        onJudgeRequest: () =>
+          new Promise<LlmChatResponse>(() => {
+            // Hang past timeoutMs
+          }),
+      });
+      try {
+        await hTimeout.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'to-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hTimeout.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开' },
+            ],
+          }),
+        });
+        await hTimeout.clock.advanceBy(20);
+        await hTimeout.manager.waitForAllIdle();
+
+        await hTimeout.clock.advanceBy(5_000);
+        await hTimeout.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'to-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hTimeout.clock.now(),
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await hTimeout.clock.advanceBy(350);
+        await hTimeout.manager.waitForAllIdle();
+        expect(hTimeout.getResponderCalls()).toBe(1);
+        expect(hTimeout.sends).toHaveLength(1);
+        expect(
+          hTimeout.logs.some(
+            (l) => l.kind === 'gate_decision' && l.data?.['reason'] === 'semantic_timeout',
+          ),
+        ).toBe(true);
+      } finally {
+        await hTimeout.cleanup();
+      }
+
+      // Invalid output + Responder silence veto + non-mention budget exhaustion
+      const hInvalid = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 0,
+        gateRandom: 0.01,
+        sessionRandom: 0.01,
+        responderSilenceOnNonMention: true,
+        onJudgeRequest: (req, idx) => {
+          if (idx === 1) {
+            return { text: 'not json', toolCalls: [], stopReason: 'stop' };
+          }
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const ref = findCandidateRefByText(prompt, 'mio 帮看下');
+          return {
+            text: JSON.stringify({
+              target: 'me',
+              topicRelation: 'new_topic_to_bot',
+              evidenceStrength: 'strong',
+              intent: 'seek_help',
+              decision: 'respond_now',
+              targetMessageRef: ref,
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+      try {
+        await hInvalid.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'inv-1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hInvalid.clock.now(),
+            segments: [{ type: 'text', text: 'mio 帮看下' }],
+          }),
+        });
+        await hInvalid.manager.waitForAllIdle();
+        expect(hInvalid.getResponderCalls()).toBe(0);
+        expect(hInvalid.sends).toHaveLength(0);
+
+        // Call 2: judge returns strong respond_now -> Responder called -> Responder chooses stay_silent -> 0 sends!
+        hInvalid.setAskQuestionNext(false);
+        await hInvalid.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'inv-2',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hInvalid.clock.now() + 1_000,
+            segments: [{ type: 'text', text: 'mio 帮看下' }],
+          }),
+        });
+        await hInvalid.manager.waitForAllIdle();
+        expect(hInvalid.getResponderCalls()).toBe(1);
+        expect(hInvalid.sends).toHaveLength(0);
+      } finally {
+        await hInvalid.cleanup();
+      }
+
+      // Budget exhaustion blocks semantic judge while preserving direct mention reserve
+      const hBudget = await setupM72({
+        semanticEnabled: true,
+        debounceMs: 0,
+        dailyBudgetTokens: 1_000,
+        reservedForMentionsRatio: 0.3, // non-mention limit = 700
+      });
+      try {
+        const res = await hBudget.budgetLedger.reserveForAttempt({
+          platform: 'sim',
+          groupId: 'g-alpha',
+          isMention: false,
+          estimatedInputTokens: 400,
+          maxOutputTokens: 100,
+        });
+        expect(res.allowed).toBe(true);
+        if (res.allowed) {
+          await hBudget.budgetLedger.settleWithUsage(res.reservation, {
+            inputTokens: 650,
+            outputTokens: 60,
+            totalTokens: 710,
+          });
+        }
+        await hBudget.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'bud-nonmention',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hBudget.clock.now(),
+            segments: [{ type: 'text', text: 'mio 帮看下' }],
+          }),
+        });
+        await hBudget.manager.waitForAllIdle();
+        expect(hBudget.judgeRequests).toHaveLength(0);
+        expect(hBudget.getResponderCalls()).toBe(0);
+
+        // Direct @mio still works via reservedForMentionsRatio!
+        await hBudget.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'bud-mention',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hBudget.clock.now() + 100,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '你在吗' },
+            ],
+          }),
+        });
+        await hBudget.manager.waitForAllIdle();
+        expect(hBudget.getResponderCalls()).toBe(1);
+        expect(hBudget.sends).toHaveLength(1);
+      } finally {
+        await hBudget.cleanup();
+      }
+    }
+
+    // 6) Works with conversationContinuation=false & semanticJudgment=true, and drains weak candidate arriving mid-active-turn
+    {
+      const hOnly = await setupM72({
+        continuationEnabled: false,
+        semanticEnabled: true,
+        debounceMs: 0,
+        onJudgeRequest: (req) => {
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const pending = prompt
+            .split('\n')
+            .filter((l) => l.includes('[待判]'))
+            .join('\n');
+          if (pending.includes('Mac')) {
+            const ref = findCandidateRefByText(prompt, 'Mac');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_thread_continuation',
+                evidenceStrength: 'strong',
+                intent: 'answer_question',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+            };
+          }
+          return {
+            text: JSON.stringify({
+              target: 'other_member',
+              topicRelation: 'unrelated',
+              evidenceStrength: 'none',
+              intent: 'chitchat',
+              decision: 'silent',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+      try {
+        await hOnly.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'only-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hOnly.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await hOnly.manager.waitForAllIdle();
+        expect(hOnly.speakGate.getContinuationSnapshot('sim', 'g-alpha').openThreads).toHaveLength(
+          0,
+        );
+
+        // Unrelated Bob chatter does NOT invoke judge
+        await hOnly.clock.advanceBy(5_000);
+        await hOnly.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'only-bob-noise',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: hOnly.clock.now(),
+            segments: [{ type: 'text', text: '今晚吃火锅' }],
+          }),
+        });
+        await hOnly.manager.waitForAllIdle();
+        expect(hOnly.judgeRequests).toHaveLength(0);
+
+        // 20s later Alice sends 1-word "Mac" -> caught via recentBotQuestionTargetUserIds -> judged & answered!
+        await hOnly.clock.advanceBy(15_000);
+        await hOnly.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'only-a1',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hOnly.clock.now(),
+            segments: [{ type: 'text', text: 'Mac' }],
+          }),
+        });
+        await hOnly.manager.waitForAllIdle();
+        expect(hOnly.judgeRequests).toHaveLength(1);
+        expect(hOnly.getResponderCalls()).toBe(2);
+        expect(hOnly.sends).toHaveLength(2);
+      } finally {
+        await hOnly.cleanup();
+      }
+    }
+  });
+
+  it('b41.106.2 (M7-2 repair): queues non-mention semantic candidates arriving during in-flight semantic judgment without dropping, duplicating, or breaking preemption/recall/edit', async () => {
+    const findCandidateRefByText = (userPrompt: string, snippet: string): string => {
+      const lines = userPrompt.split('\n');
+      for (const line of lines) {
+        if (line.includes('[待判]') && line.includes(snippet)) {
+          const m = /\[(m\d+)\s/.exec(line);
+          if (m?.[1] !== undefined) {
+            return m[1];
+          }
+        }
+      }
+      const fallback = /当前待判消息代号:\s*(m\d+)/.exec(userPrompt);
+      return fallback?.[1] ?? 'm1';
+    };
+
+    const setupRepair = async (opts: {
+      readonly continuationEnabled: boolean;
+      readonly debounceMs: number;
+      readonly onJudgeRequest: (
+        req: LlmChatRequest,
+        callIndex: number,
+      ) => Promise<LlmChatResponse> | LlmChatResponse;
+      readonly gateRandom?: number;
+      readonly mentionQuotaPerUser?: number;
+      readonly getMessageHook?: (msgId: string) => Promise<void>;
+    }) => {
+      const clock = new ManualClock(BASE_TIME);
+      const rawStore = await SqliteStore.open({ path: ':memory:' });
+      const store: Store = opts.getMessageHook
+        ? {
+            ...rawStore,
+            insertMessage: rawStore.insertMessage.bind(rawStore),
+            recallMessage: rawStore.recallMessage.bind(rawStore),
+            updateMessage: rawStore.updateMessage.bind(rawStore),
+            recentMessages: rawStore.recentMessages.bind(rawStore),
+            searchText: rawStore.searchText.bind(rawStore),
+            upsertMedia: rawStore.upsertMedia.bind(rawStore),
+            getMedia: rawStore.getMedia.bind(rawStore),
+            getBudgetUsage: rawStore.getBudgetUsage.bind(rawStore),
+            getBudgetDaySummary: rawStore.getBudgetDaySummary.bind(rawStore),
+            reserveBudget: rawStore.reserveBudget.bind(rawStore),
+            settleBudget: rawStore.settleBudget.bind(rawStore),
+            reconcileStaleBudgetReservations:
+              rawStore.reconcileStaleBudgetReservations.bind(rawStore),
+            close: rawStore.close.bind(rawStore),
+            getMessage: async (params) => {
+              await opts.getMessageHook!(params.messageId);
+              return rawStore.getMessage(params);
+            },
+          }
+        : rawStore;
+      const defaults = createDefaultBehaviorConfig();
+      const behavior: BehaviorConfig = {
+        ...defaults,
+        aliases: ['mio'],
+        mentionDebounceMs: 0,
+        maxBotMessagesPerMinute: 20,
+        cooldownMs: 30_000,
+        cooldownProbabilityFactor: 0.2,
+        mentionQuota: {
+          ...defaults.mentionQuota,
+          perUser: opts.mentionQuotaPerUser ?? defaults.mentionQuota.perUser,
+        },
+        conversationContinuation: {
+          ...defaults.conversationContinuation,
+          enabled: opts.continuationEnabled,
+          ttlMs: 120_000,
+        },
+        semanticJudgment: {
+          ...defaults.semanticJudgment,
+          enabled: true,
+          recentBotWindowMs: 120_000,
+          timeoutMs: 10_000,
+          maxCallsPerMinute: 12,
+        },
+        tiers: {
+          ...defaults.tiers,
+          normal: {
+            allowNonMention: true,
+            baseProbability: 0.14,
+            debounceMs: opts.debounceMs,
+            maxCoalesceMs: opts.debounceMs * 3,
+          },
+        },
+      };
+      const humanize = {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+        atProbabilityWhenMentioned: 1,
+        replyProbabilityWhenMentioned: 1,
+      };
+      const sends: Array<{ groupId: string; message: OutgoingMessage }> = [];
+      const logs: SessionLogEntry[] = [];
+      const judgeRequests: LlmChatRequest[] = [];
+      const responderInputs: RespondTurnInput[] = [];
+      let askQuestionNext = true;
+      let responderCalls = 0;
+
+      const adapter = {
+        platform: 'sim' as const,
+        selfUserId: 'bot-mio',
+        onEvent: () => () => undefined,
+        sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+          sends.push({ groupId, message });
+          return Promise.resolve({ messageId: `rep-sent-${sends.length}` });
+        },
+      };
+      const budgetLedger = new BudgetLedger({
+        config: createDefaultBudgetConfig(),
+        store,
+        clock,
+      });
+      const gateClient: LlmClient = {
+        provider: 'fake-gate',
+        kind: 'openai',
+        model: 'gate-mini',
+        chat: async (req): Promise<LlmChatResponse> => {
+          judgeRequests.push(req);
+          return await opts.onJudgeRequest(req, judgeRequests.length);
+        },
+      };
+      const semanticJudge = new SemanticJudge({
+        config: behavior.semanticJudgment,
+        llmClient: gateClient,
+        budgetLedger,
+        clock,
+      });
+      const speakGate = new SpeakGate({
+        selfUserId: 'bot-mio',
+        behavior,
+        allowedGroups: ['g-alpha'],
+        clock,
+        store,
+        random: () => opts.gateRandom ?? 0.99,
+      });
+      const scheduler = new SendScheduler({
+        adapter,
+        clock,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+      });
+      const manager = new GroupSessionManager({
+        adapter,
+        botNickname: 'mio',
+        store,
+        speakGate,
+        semanticJudge,
+        budgetLedger,
+        responder: {
+          respond: (req): Promise<ResponderTurnResult> => {
+            responderInputs.push(req);
+            responderCalls += 1;
+            if (askQuestionNext) {
+              askQuestionNext = false;
+              const qItem = markResolvedReplyTarget(
+                {
+                  text: '用的什么系统？',
+                  atUserId: req.triggerMessage.sender.userId,
+                  replyToMessageId: req.triggerMessage.messageId,
+                },
+                req.triggerMessage.messageId,
+              ) as ValidatedReplyItem;
+              return Promise.resolve({
+                outcome: 'send_messages',
+                firstOutcome: 'send_messages',
+                finalOutcome: 'send_messages',
+                retried: false,
+                protocolMode: 'tools',
+                messages: [qItem],
+                llmCalled: true,
+              });
+            }
+            return Promise.resolve({
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: `已处理:${req.triggerMessage.messageId}` }],
+              intent: 'agreement',
+              llmCalled: true,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior,
+        humanize,
+        allowedGroups: ['g-alpha'],
+        clock,
+        random: () => 0.99,
+        onLog: (entry) => logs.push(entry),
+      });
+
+      return {
+        clock,
+        rawStore,
+        speakGate,
+        manager,
+        sends,
+        logs,
+        judgeRequests,
+        responderInputs,
+        getResponderCalls: () => responderCalls,
+        cleanup: async () => {
+          await manager.stop();
+          scheduler.stop();
+          await rawStore.close();
+        },
+      };
+    };
+
+    // A) Semantic-only mode (conversationContinuation=false, debounceMs=0) & combined mode (conversationContinuation=true, debounceMs=2000):
+    //    Bot asks Alice system -> Bob "这个怎么弄？" starts suspended judgment -> Alice plain-text "Mac，重启也没用" arrives mid-judgment ->
+    //    Bob judged silent -> Alice MUST get exactly 1 subsequent judgment pointing to Alice -> reaches Responder & sends main reply!
+    for (const mode of [
+      { continuationEnabled: false, debounceMs: 0 },
+      { continuationEnabled: true, debounceMs: 2_000 },
+    ] as const) {
+      const bobJudge = Promise.withResolvers<LlmChatResponse>();
+      let inFlightCount = 0;
+      let maxConcurrentJudges = 0;
+      const h = await setupRepair({
+        continuationEnabled: mode.continuationEnabled,
+        debounceMs: mode.debounceMs,
+        onJudgeRequest: async (req, callIndex) => {
+          inFlightCount += 1;
+          maxConcurrentJudges = Math.max(maxConcurrentJudges, inFlightCount);
+          try {
+            if (callIndex === 1) {
+              return await bobJudge.promise;
+            }
+            const prompt =
+              typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+            const ref = findCandidateRefByText(prompt, '重启也没用');
+            return {
+              text: JSON.stringify({
+                target: 'me',
+                topicRelation: 'bot_thread_continuation',
+                evidenceStrength: 'strong',
+                intent: 'answer_question',
+                decision: 'respond_now',
+                targetMessageRef: ref,
+              }),
+              toolCalls: [],
+              stopReason: 'stop',
+              usage: { inputTokens: 90, outputTokens: 25, totalTokens: 115 },
+            };
+          } finally {
+            inFlightCount -= 1;
+          }
+        },
+      });
+
+      try {
+        // 1) Alice @mio -> bot asks "用的什么系统？"
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rep-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: h.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '我程序打不开' },
+            ],
+          }),
+        });
+        await h.clock.advanceBy(20);
+        await h.manager.waitForAllIdle();
+        expect(h.getResponderCalls()).toBe(1);
+        expect(h.sends).toHaveLength(1);
+
+        // 2) Bob sends "这个怎么弄？" -> triggers semantic judgment #1 (held pending)
+        await h.clock.advanceBy(5_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rep-bob-1',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '这个怎么弄？' }],
+          }),
+        });
+        if (mode.debounceMs > 0) {
+          await h.clock.advanceBy(mode.debounceMs);
+        }
+        await h.clock.flush();
+        expect(h.judgeRequests).toHaveLength(1);
+        expect(h.manager.getSession('g-alpha')?.getState()).toBe('thinking');
+
+        // 3) While Bob's judgment #1 is pending, Alice replies plain text "Mac，重启也没用" (plus duplicate push & unrelated chatter)
+        await h.clock.advanceBy(1_000);
+        const aliceAns = makeMessage({
+          groupId: 'g-alpha',
+          messageId: 'rep-alice-ans',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: h.clock.now(),
+          segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+        });
+        await h.manager.handleEvent({ type: 'message.created', message: aliceAns });
+        // Duplicate delivery and unrelated Charlie chatter must NOT trigger extra judgment
+        await h.manager.handleEvent({ type: 'message.created', message: aliceAns });
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rep-charlie-noise',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: h.clock.now() + 100,
+            segments: [{ type: 'text', text: '今晚吃火锅' }],
+          }),
+        });
+        await h.clock.flush();
+        // Never open a second concurrent judgment!
+        expect(h.judgeRequests).toHaveLength(1);
+        expect(maxConcurrentJudges).toBe(1);
+
+        // 4) Resolve Bob's judgment as silent -> drains Alice's queued candidate -> exactly 1 subsequent judgment -> reaches Responder!
+        bobJudge.resolve({
+          text: JSON.stringify({
+            target: 'other_member',
+            topicRelation: 'unrelated',
+            evidenceStrength: 'none',
+            intent: 'chitchat',
+            decision: 'silent',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+        });
+        await h.clock.flush();
+        if (mode.debounceMs > 0) {
+          await h.clock.advanceBy(mode.debounceMs);
+        }
+        await h.clock.advanceBy(50);
+        await h.manager.waitForAllIdle();
+
+        expect(maxConcurrentJudges).toBe(1);
+        expect(h.judgeRequests).toHaveLength(2);
+        const secondUserPrompt =
+          typeof h.judgeRequests[1]?.messages[0]?.content === 'string'
+            ? h.judgeRequests[1].messages[0].content
+            : '';
+        expect(secondUserPrompt).toContain('[待判]');
+        expect(secondUserPrompt).toContain('Mac，重启也没用');
+        expect(secondUserPrompt).not.toContain('rep-alice-ans');
+
+        expect(h.getResponderCalls()).toBe(2);
+        expect(h.responderInputs[1]?.triggerMessage.messageId).toBe('rep-alice-ans');
+        expect(h.responderInputs[1]?.triggerMessage.sender.userId).toBe('u-alice');
+        expect(h.responderInputs[1]?.isDirectMention).toBe(false);
+        expect(h.sends).toHaveLength(2);
+        expect(h.sends[1]?.message.segments).toContainEqual({
+          type: 'text',
+          text: '已处理:rep-alice-ans',
+        });
+
+        // Follow-up unrelated message causes no duplicate judgment of Alice
+        await h.clock.advanceBy(5_000);
+        await h.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rep-after-noise',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: h.clock.now(),
+            segments: [{ type: 'text', text: '天气真好' }],
+          }),
+        });
+        if (mode.debounceMs > 0) {
+          await h.clock.advanceBy(mode.debounceMs);
+        }
+        await h.manager.waitForAllIdle();
+        expect(h.judgeRequests).toHaveLength(2);
+        expect(h.getResponderCalls()).toBe(2);
+      } finally {
+        bobJudge.resolve({
+          text: '{"target":"other_member","topicRelation":"unrelated","evidenceStrength":"none","intent":"chitchat","decision":"silent"}',
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await h.cleanup();
+      }
+    }
+
+    // B) Preemption + edit/recall protections do not regress while Alice's candidate is queued during Bob's in-flight judgment:
+    //    B1: Direct mention preempts Bob's judgment (even if mention is quota-skipped!) and still drains Alice's candidate
+    {
+      const bobJudge = Promise.withResolvers<LlmChatResponse>();
+      const hPre = await setupRepair({
+        continuationEnabled: false,
+        debounceMs: 0,
+        mentionQuotaPerUser: 1,
+        onJudgeRequest: async (req, callIndex) => {
+          if (callIndex === 1) {
+            return await bobJudge.promise;
+          }
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const ref = findCandidateRefByText(prompt, '重启也没用');
+          return {
+            text: JSON.stringify({
+              target: 'me',
+              topicRelation: 'bot_thread_continuation',
+              evidenceStrength: 'strong',
+              intent: 'answer_question',
+              decision: 'respond_now',
+              targetMessageRef: ref,
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+      try {
+        // Use up u-charlie's 1/min mentionQuota first
+        await hPre.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'pre-c0',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: hPre.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '先问个事' },
+            ],
+          }),
+        });
+        await hPre.manager.waitForAllIdle();
+        expect(hPre.getResponderCalls()).toBe(1);
+
+        // Bob triggers judgment #1 (pending)
+        await hPre.clock.advanceBy(2_000);
+        await hPre.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'pre-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: hPre.clock.now(),
+            segments: [{ type: 'text', text: '这个怎么弄？' }],
+          }),
+        });
+        await hPre.clock.flush();
+        expect(hPre.judgeRequests).toHaveLength(1);
+
+        // Alice answers during Bob's pending judgment -> queued
+        await hPre.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'pre-alice',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hPre.clock.now() + 100,
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+
+        // Charlie sends @mio (exceeds quota -> skipped after preempting Bob's judgment) -> Alice's queued candidate MUST still drain!
+        await hPre.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'pre-c1-quota-skip',
+            sender: { userId: 'u-charlie', nickname: '丙' },
+            timestamp: hPre.clock.now() + 200,
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '再问一次' },
+            ],
+          }),
+        });
+        await hPre.clock.flush();
+        await hPre.manager.waitForAllIdle();
+        expect(hPre.judgeRequests).toHaveLength(2);
+        expect(hPre.getResponderCalls()).toBe(2);
+        expect(hPre.responderInputs[1]?.triggerMessage.messageId).toBe('pre-alice');
+      } finally {
+        bobJudge.resolve({
+          text: '{"target":"other_member","topicRelation":"unrelated","evidenceStrength":"none","intent":"chitchat","decision":"silent"}',
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await hPre.cleanup();
+      }
+    }
+
+    //    B2: Recall of queued Alice message cancels her judgment; edit of Bob's active message aborts Bob and drains Alice;
+    //        edit of queued Alice message to @other drops her after drain.
+    {
+      const bobJudge = Promise.withResolvers<LlmChatResponse>();
+      const hEdit = await setupRepair({
+        continuationEnabled: false,
+        debounceMs: 0,
+        gateRandom: 0.01,
+        onJudgeRequest: async (req, callIndex) => {
+          if (callIndex === 1) {
+            return await bobJudge.promise;
+          }
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const ref = findCandidateRefByText(prompt, '重启也没用');
+          return {
+            text: JSON.stringify({
+              target: 'me',
+              topicRelation: 'bot_thread_continuation',
+              evidenceStrength: 'strong',
+              intent: 'answer_question',
+              decision: 'respond_now',
+              targetMessageRef: ref,
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+      try {
+        await hEdit.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'ed-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hEdit.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '程序打不开' },
+            ],
+          }),
+        });
+        await hEdit.manager.waitForAllIdle();
+
+        await hEdit.clock.advanceBy(2_000);
+        await hEdit.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'ed-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: hEdit.clock.now(),
+            segments: [{ type: 'text', text: '这个怎么弄？' }],
+          }),
+        });
+        await hEdit.clock.flush();
+        expect(hEdit.judgeRequests).toHaveLength(1);
+
+        // Enqueue Alice #1 (recalled before drain), Alice #2 (edited to @other before drain), Alice #3 (valid)
+        await hEdit.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'ed-alice-recalled',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hEdit.clock.now() + 100,
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+        await hEdit.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'ed-alice-edited-at-other',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hEdit.clock.now() + 150,
+            segments: [{ type: 'text', text: 'Windows 也没用' }],
+          }),
+        });
+        await hEdit.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'ed-alice-valid',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hEdit.clock.now() + 200,
+            segments: [{ type: 'text', text: 'Mac，重启也没用' }],
+          }),
+        });
+
+        // Recall Alice #1, edit Alice #2 to @bob
+        await hEdit.manager.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-alpha',
+          messageId: 'ed-alice-recalled',
+          timestamp: hEdit.clock.now() + 250,
+        });
+        await hEdit.manager.handleEvent({
+          type: 'message.updated',
+          platform: 'sim',
+          groupId: 'g-alpha',
+          messageId: 'ed-alice-edited-at-other',
+          segments: [
+            { type: 'at', userId: 'u-bob', name: '乙' },
+            { type: 'text', text: '你来看下' },
+          ],
+          revision: 2,
+          timestamp: hEdit.clock.now() + 260,
+        });
+
+        // Edit Bob's active message -> aborts Bob's pending judgment and MUST still drain Alice #3 cleanly!
+        await hEdit.manager.handleEvent({
+          type: 'message.updated',
+          platform: 'sim',
+          groupId: 'g-alpha',
+          messageId: 'ed-bob',
+          segments: [{ type: 'text', text: '没事我弄好了' }],
+          revision: 2,
+          timestamp: hEdit.clock.now() + 300,
+        });
+        await hEdit.clock.flush();
+        await hEdit.manager.waitForAllIdle();
+
+        expect(hEdit.judgeRequests).toHaveLength(2);
+        expect(hEdit.getResponderCalls()).toBe(2);
+        expect(hEdit.responderInputs[1]?.triggerMessage.messageId).toBe('ed-alice-valid');
+      } finally {
+        bobJudge.resolve({
+          text: '{"target":"other_member","topicRelation":"unrelated","evidenceStrength":"none","intent":"chitchat","decision":"silent"}',
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await hEdit.cleanup();
+      }
+    }
+
+    //    B3: Bob's active message recalled while onInboundDuringSemanticJudgment is awaiting detectAddressing for Alice ->
+    //        Alice's message is still evaluated cleanly without being dropped!
+    {
+      const bobJudge = Promise.withResolvers<LlmChatResponse>();
+      const addressingLookupGate = Promise.withResolvers<void>();
+      const addressingLookupEntered = Promise.withResolvers<void>();
+      let hookArmed = false;
+      const hRecallMid = await setupRepair({
+        continuationEnabled: false,
+        debounceMs: 0,
+        getMessageHook: async (msgId) => {
+          if (hookArmed && msgId === 'rm-bob') {
+            addressingLookupEntered.resolve();
+            await addressingLookupGate.promise;
+          }
+        },
+        onJudgeRequest: async (req, callIndex) => {
+          if (callIndex === 1) {
+            return await bobJudge.promise;
+          }
+          const prompt =
+            typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+          const ref = findCandidateRefByText(prompt, '机器人那个怎么弄');
+          return {
+            text: JSON.stringify({
+              target: 'me',
+              topicRelation: 'bot_topic_followup',
+              evidenceStrength: 'strong',
+              intent: 'seek_help',
+              decision: 'respond_now',
+              targetMessageRef: ref,
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 80, outputTokens: 20, totalTokens: 100 },
+          };
+        },
+      });
+      try {
+        await hRecallMid.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rm-a0',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            timestamp: hRecallMid.clock.now(),
+            segments: [
+              { type: 'at', userId: 'bot-mio', name: 'mio' },
+              { type: 'text', text: '打不开程序' },
+            ],
+          }),
+        });
+        await hRecallMid.manager.waitForAllIdle();
+
+        await hRecallMid.clock.advanceBy(2_000);
+        await hRecallMid.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rm-bob',
+            sender: { userId: 'u-bob', nickname: '乙' },
+            timestamp: hRecallMid.clock.now(),
+            segments: [{ type: 'text', text: '这个怎么弄？' }],
+          }),
+        });
+        await hRecallMid.clock.flush();
+        expect(hRecallMid.judgeRequests).toHaveLength(1);
+
+        // Arm hook so detectAddressing on rm-alice-quoted-bob pauses on store.getMessage('rm-bob')
+        hookArmed = true;
+        const inboundPromise = hRecallMid.manager.handleEvent({
+          type: 'message.created',
+          message: makeMessage({
+            groupId: 'g-alpha',
+            messageId: 'rm-alice-quoted-bob',
+            sender: { userId: 'u-alice', nickname: '甲' },
+            replyToMessageId: 'rm-bob',
+            timestamp: hRecallMid.clock.now() + 100,
+            segments: [
+              { type: 'reply', messageId: 'rm-bob' },
+              { type: 'text', text: '机器人那个怎么弄？' },
+            ],
+          }),
+        });
+        await addressingLookupEntered.promise;
+
+        // Synchronously preempt/abort Bob's judgment via recall while detectAddressing is awaiting!
+        const recallPromise = hRecallMid.manager.handleEvent({
+          type: 'message.recalled',
+          platform: 'sim',
+          groupId: 'g-alpha',
+          messageId: 'rm-bob',
+          timestamp: hRecallMid.clock.now() + 150,
+        });
+        hookArmed = false;
+        addressingLookupGate.resolve();
+        await inboundPromise;
+        await recallPromise;
+        await hRecallMid.clock.flush();
+        await hRecallMid.manager.waitForAllIdle();
+
+        expect(hRecallMid.judgeRequests).toHaveLength(2);
+        expect(
+          hRecallMid.logs.some(
+            (l) =>
+              l.kind === 'gate_decision' &&
+              l.data?.['reason'] === 'semantic_unreliable_evidence' &&
+              l.data?.['triggerMessageId'] === 'rm-alice-quoted-bob',
+          ),
+        ).toBe(true);
+        expect(hRecallMid.getResponderCalls()).toBe(1);
+      } finally {
+        addressingLookupGate.resolve();
+        bobJudge.resolve({
+          text: '{"target":"other_member","topicRelation":"unrelated","evidenceStrength":"none","intent":"chitchat","decision":"silent"}',
+          toolCalls: [],
+          stopReason: 'stop',
+        });
+        await hRecallMid.cleanup();
+      }
+    }
+  });
+});
+
+describe('b41.106.3 (M7-3 dynamicTiming & pre-send re-eval)', () => {
+  const setupM73 = async (opts: {
+    readonly dynamicEnabled: boolean;
+    readonly semanticEnabled?: boolean;
+    readonly continuationEnabled?: boolean;
+    readonly gateRandom?: number;
+    readonly typingDelayMs?: number;
+    readonly groupPerMinute?: number;
+    readonly dailyMaxMessages?: number;
+    readonly dailyTokens?: number;
+    readonly reservedForMentionsRatio?: number;
+    readonly replanNewMessageThreshold?: number;
+    readonly dynamicOverrides?: Partial<BehaviorConfig['dynamicTiming']>;
+    readonly platform?: 'sim' | 'qqbot';
+    readonly allowSend?: boolean;
+    readonly passiveMaxUses?: number;
+    readonly onGateLlmRequest?: (
+      req: LlmChatRequest,
+      callIndex: number,
+    ) => Promise<LlmChatResponse> | LlmChatResponse;
+    readonly onRespond: (
+      req: RespondTurnInput,
+      callIndex: number,
+    ) => Promise<ResponderTurnResult> | ResponderTurnResult;
+  }) => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['mio'],
+      mentionDebounceMs: 800,
+      cooldownMs: 30_000,
+      cooldownProbabilityFactor: 0.2,
+      maxBotMessagesPerMinute: 20,
+      replanNewMessageThreshold: opts.replanNewMessageThreshold ?? 3,
+      conversationContinuation: {
+        ...defaults.conversationContinuation,
+        enabled: opts.continuationEnabled ?? true,
+        ttlMs: 120_000,
+      },
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: opts.semanticEnabled ?? true,
+        recentBotWindowMs: 120_000,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 20,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: opts.dynamicEnabled,
+        directMentionWaitMs: 500,
+        followUpWaitMs: 1_200,
+        fragmentWaitMs: 2_500,
+        questionWaitMs: 4_000,
+        ambientWaitMs: 6_000,
+        semanticWaitMs: 2_000,
+        maxTopicCoalesceMs: 5_000,
+        maxSemanticWaitsPerTopic: 2,
+        ...opts.dynamicOverrides,
+      },
+    };
+    const delay = opts.typingDelayMs ?? 0;
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: delay,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: delay,
+      atProbabilityWhenMentioned: 1,
+      replyProbabilityWhenMentioned: 1,
+    };
+    const platform = opts.platform ?? 'sim';
+    const sends: Array<{ groupId: string; message: OutgoingMessage; atMs: number }> = [];
+    const logs: SessionLogEntry[] = [];
+    const gateRequests: LlmChatRequest[] = [];
+    const responderInputs: RespondTurnInput[] = [];
+    const passiveUses = new Map<string, number>();
+
+    const adapter = {
+      platform,
+      selfUserId: 'bot-mio',
+      onEvent: () => () => undefined,
+      getSendPolicy: (groupId: string, ctx?: SendPolicyQueryContext): SendPolicy => {
+        if (platform === 'qqbot') {
+          const tokenId = ctx?.passiveToken;
+          const maxUses = opts.passiveMaxUses ?? 5;
+          const used = tokenId !== undefined ? (passiveUses.get(tokenId) ?? 0) : 0;
+          return {
+            mode: 'passive-only',
+            passiveToken:
+              tokenId !== undefined
+                ? {
+                    token: tokenId,
+                    expiresAt: BASE_TIME + 3_600_000,
+                    remainingUses: Math.max(0, maxUses - used),
+                  }
+                : null,
+          };
+        }
+        void groupId;
+        return { mode: 'free' };
+      },
+      sendGroupMessage: (groupId: string, message: OutgoingMessage) => {
+        if (platform === 'qqbot' && opts.allowSend === false) {
+          return Promise.reject(
+            new RejectedError({
+              reason: 'capability_unsupported',
+              retryable: false,
+              message: 'read-only',
+            }),
+          );
+        }
+        if (message.passiveToken !== undefined) {
+          passiveUses.set(message.passiveToken, (passiveUses.get(message.passiveToken) ?? 0) + 1);
+        }
+        sends.push({ groupId, message, atMs: clock.now() });
+        return Promise.resolve({
+          messageId: `m73-sent-${sends.length}`,
+          timestamp: clock.now(),
+        });
+      },
+    };
+
+    const budgetLedger = new BudgetLedger({
+      config: {
+        ...createDefaultBudgetConfig(),
+        dailyTokens: opts.dailyTokens ?? 5_000_000,
+        reservedForMentionsRatio: opts.reservedForMentionsRatio ?? 0.2,
+      },
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-gate',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: async (req): Promise<LlmChatResponse> => {
+        gateRequests.push(req);
+        if (opts.onGateLlmRequest !== undefined) {
+          return await opts.onGateLlmRequest(req, gateRequests.length);
+        }
+        return {
+          text: '{"target":"other_member","topicRelation":"unrelated","evidenceStrength":"none","intent":"chitchat","decision":"silent"}',
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        };
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-mio',
+      behavior,
+      allowedGroups: ['g-1', 'g-2'],
+      clock,
+      store,
+      random: () => opts.gateRandom ?? 0.99,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: {
+        ...createDefaultSendConfig(),
+        accountPerMinute: 100,
+        groupPerMinute: opts.groupPerMinute ?? 100,
+        dailyMaxMessages: opts.dailyMaxMessages ?? 4096,
+      },
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: 'mio',
+      store,
+      speakGate,
+      semanticJudge,
+      budgetLedger,
+      responder: {
+        respond: async (req) => {
+          responderInputs.push(req);
+          return await opts.onRespond(req, responderInputs.length);
+        },
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-1', 'g-2'],
+      clock,
+      random: () => 0.99,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    return {
+      clock,
+      store,
+      speakGate,
+      budgetLedger,
+      scheduler,
+      manager,
+      sends,
+      logs,
+      gateRequests,
+      responderInputs,
+      cleanup: async () => {
+        await manager.stop();
+        scheduler.stop();
+        await store.close();
+      },
+    };
+  };
+
+  it('1) default OFF (dynamicTiming.enabled=false) preserves M7-2 wait=skip and legacy single window', async () => {
+    const hOff = await setupM73({
+      dynamicEnabled: false,
+      semanticEnabled: true,
+      dynamicOverrides: { directMentionWaitMs: 100, followUpWaitMs: 200 },
+      onGateLlmRequest: () => ({
+        text: JSON.stringify({
+          target: 'me',
+          topicRelation: 'bot_topic_followup',
+          evidenceStrength: 'weak',
+          intent: 'clarification',
+          decision: 'wait',
+          targetMessageRef: 'm2',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60 },
+      }),
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [
+          markResolvedReplyTarget(
+            { text: '用的什么系统？', atUserId: req.triggerMessage.sender.userId },
+            req.triggerMessage.messageId,
+          ),
+        ],
+        llmCalled: true,
+      }),
+    });
+    try {
+      await hOff.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'off-a0',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hOff.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '打不开程序' },
+          ],
+        }),
+      });
+      // Legacy mentionDebounceMs=800ms (NOT dynamicTiming.directMentionWaitMs=100ms)
+      await hOff.clock.advanceBy(200);
+      expect(hOff.sends).toHaveLength(0);
+      await hOff.clock.advanceBy(650);
+      await hOff.manager.waitForAllIdle();
+      expect(hOff.sends).toHaveLength(1);
+
+      // Weak candidate returns wait -> under enabled=false it skips immediately (no wait loop)
+      await hOff.clock.advanceBy(2_000);
+      await hOff.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'off-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hOff.clock.now(),
+          segments: [{ type: 'text', text: '我刚才' }],
+        }),
+      });
+      await hOff.clock.advanceBy(5_000);
+      await hOff.manager.waitForAllIdle();
+      expect(hOff.gateRequests).toHaveLength(1);
+      expect(hOff.responderInputs).toHaveLength(1);
+      expect(hOff.sends).toHaveLength(1);
+    } finally {
+      await hOff.cleanup();
+    }
+  });
+
+  it('2) differentiates topic scenarios and keeps unrelated topics from extending or preempting windows', async () => {
+    const hTopic = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: false,
+      gateRandom: 0.99,
+      onRespond: (req, idx) => {
+        if (idx === 1) {
+          return {
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [
+              markResolvedReplyTarget(
+                {
+                  text: '用的什么系统？',
+                  atUserId: 'u-alice',
+                  replyToMessageId: req.triggerMessage.messageId,
+                },
+                req.triggerMessage.messageId,
+              ) as ValidatedReplyItem,
+            ],
+            llmCalled: true,
+          };
+        }
+        return {
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: `回复:${req.triggerMessage.messageId}` }],
+          llmCalled: true,
+        };
+      },
+    });
+    try {
+      // Bot asks Alice
+      await hTopic.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'ct-a0',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hTopic.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '打不开工具' },
+          ],
+        }),
+      });
+      await hTopic.clock.advanceBy(500);
+      await hTopic.manager.waitForAllIdle();
+      expect(hTopic.sends).toHaveLength(1);
+
+      // t0: Bob starts ambient chatter (6000ms wait)
+      await hTopic.clock.advanceBy(5_000);
+      const t0 = hTopic.clock.now();
+      await hTopic.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'ct-bob-1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: t0,
+          segments: [{ type: 'text', text: '今天天气不错' }],
+        }),
+      });
+      await hTopic.clock.flush();
+
+      // t0+300: Alice replies to bot's question (followUpWaitMs=1200 -> flush at t0+1500)
+      await hTopic.clock.advanceBy(300);
+      await hTopic.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'ct-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          replyToMessageId: hTopic.sends[0] ? 'm73-sent-1' : 'ct-a0',
+          timestamp: hTopic.clock.now(),
+          segments: [
+            { type: 'reply', messageId: 'm73-sent-1' },
+            { type: 'text', text: 'Mac，重启也没用' },
+          ],
+        }),
+      });
+      await hTopic.clock.flush();
+
+      // t0+500: Charlie posts unrelated topic (human question 4000ms) -> MUST NOT extend or overwrite Alice!
+      await hTopic.clock.advanceBy(200);
+      await hTopic.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'ct-charlie-q',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hTopic.clock.now(),
+          segments: [{ type: 'text', text: '晚上去哪吃火锅呀？' }],
+        }),
+      });
+      await hTopic.clock.flush();
+
+      // Advance to t0+1500: Alice's followUp MUST have fired WITHOUT waiting for Bob(6000) or Charlie(4500)!
+      await hTopic.clock.advanceBy(1_000);
+      await hTopic.manager.flushAll();
+      expect(hTopic.sends).toHaveLength(2);
+      expect(hTopic.responderInputs[1]?.triggerMessage.messageId).toBe('ct-a1');
+
+      // Advance remaining time so Bob & Charlie windows flush cleanly without leaking
+      await hTopic.clock.advanceBy(6_000);
+      await hTopic.manager.waitForAllIdle();
+    } finally {
+      await hTopic.cleanup();
+    }
+  });
+
+  it('3) enforces first-candidate hard deadline across semantic wait/fragments, deduplicates same opportunity, and isolates active turn from unrelated topics', async () => {
+    const holdAliceThink = Promise.withResolvers<ResponderTurnResult>();
+    let responderStage = 0;
+    let gateStage = 0;
+    let preSendChecks = 0;
+    const hHard = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      typingDelayMs: 400,
+      replanNewMessageThreshold: 2,
+      dynamicOverrides: {
+        fragmentWaitMs: 2_500,
+        semanticWaitMs: 2_000,
+        maxTopicCoalesceMs: 4_500,
+        maxSemanticWaitsPerTopic: 2,
+      },
+      onGateLlmRequest: (req) => {
+        if ((req.system ?? '').includes('发送前复判器')) {
+          preSendChecks += 1;
+          return {
+            text: JSON.stringify({
+              status: 'still_valid',
+              evidenceStrength: 'none',
+              newInfoRelation: 'unrelated',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 40, outputTokens: 15, totalTokens: 55 },
+          };
+        }
+        gateStage += 1;
+        const content = typeof req.messages[0]?.content === 'string' ? req.messages[0].content : '';
+        if (gateStage === 1) {
+          // First judgment on fragment 1 -> asks to wait
+          expect(content).toContain('我昨天配置了');
+          return {
+            text: JSON.stringify({
+              target: 'me',
+              topicRelation: 'new_topic_to_bot',
+              evidenceStrength: 'weak',
+              intent: 'seek_help',
+              decision: 'wait',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+          };
+        }
+        // Second judgment after wait -> still sees stubborn wait or responds; here test respond_now after fragments hit hard deadline
+        const match = /\[(m\d+)\s[^\]]*\][^\n]*一直报错 502/.exec(content);
+        return {
+          text: JSON.stringify({
+            target: 'me',
+            topicRelation: 'new_topic_to_bot',
+            evidenceStrength: 'strong',
+            intent: 'seek_help',
+            decision: 'respond_now',
+            targetMessageRef: match?.[1] ?? 'm1',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        };
+      },
+      onRespond: async (req) => {
+        responderStage += 1;
+        if (responderStage === 1) {
+          return await holdAliceThink.promise;
+        }
+        return {
+          outcome: 'send_messages',
+          firstOutcome: 'send_messages',
+          finalOutcome: 'send_messages',
+          retried: false,
+          protocolMode: 'tools',
+          messages: [{ text: `最终回答:${req.triggerMessage.messageId}` }],
+          llmCalled: true,
+        };
+      },
+    });
+    try {
+      const t0 = hHard.clock.now();
+      // First candidate fragment at t0 (ends with '...' -> fragmentWaitMs=2500, hardDeadline=t0+4500)
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: t0,
+          segments: [{ type: 'text', text: 'mio 我昨天配置了...' }],
+        }),
+      });
+      // Unrelated Bob chatter at t0+1000 MUST NOT extend hd-a1's 2500ms flush!
+      await hHard.clock.advanceBy(1_000);
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-bob-noise',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hHard.clock.now(),
+          segments: [{ type: 'text', text: '中午吃啥' }],
+        }),
+      });
+      // At t0+2500 -> hd-a1 flushes -> judge #1 returns wait (schedules wait up to min(t0+4500, t0+2500+2000)=t0+4500)
+      await hHard.clock.advanceBy(1_500);
+      await hHard.clock.flush();
+      expect(gateStage).toBe(1);
+
+      // At t0+3500 Alice sends fragment 2 (fragmentWaitMs=2500 would reach t0+6000, BUT hardDeadline is t0+4500!)
+      await hHard.clock.advanceBy(1_000);
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-a2',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hHard.clock.now(),
+          segments: [{ type: 'text', text: '一直报错 502 怎么解决' }],
+        }),
+      });
+      // Advance ONLY 1000ms to t0+4500 (hard deadline!) -> MUST flush and invoke judge #2 + responder!
+      await hHard.clock.advanceBy(1_000);
+      await hHard.clock.flush();
+      expect(gateStage).toBe(2);
+      expect(hHard.responderInputs).toHaveLength(1);
+
+      // While Alice is in thinking, 2 unrelated messages from Bob & Charlie + 1 @mio from Dave arrive:
+      // MUST NOT trigger replan or hijack Alice's turn!
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-other-1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hHard.clock.now() + 10,
+          segments: [{ type: 'text', text: '我点了个外卖' }],
+        }),
+      });
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-other-2',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hHard.clock.now() + 20,
+          segments: [{ type: 'text', text: '我也点好了' }],
+        }),
+      });
+      await hHard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'hd-dave-mention',
+          sender: { userId: 'u-dave', nickname: '丁' },
+          timestamp: hHard.clock.now() + 30,
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '帮我查个词' },
+          ],
+        }),
+      });
+      holdAliceThink.resolve({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: '检查下反向代理端口和上游超时' }],
+        llmCalled: true,
+      });
+      await hHard.clock.advanceBy(1_500);
+      await hHard.clock.flush();
+      await hHard.clock.advanceBy(5_000);
+      await hHard.manager.waitForAllIdle();
+
+      // Alice's reply sent intact (NOT preempted by Dave, NOT replanned by Bob+Charlie), and Dave drained right after!
+      expect(gateStage).toBe(2);
+      expect(preSendChecks).toBe(1);
+      expect(hHard.sends).toHaveLength(2);
+      expect(extractPlainText(hHard.sends[0]!.message.segments)).toContain('检查下反向代理');
+      expect(hHard.responderInputs[0]?.triggerMessage.messageId).toBe('hd-a2');
+      expect(hHard.responderInputs[1]?.triggerMessage.messageId).toBe('hd-dave-mention');
+      // Same opportunity (hd-a1 / hd-a2) was answered ONLY ONCE!
+      expect(hHard.responderInputs).toHaveLength(2);
+    } finally {
+      holdAliceThink.resolve({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      });
+      await hHard.cleanup();
+    }
+  });
+
+  it('4) bounds stubborn semantic wait by maxSemanticWaitsPerTopic and maxTopicCoalesceMs with zero infinite loop', async () => {
+    const hStubborn = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      dynamicOverrides: {
+        fragmentWaitMs: 500,
+        ambientWaitMs: 500,
+        semanticWaitMs: 1_000,
+        maxTopicCoalesceMs: 3_000,
+        maxSemanticWaitsPerTopic: 1,
+      },
+      onGateLlmRequest: () => ({
+        text: JSON.stringify({
+          target: 'me',
+          topicRelation: 'new_topic_to_bot',
+          evidenceStrength: 'weak',
+          intent: 'clarification',
+          decision: 'wait',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60 },
+      }),
+      onRespond: () => ({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      }),
+    });
+    try {
+      await hStubborn.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'sw-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hStubborn.clock.now(),
+          segments: [{ type: 'text', text: 'mio 那个...' }],
+        }),
+      });
+      await hStubborn.clock.advanceBy(10_000);
+      await hStubborn.manager.waitForAllIdle();
+      // Bounded: initial judgment + at most 1 post-wait resolution = <= 2 judge calls, 0 infinite loop, 0 sends
+      expect(hStubborn.gateRequests.length).toBeLessThanOrEqual(2);
+      expect(hStubborn.sends).toHaveLength(0);
+    } finally {
+      await hStubborn.cleanup();
+    }
+  });
+
+  it('5) re-evaluates same-topic answers during thinking, typing, and SendScheduler queue, with bounded 1-time correction replan', async () => {
+    // 5a: Peer answers during thinking -> PreSendJudge returns already_answered -> v1 cancelled (0 sends)
+    const holdGen = Promise.withResolvers<ResponderTurnResult>();
+    const hGen = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      dynamicOverrides: { directMentionWaitMs: 0 },
+      onGateLlmRequest: () => ({
+        text: JSON.stringify({
+          status: 'already_answered',
+          evidenceStrength: 'strong',
+          newInfoRelation: 'same_topic',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 },
+      }),
+      onRespond: () => holdGen.promise,
+    });
+    try {
+      await hGen.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'pg-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hGen.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: 'Python 怎么新建虚拟环境？' },
+          ],
+        }),
+      });
+      await hGen.clock.flush();
+      expect(hGen.responderInputs).toHaveLength(1);
+
+      // Bob answers while Responder is generating v1
+      await hGen.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'pg-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          replyToMessageId: 'pg-a1',
+          timestamp: hGen.clock.now() + 100,
+          segments: [
+            { type: 'reply', messageId: 'pg-a1' },
+            { type: 'text', text: '直接 python -m venv .venv 就行' },
+          ],
+        }),
+      });
+      holdGen.resolve({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: '旧回复：用 python -m venv' }],
+        llmCalled: true,
+      });
+      await hGen.clock.advanceBy(1_000);
+      await hGen.manager.waitForAllIdle();
+      expect(hGen.sends).toHaveLength(0);
+      expect(hGen.gateRequests).toHaveLength(1);
+      expect(hGen.responderInputs).toHaveLength(1);
+    } finally {
+      holdGen.resolve({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      });
+      await hGen.cleanup();
+    }
+
+    // 5b: Peer answers while queued inside SendScheduler waiting for groupPerMinute=1 quota slot ->
+    //     beforeDispatchCheck cancels BEFORE calling adapter.sendGroupMessage!
+    const hQueue = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      groupPerMinute: 1,
+      typingDelayMs: 0,
+      dynamicOverrides: { directMentionWaitMs: 0 },
+      onGateLlmRequest: () => ({
+        text: JSON.stringify({
+          status: 'already_answered',
+          evidenceStrength: 'strong',
+          newInfoRelation: 'same_topic',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 },
+      }),
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: `回答:${req.triggerMessage.messageId}` }],
+        llmCalled: true,
+      }),
+    });
+    try {
+      // Turn 1 consumes the 1/min group quota slot at BASE_TIME
+      await hQueue.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'pq-seed',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hQueue.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '先问一嘴' },
+          ],
+        }),
+      });
+      await hQueue.clock.flush();
+      await hQueue.manager.waitForAllIdle();
+      expect(hQueue.sends).toHaveLength(1);
+
+      // Turn 2 starts 35s later (within turnTimeoutMs=45s of minute reset at +60s):
+      // Responder generates v1 immediately and submits to SendScheduler,
+      // which must WAIT ~25s in queue for groupPerMinute=1 window!
+      await hQueue.clock.advanceBy(35_000);
+      await hQueue.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'pq-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hQueue.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: 'Node 怎么看版本？' },
+          ],
+        }),
+      });
+      await hQueue.clock.flush();
+      expect(hQueue.responderInputs).toHaveLength(2);
+      expect(hQueue.sends).toHaveLength(1);
+
+      // 10s later, while v1 is queued in SendScheduler, Bob answers Alice in plain text!
+      await hQueue.clock.advanceBy(10_000);
+      await hQueue.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'pq-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hQueue.clock.now(),
+          segments: [{ type: 'text', text: '终端敲 node -v 就行' }],
+        }),
+      });
+      await hQueue.clock.advanceBy(30_000);
+      await hQueue.manager.waitForAllIdle();
+
+      // Stale v1 MUST NOT be sent when quota opens!
+      expect(hQueue.sends).toHaveLength(1);
+      expect(hQueue.gateRequests).toHaveLength(1);
+    } finally {
+      await hQueue.cleanup();
+    }
+
+    // 5c: Peer gives wrong answer during typing -> PreSendJudge returns needs_correction ->
+    //     triggers 1 bounded replan with preSendFocus='correction' and sends v2;
+    //     if v2 is also superseded during typing, v2 is cancelled (replanCount max 1)!
+    let corrGateCount = 0;
+    const hCorr = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      typingDelayMs: 500,
+      dynamicOverrides: { directMentionWaitMs: 0 },
+      onGateLlmRequest: () => {
+        corrGateCount += 1;
+        if (corrGateCount === 1) {
+          return {
+            text: JSON.stringify({
+              status: 'needs_correction',
+              evidenceStrength: 'strong',
+              newInfoRelation: 'same_topic',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 },
+          };
+        }
+        return {
+          text: JSON.stringify({
+            status: 'already_answered',
+            evidenceStrength: 'strong',
+            newInfoRelation: 'same_topic',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 70, outputTokens: 20, totalTokens: 90 },
+        };
+      },
+      onRespond: (_req, callIdx) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [
+          {
+            text:
+              callIdx === 1
+                ? 'v1: 用 lsof -i :8080'
+                : 'v2纠错: 不要用 kill -9 乱杀 PID 1，先 lsof -i :8080 看清楚',
+          },
+        ],
+        ...(callIdx > 1 ? { intent: 'correction' as const } : {}),
+        llmCalled: true,
+      }),
+    });
+    try {
+      await hCorr.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'cor-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hCorr.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '8080端口怎么释放？' },
+          ],
+        }),
+      });
+      await hCorr.clock.flush();
+      // During v1 typing delay (500ms), Bob gives wrong advice
+      await hCorr.clock.advanceBy(200);
+      await hCorr.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'cor-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          replyToMessageId: 'cor-a1',
+          timestamp: hCorr.clock.now(),
+          segments: [
+            { type: 'reply', messageId: 'cor-a1' },
+            { type: 'text', text: '直接 kill -9 1 就行' },
+          ],
+        }),
+      });
+      await hCorr.clock.advanceBy(600);
+      await hCorr.manager.waitForAllIdle();
+      expect(hCorr.responderInputs).toHaveLength(2);
+      expect(hCorr.responderInputs[1]?.preSendFocus).toBe('correction');
+      expect(hCorr.sends).toHaveLength(1);
+      expect(extractPlainText(hCorr.sends[0]!.message.segments)).toContain('v2纠错');
+    } finally {
+      await hCorr.cleanup();
+    }
+  });
+
+  it('6) cancels cleanly on recall, topic closure, and stop during semantic_wait/typing while honoring qqbot read-only and group isolation', async () => {
+    const hGuard = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      platform: 'qqbot',
+      allowSend: false,
+      typingDelayMs: 500,
+      dynamicOverrides: { directMentionWaitMs: 0, fragmentWaitMs: 1_000 },
+      onGateLlmRequest: () => ({
+        text: JSON.stringify({
+          target: 'me',
+          topicRelation: 'new_topic_to_bot',
+          evidenceStrength: 'weak',
+          intent: 'seek_help',
+          decision: 'wait',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 40, outputTokens: 20, totalTokens: 60 },
+      }),
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: `reply:${req.triggerMessage.messageId}` }],
+        llmCalled: true,
+      }),
+    });
+    try {
+      // Recall during semantic_wait cancels waiting window cleanly
+      await hGuard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-1',
+          messageId: 'gd-w1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hGuard.clock.now(),
+          segments: [{ type: 'text', text: 'mio 刚才...' }],
+        }),
+      });
+      await hGuard.clock.advanceBy(1_000);
+      await hGuard.clock.flush();
+      expect(hGuard.gateRequests).toHaveLength(1);
+
+      await hGuard.manager.handleEvent({
+        type: 'message.recalled',
+        platform: 'qqbot',
+        groupId: 'g-1',
+        messageId: 'gd-w1',
+        timestamp: hGuard.clock.now() + 100,
+      });
+      await hGuard.clock.advanceBy(5_000);
+      await hGuard.manager.waitForAllIdle();
+      expect(hGuard.gateRequests).toHaveLength(1);
+      expect(hGuard.responderInputs).toHaveLength(0);
+
+      // Explicit topic closure during typing cancels send AND qqbot allowSend=false still blocks even if no closure
+      await hGuard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-1',
+          messageId: 'gd-a2',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hGuard.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '怎么重启服务？' },
+          ],
+        }),
+      });
+      await hGuard.clock.flush();
+      await hGuard.clock.advanceBy(100);
+      await hGuard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-1',
+          messageId: 'gd-a2-close',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hGuard.clock.now(),
+          segments: [{ type: 'text', text: '算了不用了，已经搞定了' }],
+        }),
+      });
+      await hGuard.clock.advanceBy(1_000);
+      await hGuard.manager.waitForAllIdle();
+      expect(hGuard.sends).toHaveLength(0);
+
+      // Stop during semantic_wait cancels cleanly with zero sends after stop
+      await hGuard.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-2',
+          messageId: 'gd-g2-w',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hGuard.clock.now(),
+          segments: [{ type: 'text', text: 'mio 还有个...' }],
+        }),
+      });
+      await hGuard.clock.advanceBy(1_000);
+      await hGuard.manager.stop();
+      await hGuard.clock.advanceBy(10_000);
+      expect(hGuard.sends).toHaveLength(0);
+    } finally {
+      await hGuard.cleanup();
+    }
+  });
+
+  it('7) enforces max-1 replan on v2 invalidation, supports supplement replan, falls back safely on budget exhaustion, and preserves cross-group isolation and dailyMaxMessages', async () => {
+    // 7a: needs_supplement replans v1 -> v2, and a further peer answer during v2 typing cancels v2 cleanly (max 1 replan!)
+    let gateCalls = 0;
+    const hSupp = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      typingDelayMs: 500,
+      dynamicOverrides: { directMentionWaitMs: 0 },
+      onGateLlmRequest: () => {
+        gateCalls += 1;
+        return {
+          text: JSON.stringify({
+            status: 'needs_supplement',
+            evidenceStrength: 'strong',
+            newInfoRelation: 'same_topic',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        };
+      },
+      onRespond: (_req, idx) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: idx === 1 ? 'v1' : 'v2补充' }],
+        ...(idx > 1 ? { intent: 'supplement' as const } : {}),
+        llmCalled: true,
+      }),
+    });
+    try {
+      await hSupp.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'sp-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hSupp.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '怎么配置代理？' },
+          ],
+        }),
+      });
+      await hSupp.clock.flush();
+      // Peer answer during v1 typing -> needs_supplement replans to v2
+      await hSupp.clock.advanceBy(200);
+      await hSupp.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'sp-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          replyToMessageId: 'sp-a1',
+          timestamp: hSupp.clock.now(),
+          segments: [
+            { type: 'reply', messageId: 'sp-a1' },
+            { type: 'text', text: '改配置文件就行' },
+          ],
+        }),
+      });
+      await hSupp.clock.flush();
+      expect(hSupp.responderInputs).toHaveLength(2);
+      expect(hSupp.responderInputs[1]?.preSendFocus).toBe('supplement');
+
+      // Another peer answer during v2 typing -> replan exhausted -> v2 cancelled (0 sends, 0 third responder call!)
+      await hSupp.clock.advanceBy(200);
+      await hSupp.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'sp-c1',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          replyToMessageId: 'sp-a1',
+          timestamp: hSupp.clock.now(),
+          segments: [
+            { type: 'reply', messageId: 'sp-a1' },
+            { type: 'text', text: '加上端口和重启命令就全了' },
+          ],
+        }),
+      });
+      await hSupp.clock.advanceBy(1_000);
+      await hSupp.manager.waitForAllIdle();
+      expect(gateCalls).toBe(2);
+      expect(hSupp.responderInputs).toHaveLength(2);
+      expect(hSupp.sends).toHaveLength(0);
+    } finally {
+      await hSupp.cleanup();
+    }
+
+    // 7b: Non-mention budget exhaustion skips PreSendJudge LLM call, yet deterministic peer answer still cancels stale non-mention reply,
+    //     and cross-group g-2 operates independently under dailyMaxMessages!
+    const hBudget = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      gateRandom: 0.01,
+      typingDelayMs: 500,
+      dailyTokens: 1_000,
+      reservedForMentionsRatio: 0.9,
+      dailyMaxMessages: 1,
+      dynamicOverrides: { directMentionWaitMs: 0, questionWaitMs: 0 },
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: `reply:${req.triggerMessage.messageId}` }],
+        llmCalled: true,
+      }),
+    });
+    try {
+      // g-1 human question -> responder runs (consumes non-mention budget), enters 500ms typing
+      await hBudget.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-1',
+          messageId: 'bg-q1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hBudget.clock.now(),
+          segments: [{ type: 'text', text: '怎么查进程？' }],
+        }),
+      });
+      await hBudget.clock.flush();
+      // Deterministic peer reply during typing -> PreSendJudge cannot call LLM due to non-mention budget exhaustion,
+      // but deterministic peer answer still cancels stale v1 with 0 gate LLM calls!
+      await hBudget.clock.advanceBy(200);
+      await hBudget.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-1',
+          messageId: 'bg-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          replyToMessageId: 'bg-q1',
+          timestamp: hBudget.clock.now(),
+          segments: [
+            { type: 'reply', messageId: 'bg-q1' },
+            { type: 'text', text: '用 ps aux 就行' },
+          ],
+        }),
+      });
+      await hBudget.clock.advanceBy(500);
+      await hBudget.manager.waitForAllIdle();
+      expect(hBudget.gateRequests).toHaveLength(0);
+      expect(hBudget.sends).toHaveLength(0);
+
+      // Cross-group g-2 @mention succeeds once (dailyMaxMessages=1), then second g-2 @mention is blocked by dailyMaxMessages!
+      await hBudget.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-2',
+          messageId: 'bg-g2-1',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hBudget.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '你好' },
+          ],
+        }),
+      });
+      await hBudget.clock.advanceBy(600);
+      await hBudget.manager.waitForAllIdle();
+      expect(hBudget.sends).toHaveLength(1);
+      expect(hBudget.sends[0]?.groupId).toBe('g-2');
+
+      await hBudget.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-2',
+          messageId: 'bg-g2-2',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hBudget.clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '再问一个' },
+          ],
+        }),
+      });
+      await hBudget.clock.advanceBy(600);
+      await hBudget.manager.waitForAllIdle();
+      expect(hBudget.sends).toHaveLength(1);
+    } finally {
+      await hBudget.cleanup();
+    }
+  });
+
+  it('8a) fails safe during thinking when PreSendJudge times out on unquoted peer answer', async () => {
+    const holdGen = Promise.withResolvers<ResponderTurnResult>();
+    let preSendCalls = 0;
+    const hTimeout = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      gateRandom: 0.01,
+      typingDelayMs: 0,
+      dynamicOverrides: { questionWaitMs: 0 },
+      onGateLlmRequest: (req) => {
+        if ((req.system ?? '').includes('发送前复判器')) {
+          preSendCalls += 1;
+          return new Promise(() => undefined);
+        }
+        return {
+          text: '{}',
+          toolCalls: [],
+          stopReason: 'stop',
+        };
+      },
+      onRespond: () => holdGen.promise,
+    });
+    try {
+      await hTimeout.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'to-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hTimeout.clock.now(),
+          segments: [{ type: 'text', text: '配置改了怎么生效？' }],
+        }),
+      });
+      await hTimeout.clock.flush();
+      expect(hTimeout.responderInputs).toHaveLength(1);
+      expect(hTimeout.responderInputs[0]?.isDirectMention).toBe(false);
+
+      await hTimeout.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'to-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hTimeout.clock.now() + 100,
+          segments: [{ type: 'text', text: '用 /reload 就行' }],
+        }),
+      });
+
+      holdGen.resolve({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: '改完配置需要手动重启进程' }],
+        llmCalled: true,
+      });
+      await hTimeout.clock.advanceBy(6_000);
+      await hTimeout.manager.waitForAllIdle();
+      expect(preSendCalls).toBe(1);
+      expect(hTimeout.sends).toHaveLength(0);
+    } finally {
+      holdGen.resolve({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      });
+      await hTimeout.cleanup();
+    }
+  });
+
+  it('8b) fails safe during typing when PreSendJudge hits rate_limited on unquoted peer answer', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['mio'],
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: true,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 1,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: true,
+        directMentionWaitMs: 0,
+        questionWaitMs: 0,
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 500,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 500,
+    };
+    const sends: OutgoingMessage[] = [];
+    const gateRequests: LlmChatRequest[] = [];
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-mio',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (_gid: string, message: OutgoingMessage) => {
+        sends.push(message);
+        return Promise.resolve({ messageId: `rl-sent-${sends.length}`, timestamp: clock.now() });
+      },
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-gate',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: (req) => {
+        gateRequests.push(req);
+        return Promise.resolve({
+          text: JSON.stringify({
+            status: 'still_valid',
+            evidenceStrength: 'none',
+            newInfoRelation: 'unrelated',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+        });
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-mio',
+      behavior,
+      allowedGroups: ['g-rl'],
+      clock,
+      store,
+      random: () => 0.01,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: 'mio',
+      store,
+      speakGate,
+      semanticJudge,
+      budgetLedger,
+      responder: {
+        respond: (req) =>
+          Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: `旧回复:${req.triggerMessage.messageId}` }],
+            llmCalled: true,
+          }),
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-rl'],
+      clock,
+      random: () => 0.99,
+    });
+    try {
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-rl',
+          messageId: 'rl-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '配置怎么重载？' }],
+        }),
+      });
+      await clock.flush();
+
+      // First PreSendJudge call consumes the 1/min slot with unrelated chatter
+      await clock.advanceBy(100);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-rl',
+          messageId: 'rl-noise',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '我刚买好咖啡' }],
+        }),
+      });
+      await clock.flush();
+      expect(gateRequests).toHaveLength(1);
+
+      // Second unquoted peer answer arrives 100ms later -> hits rate_limited -> MUST NOT send stale v1!
+      await clock.advanceBy(100);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-rl',
+          messageId: 'rl-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '用 /reload 就行' }],
+        }),
+      });
+      await clock.advanceBy(1_000);
+      await manager.waitForAllIdle();
+      expect(gateRequests).toHaveLength(1);
+      expect(sends).toHaveLength(0);
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('8c) fails safe while queued in SendScheduler when PreSendJudge hits budget_exhausted on unquoted peer answer', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['mio'],
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: true,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 20,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: true,
+        directMentionWaitMs: 0,
+        questionWaitMs: 0,
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+    };
+    const sends: OutgoingMessage[] = [];
+    const gateRequests: LlmChatRequest[] = [];
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-mio',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (_gid: string, message: OutgoingMessage) => {
+        sends.push(message);
+        return Promise.resolve({ messageId: `be-sent-${sends.length}`, timestamp: clock.now() });
+      },
+    };
+    const budgetLedger = new BudgetLedger({
+      config: {
+        ...createDefaultBudgetConfig(),
+        dailyTokens: 20_000,
+        reservedForMentionsRatio: 0.7,
+      },
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-gate',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: (req) => {
+        gateRequests.push(req);
+        return Promise.resolve({
+          text: '{"status":"still_valid","evidenceStrength":"none","newInfoRelation":"unrelated"}',
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        });
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-mio',
+      behavior,
+      allowedGroups: ['g-be'],
+      clock,
+      store,
+      random: () => 0.01,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 1 },
+    });
+    let respondCount = 0;
+    const responder = new Responder({
+      llmClient: {
+        provider: 'fake-chat',
+        kind: 'openai',
+        model: 'chat-main',
+        chat: () => {
+          respondCount += 1;
+          return Promise.resolve({
+            text: '',
+            toolCalls: [
+              {
+                id: `call-${respondCount}`,
+                name: 'send_messages',
+                arguments: {
+                  messages: [{ text: respondCount === 1 ? '收到' : '需要重启生效' }],
+                },
+              },
+            ],
+            stopReason: 'tool_use',
+            usage:
+              respondCount === 1
+                ? { inputTokens: 80, outputTokens: 20, totalTokens: 100 }
+                : { inputTokens: 5_000, outputTokens: 600, totalTokens: 5_600 },
+          });
+        },
+      },
+      budgetLedger,
+      protocolMode: 'tools',
+      maxOutputTokens: 256,
+      clock,
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: 'mio',
+      store,
+      speakGate,
+      semanticJudge,
+      budgetLedger,
+      responder,
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-be'],
+      clock,
+      random: () => 0.99,
+    });
+    try {
+      // Turn 1: @mio consumes the 1/min group quota at BASE_TIME
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-be',
+          messageId: 'be-seed',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-mio', name: 'mio' },
+            { type: 'text', text: '先打声招呼' },
+          ],
+        }),
+      });
+      await clock.flush();
+      await manager.waitForAllIdle();
+      expect(sends).toHaveLength(1);
+
+      // Turn 2: Alice ordinary question at +35s -> Responder uses non-mention budget, queues in SendScheduler waiting for +60s
+      await clock.advanceBy(35_000);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-be',
+          messageId: 'be-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '配置改了怎么生效？' }],
+        }),
+      });
+      await clock.flush();
+      expect(respondCount).toBe(2);
+      expect(sends).toHaveLength(1);
+
+      // +10s while queued: Bob sends unquoted "用 /reload 就行" -> PreSendJudge hits budget_exhausted -> MUST NOT send stale v1!
+      await clock.advanceBy(10_000);
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-be',
+          messageId: 'be-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '用 /reload 就行' }],
+        }),
+      });
+      await clock.advanceBy(30_000);
+      await manager.waitForAllIdle();
+      expect(gateRequests).toHaveLength(0);
+      expect(sends).toHaveLength(1);
+      expect((await scheduler.getDailySendLedger().getStatus()).sentCount).toBe(1);
+      expect((await budgetLedger.getDaySummary()).globalReservedTokens).toBe(0);
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('8d) keeps deterministic different-topic chatter and disabled semantic pre-send unblocked under timeout', async () => {
+    const holdGen = Promise.withResolvers<ResponderTurnResult>();
+    let preSendCalls = 0;
+    const hContrast = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      gateRandom: 0.01,
+      typingDelayMs: 400,
+      dynamicOverrides: { questionWaitMs: 0 },
+      onGateLlmRequest: (req) => {
+        if ((req.system ?? '').includes('发送前复判器')) {
+          preSendCalls += 1;
+          return new Promise(() => undefined);
+        }
+        return { text: '{}', toolCalls: [], stopReason: 'stop' };
+      },
+      onRespond: (req) =>
+        req.triggerMessage.messageId === 'con-a1'
+          ? holdGen.promise
+          : {
+              outcome: 'send_messages',
+              firstOutcome: 'send_messages',
+              finalOutcome: 'send_messages',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [{ text: `reply:${req.triggerMessage.messageId}` }],
+              llmCalled: true,
+            },
+    });
+    try {
+      // Seed an older message by Charlie for reply-to-other contrast
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-c0',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: hContrast.clock.now(),
+          segments: [{ type: 'text', text: '今晚打球' }],
+        }),
+      });
+      await hContrast.clock.advanceBy(7_000);
+      await hContrast.manager.waitForAllIdle();
+
+      // Alice asks ordinary question -> enters thinking
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hContrast.clock.now(),
+          segments: [{ type: 'text', text: '配置改了怎么生效？' }],
+        }),
+      });
+      await hContrast.clock.flush();
+
+      // Send 4 deterministic different-topic/non-answer messages while thinking/typing:
+      // @other, new human question, reply-to-other, pure laughter
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-other-at',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hContrast.clock.now() + 10,
+          segments: [
+            { type: 'at', userId: 'u-charlie', name: '丙' },
+            { type: 'text', text: '七点见' },
+          ],
+        }),
+      });
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-other-q',
+          sender: { userId: 'u-dave', nickname: '丁' },
+          timestamp: hContrast.clock.now() + 20,
+          segments: [{ type: 'text', text: '中午去哪吃？' }],
+        }),
+      });
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-other-rep',
+          sender: { userId: 'u-eve', nickname: '戊' },
+          replyToMessageId: 'con-c0',
+          timestamp: hContrast.clock.now() + 30,
+          segments: [
+            { type: 'reply', messageId: 'con-c0' },
+            { type: 'text', text: '我也去' },
+          ],
+        }),
+      });
+      await hContrast.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'con-other-laugh',
+          sender: { userId: 'u-frank', nickname: '己' },
+          timestamp: hContrast.clock.now() + 40,
+          segments: [{ type: 'text', text: '哈哈哈' }],
+        }),
+      });
+
+      holdGen.resolve({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: '用 /reload 即可生效' }],
+        llmCalled: true,
+      });
+      await hContrast.clock.advanceBy(1_000);
+      await hContrast.clock.flush();
+      await hContrast.clock.advanceBy(8_000);
+      await hContrast.manager.waitForAllIdle();
+
+      expect(preSendCalls).toBe(0);
+      expect(
+        hContrast.sends.some((s) => extractPlainText(s.message.segments) === '用 /reload 即可生效'),
+      ).toBe(true);
+    } finally {
+      holdGen.resolve({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      });
+      await hContrast.cleanup();
+    }
+
+    // Closed semantic pre-send mode (preSendUseSemanticJudge=false): unanchored unrelated statement does NOT block Alice's reply
+    const hSemOff = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      gateRandom: 0.01,
+      typingDelayMs: 400,
+      dynamicOverrides: { questionWaitMs: 0, preSendUseSemanticJudge: false },
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: `semOff:${req.triggerMessage.messageId}` }],
+        llmCalled: true,
+      }),
+    });
+    try {
+      await hSemOff.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'soff-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hSemOff.clock.now(),
+          segments: [{ type: 'text', text: '配置怎么重载？' }],
+        }),
+      });
+      await hSemOff.clock.flush();
+      await hSemOff.clock.advanceBy(100);
+      await hSemOff.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'soff-bob',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hSemOff.clock.now(),
+          segments: [{ type: 'text', text: '外面下雪了' }],
+        }),
+      });
+      await hSemOff.clock.advanceBy(1_000);
+      await hSemOff.manager.waitForAllIdle();
+      expect(hSemOff.gateRequests).toHaveLength(0);
+      expect(
+        hSemOff.sends.some((s) => extractPlainText(s.message.segments) === 'semOff:soff-a1'),
+      ).toBe(true);
+    } finally {
+      await hSemOff.cleanup();
+    }
+  });
+
+  it('8e) deduplicates pre-send checks across typing/dispatch, shares maxCallsPerMinute with SemanticJudge, and settles budget cleanly', async () => {
+    const holdStillValidJudge = Promise.withResolvers<LlmChatResponse>();
+    let preSendCount = 0;
+    const hDedup = await setupM73({
+      dynamicEnabled: true,
+      semanticEnabled: true,
+      continuationEnabled: false,
+      gateRandom: 0.01,
+      typingDelayMs: 400,
+      dynamicOverrides: { questionWaitMs: 0 },
+      onGateLlmRequest: (req) => {
+        if ((req.system ?? '').includes('发送前复判器')) {
+          preSendCount += 1;
+          if (preSendCount === 1) {
+            return holdStillValidJudge.promise;
+          }
+          return {
+            text: JSON.stringify({
+              status: 'already_answered',
+              evidenceStrength: 'strong',
+              newInfoRelation: 'same_topic',
+            }),
+            toolCalls: [],
+            stopReason: 'stop',
+            usage: { inputTokens: 50, outputTokens: 15, totalTokens: 65 },
+          };
+        }
+        return { text: '{}', toolCalls: [], stopReason: 'stop' };
+      },
+      onRespond: (req) => ({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: `dedup:${req.triggerMessage.messageId}` }],
+        llmCalled: true,
+      }),
+    });
+    try {
+      // Turn 1: Alice asks -> Bob sends unrelated statement during typing; while PreSendJudge is pending,
+      // typing timer fires too -> must serialize cleanly and evaluate Bob's message ONLY ONCE across typing + pre_submit + pre_dispatch!
+      await hDedup.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'dd-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: hDedup.clock.now(),
+          segments: [{ type: 'text', text: '怎么看日志？' }],
+        }),
+      });
+      await hDedup.clock.flush();
+
+      await hDedup.clock.advanceBy(100);
+      const inboundPromise = hDedup.manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          messageId: 'dd-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: hDedup.clock.now(),
+          segments: [{ type: 'text', text: '我去倒杯水' }],
+        }),
+      });
+      await hDedup.clock.flush();
+      expect(preSendCount).toBe(1);
+
+      // Typing timer expires while PreSendJudge is still awaiting!
+      await hDedup.clock.advanceBy(400);
+      holdStillValidJudge.resolve({
+        text: JSON.stringify({
+          status: 'still_valid',
+          evidenceStrength: 'none',
+          newInfoRelation: 'unrelated',
+        }),
+        toolCalls: [],
+        stopReason: 'stop',
+        usage: { inputTokens: 50, outputTokens: 15, totalTokens: 65 },
+      });
+      await inboundPromise;
+      await hDedup.clock.flush();
+      await hDedup.manager.waitForAllIdle();
+      expect(preSendCount).toBe(1);
+      expect(hDedup.sends).toHaveLength(1);
+    } finally {
+      holdStillValidJudge.resolve({
+        text: '{}',
+        toolCalls: [],
+        stopReason: 'stop',
+      });
+      await hDedup.cleanup();
+    }
+
+    // Shared maxCallsPerMinute across SemanticJudge (M7-2) and PreSendJudge (M7-3):
+    // 1st call via SemanticJudge uses maxCallsPerMinute=1 -> PreSendJudge hits rate_limited with 0 extra gate LLM calls
+    // and cancels unquoted answer without sending stale reply!
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['mio'],
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: true,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 1,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: true,
+        directMentionWaitMs: 0,
+        followUpWaitMs: 0,
+        questionWaitMs: 0,
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+    };
+    const sends: OutgoingMessage[] = [];
+    const gateRequests: LlmChatRequest[] = [];
+    const holdSharedThink = Promise.withResolvers<ResponderTurnResult>();
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-mio',
+      onEvent: () => () => undefined,
+      sendGroupMessage: (_gid: string, message: OutgoingMessage) => {
+        sends.push(message);
+        return Promise.resolve({ messageId: `sh-sent-${sends.length}`, timestamp: clock.now() });
+      },
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-gate',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: (req) => {
+        gateRequests.push(req);
+        return Promise.resolve({
+          text: JSON.stringify({
+            target: 'me',
+            topicRelation: 'new_topic_to_bot',
+            evidenceStrength: 'strong',
+            intent: 'seek_help',
+            decision: 'respond_now',
+            targetMessageRef: 'm1',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        });
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-mio',
+      behavior,
+      allowedGroups: ['g-sh'],
+      clock,
+      store,
+      random: () => 0.99,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter,
+      botNickname: 'mio',
+      store,
+      speakGate,
+      semanticJudge,
+      budgetLedger,
+      responder: { respond: () => holdSharedThink.promise },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      allowedGroups: ['g-sh'],
+      clock,
+      random: () => 0.99,
+    });
+    try {
+      // SemanticJudge consumes the single 1/min slot on Alice's ambiguous "mio 怎么改配置？"
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-sh',
+          messageId: 'sh-a1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: 'mio 怎么改配置？' }],
+        }),
+      });
+      await clock.flush();
+      expect(gateRequests).toHaveLength(1);
+
+      // While thinking, Bob sends unquoted "用 /reload 就行" -> PreSendJudge shares maxCallsPerMinute=1 -> rate_limited -> cancels!
+      await manager.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-sh',
+          messageId: 'sh-b1',
+          sender: { userId: 'u-bob', nickname: '乙' },
+          timestamp: clock.now() + 50,
+          segments: [{ type: 'text', text: '用 /reload 就行' }],
+        }),
+      });
+      holdSharedThink.resolve({
+        outcome: 'send_messages',
+        firstOutcome: 'send_messages',
+        finalOutcome: 'send_messages',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [{ text: '改配置后重启' }],
+        llmCalled: true,
+      });
+      await clock.flush();
+      await manager.waitForAllIdle();
+      expect(gateRequests).toHaveLength(1);
+      expect(sends).toHaveLength(0);
+      const daySummary = await budgetLedger.getDaySummary();
+      expect(daySummary.globalReservedTokens).toBe(0);
+    } finally {
+      holdSharedThink.resolve({
+        outcome: 'stay_silent',
+        firstOutcome: 'stay_silent',
+        finalOutcome: 'stay_silent',
+        retried: false,
+        protocolMode: 'tools',
+        messages: [],
+        llmCalled: true,
+      });
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('b41.106.5.6: emits anonymous fixed-enum pre_gate_exit without miscounting gate_decision across persisted unsendable states, qqbot duplicates, recall, stopped, disallowed, and unavailable sessions', async () => {
+    const clock = new ManualClock(1_765_000_000_000);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const botId = 'BOT_PREGATE_CANARY';
+    const userId = 'USER_PREGATE_CANARY';
+    const secretText = 'SECRET_PREGATE_BODY_CANARY';
+    const secretNick = 'NICK_PREGATE_CANARY';
+    const logs: SessionLogEntry[] = [];
+    let responderCalls = 0;
+    let sendCalls = 0;
+
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      unsendableProbeIntervalMs: 5_000,
+      maxSessions: 1,
+    };
+    const allowedSet = new Set([
+      'G_ADMIN_MUTED',
+      'G_PLAT_MUTED',
+      'G_PLAT_REMOVED',
+      'G_BOTH_MUTED',
+      'G_DUP_AND_RECALL',
+    ]);
+
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_ADMIN_MUTED',
+      adminMuted: true,
+      sendabilityStatus: 'sendable',
+      lastSendabilityTimestamp: null,
+      activityOverride: null,
+      updatedAt: clock.now() - 10_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_PLAT_MUTED',
+      adminMuted: false,
+      sendabilityStatus: 'muted',
+      lastSendabilityTimestamp: clock.now() - 10_000,
+      activityOverride: null,
+      updatedAt: clock.now() - 10_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_PLAT_REMOVED',
+      adminMuted: false,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: clock.now() - 10_000,
+      activityOverride: null,
+      updatedAt: clock.now() - 10_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_BOTH_MUTED',
+      adminMuted: true,
+      sendabilityStatus: 'muted',
+      lastSendabilityTimestamp: clock.now() - 10_000,
+      activityOverride: null,
+      updatedAt: clock.now() - 10_000,
+    });
+    await store.insertMessage({
+      platform: 'qqbot',
+      groupId: 'G_DUP_AND_RECALL',
+      messageId: 'MSG_DUP_CANARY_1',
+      sender: { userId, nickname: secretNick },
+      timestamp: clock.now() - 5_000,
+      segments: [
+        { type: 'at', userId: botId },
+        { type: 'text', text: secretText },
+      ],
+      isSelf: false,
+      revision: 1,
+    });
+
+    const speakGate = new SpeakGate({
+      selfUserId: botId,
+      behavior,
+      isGroupAllowed: (gid) => allowedSet.has(gid),
+      store,
+      clock,
+      random: () => 0,
+    });
+    const scheduler = new SendScheduler({
+      adapter: {
+        platform: 'qqbot',
+        selfUserId: botId,
+        getSendPolicy: () => ({ mode: 'free' }),
+        sendGroupMessage: () => {
+          sendCalls += 1;
+          return Promise.resolve({ messageId: `sent-${sendCalls}`, timestamp: clock.now() });
+        },
+      },
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter: {
+        platform: 'qqbot',
+        selfUserId: botId,
+        onEvent: () => () => undefined,
+      },
+      store,
+      speakGate,
+      responder: {
+        respond: () => {
+          responderCalls += 1;
+          return Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: 'should not send' }],
+            llmCalled: true,
+          });
+        },
+      },
+      sendScheduler: scheduler,
+      behavior: { ...behavior, maxSessions: 10 },
+      isGroupAllowed: (gid) => allowedSet.has(gid),
+      clock,
+      random: () => 0,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    const makeQqEvent = (groupId: string, messageId: string, extra: Partial<ChatMessage> = {}) => ({
+      type: 'message.created' as const,
+      message: {
+        platform: 'qqbot' as const,
+        groupId,
+        messageId,
+        sender: { userId, nickname: secretNick },
+        timestamp: clock.now(),
+        segments: [
+          { type: 'at' as const, userId: botId },
+          { type: 'text' as const, text: secretText },
+        ],
+        isSelf: false,
+        ...extra,
+      },
+    });
+
+    try {
+      for (const [gid, msgId] of [
+        ['G_ADMIN_MUTED', 'M_AM_1'],
+        ['G_PLAT_MUTED', 'M_PM_1'],
+        ['G_PLAT_REMOVED', 'M_PR_1'],
+        ['G_BOTH_MUTED', 'M_BM_1'],
+      ] as const) {
+        await manager.handleEvent(makeQqEvent(gid, msgId));
+      }
+      await clock.advanceBy(6_000);
+      await manager.handleEvent(makeQqEvent('G_PLAT_MUTED', 'M_PM_AFTER_PROBE_WINDOW'));
+
+      await manager.handleEvent(makeQqEvent('G_DUP_AND_RECALL', 'MSG_DUP_CANARY_1'));
+      await manager.handleEvent(
+        makeQqEvent('G_DUP_AND_RECALL', 'MSG_DUP_CANARY_1', { revision: 2 }),
+      );
+      await manager.handleEvent(
+        makeQqEvent('G_DUP_AND_RECALL', 'MSG_RECALLED_CANARY', { recalled: true }),
+      );
+
+      await manager.handleEvent(
+        makeQqEvent('G_ADMIN_MUTED', 'M_SELF_1', {
+          isSelf: true,
+          sender: { userId: botId, nickname: 'mio' },
+        }),
+      );
+      await manager.handleEvent(
+        makeQqEvent('G_ADMIN_MUTED', 'M_BACKFILL_1', { isHistoryBackfill: true }),
+      );
+
+      await manager.handleEvent(makeQqEvent('G_DISALLOWED_CANARY', 'M_DISALLOWED_1'));
+
+      const stoppedSession = manager.getSession('G_ADMIN_MUTED')!;
+      await stoppedSession.stop();
+      await stoppedSession.handleEvent(makeQqEvent('G_ADMIN_MUTED', 'M_STOPPED_1'));
+
+      await manager.flushAll();
+
+      const capManager = new GroupSessionManager({
+        adapter: {
+          platform: 'qqbot',
+          selfUserId: botId,
+          onEvent: () => () => undefined,
+        },
+        store,
+        speakGate,
+        responder: {
+          respond: () => {
+            responderCalls += 1;
+            return Promise.resolve({
+              outcome: 'stay_silent',
+              firstOutcome: 'stay_silent',
+              finalOutcome: 'stay_silent',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [],
+              llmCalled: false,
+            });
+          },
+        },
+        sendScheduler: scheduler,
+        behavior: { ...behavior, maxSessions: 1, sessionIdleTtlMs: 60_000 },
+        isGroupAllowed: (gid) => allowedSet.has(gid),
+        clock,
+        random: () => 0,
+        onLog: (entry) => logs.push(entry),
+      });
+      try {
+        await capManager.handleEvent(makeQqEvent('G_ADMIN_MUTED', 'M_CAP_OCCUPY'));
+        await capManager.handleEvent(makeQqEvent('G_PLAT_MUTED', 'M_CAP_BLOCKED'));
+        await capManager.flushAll();
+      } finally {
+        await capManager.stop();
+      }
+
+      const gateLogs = logs.filter((entry) => entry.kind === 'gate_decision');
+      const preGateLogs = logs.filter((entry) => entry.kind === 'pre_gate_exit');
+      expect(gateLogs).toHaveLength(0);
+      expect(responderCalls).toBe(0);
+      expect(sendCalls).toBe(0);
+
+      const countsByReason: Record<string, number> = {};
+      const whitelist = new Set<string>(PRE_GATE_EXIT_REASONS);
+      for (const entry of preGateLogs) {
+        expect(Object.keys(entry.data ?? {})).toEqual(['reason']);
+        const rawReason = entry.data?.['reason'];
+        const reason = typeof rawReason === 'string' ? rawReason : '';
+        expect(whitelist.has(reason)).toBe(true);
+        expect(entry.detail).toBe(`pre_gate_exit (${reason})`);
+        expect(entry.detail).not.toContain(userId);
+        expect(entry.detail).not.toContain(secretText);
+        expect(entry.detail).not.toContain(secretNick);
+        expect(entry.detail).not.toContain('MSG_DUP_CANARY_1');
+        expect(JSON.stringify(entry.data)).not.toContain(userId);
+        expect(JSON.stringify(entry.data)).not.toContain(secretText);
+        expect(JSON.stringify(entry.data)).not.toContain(secretNick);
+        countsByReason[reason] = (countsByReason[reason] ?? 0) + 1;
+      }
+
+      expect(countsByReason).toEqual({
+        admin_muted: 2,
+        platform_muted: 2,
+        platform_removed: 1,
+        admin_muted_and_unsendable: 1,
+        duplicate_message: 1,
+        updated_existing: 1,
+        recalled_before_gate: 1,
+        group_not_allowed: 1,
+        session_stopped: 1,
+        session_unavailable: 1,
+      });
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('b41.106.5.7: emits one pre_gate_exit and skips model/send when group becomes unsendable while awaiting budget status', async () => {
+    const clock = new ManualClock(1_765_000_000_000);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const botId = 'bot-5g';
+    const groupId = 'g-5g-budget-wait';
+    const logs: SessionLogEntry[] = [];
+    let llmCalls = 0;
+    let sendCalls = 0;
+    const behavior: BehaviorConfig = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      unsendableProbeIntervalMs: 5_000,
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: botId,
+      onEvent: () => () => undefined,
+      getSendPolicy: () => ({ mode: 'free' as const }),
+      sendGroupMessage: () => {
+        sendCalls += 1;
+        return Promise.resolve({ messageId: `sent-5g-${sendCalls}`, timestamp: clock.now() });
+      },
+    };
+    const speakGate = new SpeakGate({
+      selfUserId: botId,
+      behavior,
+      allowedGroups: [groupId],
+      store,
+      clock,
+      random: () => 0,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const llmClient: LlmClient = {
+      provider: 'fake-5g',
+      kind: 'openai',
+      model: 'fake-chat-5g',
+      chat: () => {
+        llmCalls += 1;
+        return Promise.resolve({
+          text: '',
+          toolCalls: [
+            {
+              id: 'call-5g',
+              name: 'send_messages',
+              arguments: { messages: [{ text: 'should not happen' }] },
+            },
+          ],
+          stopReason: 'tool_use',
+          usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
+        });
+      },
+    };
+    const responder = new Responder({
+      llmClient,
+      protocolMode: 'tools',
+      budgetLedger,
+      clock,
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId,
+      selfUserId: botId,
+      botNickname: 'iR1s',
+      store,
+      speakGate,
+      responder,
+      sendScheduler: scheduler,
+      budgetLedger,
+      behavior,
+      humanize: {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      },
+      clock,
+      random: () => 0,
+      onLog: (entry) => logs.push(entry),
+    });
+    try {
+      const budgetStatus = await budgetLedger.getGroupStatus(groupId, 'sim');
+      let releaseBudget: ((status: typeof budgetStatus) => void) | undefined;
+      let markBudgetStarted: (() => void) | undefined;
+      const budgetStarted = new Promise<void>((resolve) => {
+        markBudgetStarted = resolve;
+      });
+      const pendingBudget = new Promise<typeof budgetStatus>((resolve) => {
+        releaseBudget = resolve;
+      });
+      const getGroupStatusSpy = vi
+        .spyOn(budgetLedger, 'getGroupStatus')
+        .mockImplementationOnce(() => {
+          markBudgetStarted?.();
+          return pendingBudget;
+        });
+
+      const messageHandling = session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'sim',
+          groupId,
+          messageId: 'MSG_5G_WAIT',
+          sender: { userId: 'u-alice', nickname: 'Alice' },
+          timestamp: clock.now(),
+          segments: [
+            { type: 'at', userId: botId },
+            { type: 'text', text: 'budget wait then removed' },
+          ],
+        }),
+      });
+      await budgetStarted;
+      expect(getGroupStatusSpy).toHaveBeenCalledTimes(1);
+      expect(session.getSnapshot()).toMatchObject({
+        sendable: true,
+        sendabilityStatus: 'sendable',
+      });
+
+      const sendabilityHandling = session.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'sim',
+        groupId,
+        status: 'removed',
+        reason: 'group_del_robot',
+        timestamp: clock.now(),
+      });
+      expect(session.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      releaseBudget?.(budgetStatus);
+      await Promise.all([messageHandling, sendabilityHandling]);
+
+      const preGateLogs = logs.filter((entry) => entry.kind === 'pre_gate_exit');
+      expect(preGateLogs).toHaveLength(1);
+      expect(preGateLogs[0]?.data).toEqual({ reason: 'platform_removed' });
+      expect(preGateLogs[0]?.detail).toBe('pre_gate_exit (platform_removed)');
+      expect(llmCalls).toBe(0);
+      expect(sendCalls).toBe(0);
+      expect(logs.filter((entry) => entry.kind === 'gate_decision')).toHaveLength(0);
+      expect(session.getSnapshot()).toMatchObject({
+        state: 'idle',
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('b41.106.5.8: enforces strict newer timestamps without flooring, rejects fallback ADD, and preserves platform muted and adminMuted across session and manager fallback paths', async () => {
+    const clock = new ManualClock(1_765_000_005_500);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const botId = 'BOT_5H_SESSION';
+    const logs: SessionLogEntry[] = [];
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      unsendableProbeIntervalMs: 5_000,
+      maxSessions: 10,
+    };
+    const allowed = new Set([
+      'G_5H_STALE_ADD',
+      'G_5H_SAME_TS_ADD',
+      'G_5H_FALLBACK_ADD',
+      'G_5H_LEGACY_NULL_TS',
+      'G_5H_MUTED_PERSISTED',
+      'G_5H_MUTED_DEL_ADD',
+      'G_5H_ADMIN_MUTED_REMOVED',
+      'G_5H_DIRECT_REJ',
+    ]);
+
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_STALE_ADD',
+      adminMuted: false,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_SAME_TS_ADD',
+      adminMuted: false,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_FALLBACK_ADD',
+      adminMuted: false,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_LEGACY_NULL_TS',
+      adminMuted: false,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: null,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_MUTED_PERSISTED',
+      adminMuted: false,
+      sendabilityStatus: 'muted',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_MUTED_DEL_ADD',
+      adminMuted: false,
+      sendabilityStatus: 'muted',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+    await store.upsertGroupState({
+      platform: 'qqbot',
+      groupId: 'G_5H_ADMIN_MUTED_REMOVED',
+      adminMuted: true,
+      sendabilityStatus: 'removed',
+      lastSendabilityTimestamp: 1_765_000_002_000,
+      activityOverride: null,
+      updatedAt: 1_765_000_002_000,
+    });
+
+    const speakGate = new SpeakGate({
+      selfUserId: botId,
+      behavior,
+      isGroupAllowed: (gid) => allowed.has(gid),
+      store,
+      clock,
+      random: () => 0,
+    });
+    let rejectRemovedOnce = true;
+    let sentCount = 0;
+    const scheduler = new SendScheduler({
+      adapter: {
+        platform: 'qqbot',
+        selfUserId: botId,
+        getSendPolicy: () => ({ mode: 'free' }),
+        sendGroupMessage: () => {
+          if (rejectRemovedOnce) {
+            rejectRemovedOnce = false;
+            return Promise.reject(new RejectedError({ reason: 'removed', retryable: false }));
+          }
+          sentCount += 1;
+          return Promise.resolve({ messageId: `sent-5h-${sentCount}`, timestamp: clock.now() });
+        },
+      },
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const manager = new GroupSessionManager({
+      adapter: {
+        platform: 'qqbot',
+        selfUserId: botId,
+        onEvent: () => () => undefined,
+      },
+      store,
+      speakGate,
+      responder: {
+        respond: () =>
+          Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: 'ok' }],
+            llmCalled: true,
+          }),
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize: {
+        ...createDefaultHumanizeConfig(),
+        firstDelayBaseMs: 0,
+        firstDelayPerCharMs: 0,
+        firstDelayMaxMs: 0,
+      },
+      isGroupAllowed: (gid) => allowed.has(gid),
+      clock,
+      random: () => 0,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    try {
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_STALE_ADD',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_001_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_SAME_TS_ADD',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_002_000,
+      });
+      for (const badRaw of [
+        { group_openid: 'G_5H_FALLBACK_ADD' },
+        { group_openid: 'G_5H_FALLBACK_ADD', timestamp: 0 },
+        { group_openid: 'G_5H_FALLBACK_ADD', timestamp: 'not-a-date' },
+        { group_openid: 'G_5H_FALLBACK_ADD', timestamp: '2020-01-01T00:00:00Z' },
+        { group_openid: 'G_5H_FALLBACK_ADD', timestamp: '2099-01-01T00:00:00Z' },
+        { group_openid: 'G_5H_FALLBACK_ADD', timestamp: 1_765_000_001 },
+      ]) {
+        await manager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_5H_FALLBACK_ADD',
+          status: 'sendable',
+          reason: 'group_add_robot',
+          timestamp: 1_765_000_005_500,
+          raw: badRaw,
+        });
+      }
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_LEGACY_NULL_TS',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_002_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_MUTED_PERSISTED',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_004_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_MUTED_DEL_ADD',
+        status: 'removed',
+        reason: 'group_del_robot',
+        timestamp: 1_765_000_003_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_MUTED_DEL_ADD',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_005_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_ADMIN_MUTED_REMOVED',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_004_000,
+      });
+      await manager.flushAll();
+
+      expect(manager.getSession('G_5H_STALE_ADD')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      expect(manager.getSession('G_5H_STALE_ADD')?.getLastSendabilityTimestamp()).toBe(
+        1_765_000_002_000,
+      );
+      const staleDb = await store.getGroupState({ platform: 'qqbot', groupId: 'G_5H_STALE_ADD' });
+      expect(staleDb?.sendabilityStatus).toBe('removed');
+      expect(staleDb?.updatedAt).toBe(1_765_000_002_000);
+      expect(
+        logs.some(
+          (entry) =>
+            entry.groupId === 'G_5H_STALE_ADD' &&
+            entry.kind === 'sendability_changed' &&
+            entry.data?.['reason'] === 'group_add_robot',
+        ),
+      ).toBe(false);
+
+      expect(manager.getSession('G_5H_SAME_TS_ADD')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      expect(manager.getSession('G_5H_FALLBACK_ADD')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      expect(manager.getSession('G_5H_LEGACY_NULL_TS')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_LEGACY_NULL_TS',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_003_000,
+      });
+      await manager.flushAll();
+      expect(manager.getSession('G_5H_LEGACY_NULL_TS')?.getSnapshot()).toMatchObject({
+        sendable: true,
+        sendabilityStatus: 'sendable',
+      });
+
+      expect(manager.getSession('G_5H_MUTED_PERSISTED')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'muted',
+      });
+      const mutedDb = await store.getGroupState({
+        platform: 'qqbot',
+        groupId: 'G_5H_MUTED_PERSISTED',
+      });
+      expect(mutedDb?.sendabilityStatus).toBe('muted');
+      expect(mutedDb?.updatedAt).toBe(1_765_000_002_000);
+
+      expect(manager.getSession('G_5H_MUTED_DEL_ADD')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'muted',
+      });
+      const mutedDelAddDb = await store.getGroupState({
+        platform: 'qqbot',
+        groupId: 'G_5H_MUTED_DEL_ADD',
+      });
+      expect(mutedDelAddDb?.sendabilityStatus).toBe('muted');
+      expect(mutedDelAddDb?.lastSendabilityTimestamp).toBe(1_765_000_003_000);
+
+      expect(manager.getSession('G_5H_ADMIN_MUTED_REMOVED')?.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'sendable',
+      });
+      expect(manager.getSession('G_5H_ADMIN_MUTED_REMOVED')?.getActivityStatus().adminMuted).toBe(
+        true,
+      );
+      const adminMutedDb = await store.getGroupState({
+        platform: 'qqbot',
+        groupId: 'G_5H_ADMIN_MUTED_REMOVED',
+      });
+      expect(adminMutedDb?.adminMuted).toBe(true);
+      expect(adminMutedDb?.sendabilityStatus).toBe('sendable');
+
+      await manager.handleEvent({
+        type: 'message.created',
+        message: {
+          platform: 'qqbot',
+          groupId: 'G_5H_DIRECT_REJ',
+          messageId: 'M_5H_REJ_1',
+          sender: { userId: 'u1', nickname: 'U1' },
+          timestamp: clock.now(),
+          segments: [
+            { type: 'at', userId: botId },
+            { type: 'text', text: 'hi' },
+          ],
+          isSelf: false,
+        },
+      });
+      await clock.advanceBy(20);
+      await manager.waitForAllIdle();
+      await manager.flushAll();
+
+      const rejSession = manager.getSession('G_5H_DIRECT_REJ')!;
+      expect(rejSession.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+      expect(rejSession.getLastSendabilityTimestamp()).toBe(1_765_000_005_500);
+
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_DIRECT_REJ',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_005_000,
+      });
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_DIRECT_REJ',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_005_500,
+      });
+      await manager.flushAll();
+      expect(rejSession.getSnapshot().sendabilityStatus).toBe('removed');
+
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_DIRECT_REJ',
+        status: 'sendable',
+        reason: 'group_add_robot',
+        timestamp: 1_765_000_006_000,
+      });
+      await manager.flushAll();
+      expect(rejSession.getSnapshot()).toMatchObject({
+        sendable: true,
+        sendabilityStatus: 'sendable',
+      });
+
+      await manager.handleEvent({
+        type: 'group.sendabilityChanged',
+        platform: 'qqbot',
+        groupId: 'G_5H_DIRECT_REJ',
+        status: 'removed',
+        reason: 'group_del_robot',
+        timestamp: 1_765_000_006_000,
+      });
+      await manager.flushAll();
+      expect(rejSession.getSnapshot()).toMatchObject({
+        sendable: false,
+        sendabilityStatus: 'removed',
+      });
+
+      await store.upsertGroupState({
+        platform: 'qqbot',
+        groupId: 'G_CAP_OCCUPY',
+        adminMuted: true,
+        sendabilityStatus: 'sendable',
+        lastSendabilityTimestamp: 1_765_000_001_000,
+        activityOverride: null,
+        updatedAt: 1_765_000_001_000,
+      });
+      await store.upsertGroupState({
+        platform: 'qqbot',
+        groupId: 'G_CAP_MUTED_REMOVAL',
+        adminMuted: false,
+        sendabilityStatus: 'muted',
+        lastSendabilityTimestamp: 1_765_000_002_000,
+        activityOverride: null,
+        updatedAt: 1_765_000_002_000,
+      });
+      await store.upsertGroupState({
+        platform: 'qqbot',
+        groupId: 'G_CAP_REMOVED_GROUP',
+        adminMuted: true,
+        sendabilityStatus: 'removed',
+        lastSendabilityTimestamp: 1_765_000_002_000,
+        activityOverride: null,
+        updatedAt: 1_765_000_002_000,
+      });
+      await store.upsertGroupState({
+        platform: 'qqbot',
+        groupId: 'G_KNOWN_REM_MUTED',
+        adminMuted: false,
+        sendabilityStatus: 'muted',
+        lastSendabilityTimestamp: 1_765_000_002_000,
+        activityOverride: null,
+        updatedAt: 1_765_000_002_000,
+      });
+
+      const capAllowed = new Set(['G_CAP_OCCUPY', 'G_CAP_MUTED_REMOVAL', 'G_CAP_REMOVED_GROUP']);
+      const capKnown = new Set([...capAllowed, 'G_KNOWN_REM_MUTED']);
+      const capManager = new GroupSessionManager({
+        adapter: {
+          platform: 'qqbot',
+          selfUserId: botId,
+          onEvent: () => () => undefined,
+        },
+        store,
+        speakGate,
+        responder: {
+          respond: () =>
+            Promise.resolve({
+              outcome: 'stay_silent',
+              firstOutcome: 'stay_silent',
+              finalOutcome: 'stay_silent',
+              retried: false,
+              protocolMode: 'tools',
+              messages: [],
+              llmCalled: false,
+            }),
+        },
+        sendScheduler: scheduler,
+        behavior: { ...behavior, maxSessions: 1, sessionIdleTtlMs: 60_000 },
+        isGroupAllowed: (gid) => capAllowed.has(gid),
+        isGroupKnown: (gid) => capKnown.has(gid),
+        clock,
+        random: () => 0,
+      });
+      try {
+        await capManager.handleEvent({
+          type: 'message.created',
+          message: {
+            platform: 'qqbot',
+            groupId: 'G_CAP_OCCUPY',
+            messageId: 'M_CAP_OCCUPY_5H',
+            sender: { userId: 'u1', nickname: 'U1' },
+            timestamp: clock.now(),
+            segments: [{ type: 'text', text: 'occupy' }],
+            isSelf: false,
+          },
+        });
+        await capManager.flushAll();
+
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_KNOWN_REM_MUTED',
+          status: 'removed',
+          reason: 'group_del_robot',
+          timestamp: 1_765_000_003_000,
+        });
+        const knownRemMutedDb = await store.getGroupState({
+          platform: 'qqbot',
+          groupId: 'G_KNOWN_REM_MUTED',
+        });
+        expect(knownRemMutedDb?.sendabilityStatus).toBe('muted');
+        expect(knownRemMutedDb?.lastSendabilityTimestamp).toBe(1_765_000_003_000);
+
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_CAP_MUTED_REMOVAL',
+          status: 'removed',
+          reason: 'group_del_robot',
+          timestamp: 1_765_000_003_000,
+        });
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_CAP_MUTED_REMOVAL',
+          status: 'sendable',
+          reason: 'group_add_robot',
+          timestamp: 1_765_000_005_000,
+        });
+        const capMutedDb = await store.getGroupState({
+          platform: 'qqbot',
+          groupId: 'G_CAP_MUTED_REMOVAL',
+        });
+        expect(capMutedDb?.sendabilityStatus).toBe('muted');
+        expect(capMutedDb?.lastSendabilityTimestamp).toBe(1_765_000_003_000);
+
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_CAP_REMOVED_GROUP',
+          status: 'sendable',
+          reason: 'group_add_robot',
+          timestamp: 1_765_000_002_000,
+        });
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_CAP_REMOVED_GROUP',
+          status: 'sendable',
+          reason: 'group_add_robot',
+          timestamp: 1_765_000_005_500,
+          raw: { group_openid: 'G_CAP_REMOVED_GROUP', timestamp: '2099-01-01T00:00:00Z' },
+        });
+        expect(
+          (
+            await store.getGroupState({
+              platform: 'qqbot',
+              groupId: 'G_CAP_REMOVED_GROUP',
+            })
+          )?.sendabilityStatus,
+        ).toBe('removed');
+
+        await capManager.handleEvent({
+          type: 'group.sendabilityChanged',
+          platform: 'qqbot',
+          groupId: 'G_CAP_REMOVED_GROUP',
+          status: 'sendable',
+          reason: 'group_add_robot',
+          timestamp: 1_765_000_004_000,
+          raw: { group_openid: 'G_CAP_REMOVED_GROUP', timestamp: 1_765_000_004 },
+        });
+        const capRecoveredDb = await store.getGroupState({
+          platform: 'qqbot',
+          groupId: 'G_CAP_REMOVED_GROUP',
+        });
+        expect(capRecoveredDb?.sendabilityStatus).toBe('sendable');
+        expect(capRecoveredDb?.lastSendabilityTimestamp).toBe(1_765_000_004_000);
+        expect(capRecoveredDb?.adminMuted).toBe(true);
+      } finally {
+        await capManager.stop();
+      }
+    } finally {
+      await manager.stop();
+      scheduler.stop();
+      await store.close();
+    }
+  });
+
+  it('M8-2 pins in-flight turn personaVersion across replan, persists captured version, and preserves it in pendingPersistMessages fallback', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const personaA: Persona = parsePersonaMarkdown(
+      ['# 阿橘', '', '## 性格', '第一版活泼猫系。', '', '## 说话风格', '句尾带喵。'].join('\n'),
+      'a.md',
+    );
+    const personaB: Persona = parsePersonaMarkdown(
+      ['# 阿橘', '', '## 性格', '第二版冷静克制。', '', '## 说话风格', '简洁直白。'].join('\n'),
+      'b.md',
+    );
+    const versionA = computePersonaVersion(personaA);
+    const versionB = computePersonaVersion(personaB);
+    expect(versionB).not.toBe(versionA);
+
+    let currentPersona: Persona = personaA;
+    let failBotPersist = false;
+    const rawInsert = store.insertMessage.bind(store);
+    store.insertMessage = (msg: ChatMessage) => {
+      if (failBotPersist && msg.isSelf) {
+        return Promise.reject(new Error('simulated transient store write failure'));
+      }
+      return rawInsert(msg);
+    };
+
+    let releaseFirstCall: (() => void) | undefined;
+    const firstCallGate = new Promise<void>((resolve) => {
+      releaseFirstCall = resolve;
+    });
+    const llmClient = new ControllableLlmClient(async (_req, idx) => {
+      if (idx === 1) {
+        await firstCallGate;
+        return makeToolReplyResponse(['第一版初始草案喵_V1_DRAFT']);
+      }
+      if (idx === 2) {
+        return makeToolReplyResponse(['第一版重规划正式回复喵_V1_REPLAN_TONE']);
+      }
+      if (idx === 3) {
+        return makeToolReplyResponse(['第一版内存后备回复喵_V1_FALLBACK_TONE']);
+      }
+      return makeToolReplyResponse(['第二版冷静回复_V2_CLEAN']);
+    });
+
+    const logs: SessionLogEntry[] = [];
+    const adapter = new SimAdapter({
+      groupId: 'g-m82-session',
+      botUserId: 'sim-bot',
+      botNickname: () => currentPersona.name,
+      enableStdin: false,
+      output: () => undefined,
+      clock,
+    });
+    await adapter.start();
+
+    const behavior = {
+      ...createDefaultBehaviorConfig(),
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      turnTimeoutMs: 30_000,
+      replanNewMessageThreshold: 1,
+      tiers: {
+        ...createDefaultBehaviorConfig().tiers,
+        normal: {
+          allowNonMention: false,
+          baseProbability: 0,
+          debounceMs: 0,
+          maxCoalesceMs: 0,
+        },
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      enableSplit: false,
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+      nextDelayBaseMs: 0,
+      nextDelayPerCharMs: 0,
+      nextDelayMaxMs: 0,
+      replyProbabilityWhenMentioned: 0,
+      replyProbabilityWhenOlder: 0,
+      replyProbabilityAmbient: 0,
+      atProbabilityWhenMentioned: 0,
+      atProbabilityWhenOlder: 0,
+      atProbabilityAmbient: 0,
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const responder = new Responder({
+      llmClient,
+      protocolMode: 'tools',
+      budgetLedger,
+      persona: () => currentPersona,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'sim-bot',
+      behavior,
+      allowedGroups: ['g-m82-session'],
+      store,
+      clock,
+      random: () => 0,
+    });
+    const sendScheduler = new SendScheduler({
+      adapter,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 60, groupPerMinute: 60 },
+      clock,
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId: 'g-m82-session',
+      selfUserId: 'sim-bot',
+      botNickname: () => currentPersona.name,
+      persona: () => currentPersona,
+      store,
+      speakGate,
+      responder,
+      sendScheduler,
+      budgetLedger,
+      behavior,
+      humanize,
+      clock,
+      random: () => 0,
+      onLog: (entry) => logs.push(entry),
+    });
+
+    try {
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-session',
+          messageId: 'u-m1',
+          timestamp: BASE_TIME,
+          segments: [
+            { type: 'at', userId: 'sim-bot', name: '阿橘' },
+            { type: 'text', text: '我叫阿明，用 Linux 跑服务' },
+          ],
+        }),
+      });
+      await clock.advanceBy(0);
+      expect(session.getState()).toBe('thinking');
+      expect(llmClient.requests).toHaveLength(1);
+      expect(llmClient.requests[0]?.system).toContain('第一版活泼猫系');
+
+      currentPersona = personaB;
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-session',
+          messageId: 'u-m2',
+          timestamp: BASE_TIME + 500,
+          segments: [{ type: 'text', text: '补充：端口是 9000' }],
+        }),
+      });
+
+      releaseFirstCall?.();
+      for (let i = 0; i < 15; i += 1) {
+        await clock.advanceBy(0);
+      }
+      await session.waitForTurnIdle();
+
+      expect(logs.some((e) => e.kind === 'replan_triggered')).toBe(true);
+      expect(llmClient.requests).toHaveLength(2);
+      expect(llmClient.requests[1]?.system).toContain('第一版活泼猫系');
+      expect(llmClient.requests[1]?.system).not.toContain('第二版冷静克制');
+
+      const storedAfterTurn1 = await store.recentMessages('g-m82-session', 20, 'sim');
+      const persistedBot1 = storedAfterTurn1.find((m) => m.isSelf);
+      expect(persistedBot1).toBeDefined();
+      expect(persistedBot1?.personaVersion).toBe(versionA);
+      expect(extractPlainText(persistedBot1!.segments)).toContain('V1_REPLAN_TONE');
+
+      currentPersona = personaA;
+      failBotPersist = true;
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-session',
+          messageId: 'u-m3',
+          timestamp: BASE_TIME + 2_000,
+          segments: [
+            { type: 'at', userId: 'sim-bot', name: '阿橘' },
+            { type: 'text', text: '再确认一次端口' },
+          ],
+        }),
+      });
+      for (let i = 0; i < 20; i += 1) {
+        await clock.advanceBy(1_000);
+      }
+      await session.waitForTurnIdle();
+      expect(llmClient.requests).toHaveLength(3);
+
+      const storedWhileFailed = await store.recentMessages('g-m82-session', 20, 'sim');
+      expect(storedWhileFailed.filter((m) => m.isSelf)).toHaveLength(1);
+
+      failBotPersist = false;
+      currentPersona = personaB;
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m82-session',
+          messageId: 'u-m4',
+          timestamp: BASE_TIME + 30_000,
+          segments: [
+            { type: 'at', userId: 'sim-bot', name: '阿橘' },
+            { type: 'text', text: '现在切新版后帮我看下' },
+          ],
+        }),
+      });
+      for (let i = 0; i < 15; i += 1) {
+        await clock.advanceBy(0);
+      }
+      await session.waitForTurnIdle();
+
+      expect(llmClient.requests).toHaveLength(4);
+      const turn3Req = llmClient.requests[3];
+      const serializedTurn3 = JSON.stringify(turn3Req);
+      expect(turn3Req?.system).toContain('第二版冷静克制');
+      expect(turn3Req?.system).not.toContain('第一版活泼猫系');
+      expect(serializedTurn3).not.toContain('V1_REPLAN_TONE');
+      expect(serializedTurn3).not.toContain('V1_FALLBACK_TONE');
+      expect(serializedTurn3).toContain(
+        `${STALE_SELF_AUTHOR_LABEL}: ${STALE_SELF_MESSAGE_PLACEHOLDER}`,
+      );
+      expect(serializedTurn3).toContain('我叫阿明，用 Linux 跑服务');
+      expect(serializedTurn3).toContain('补充：端口是 9000');
+
+      const finalStored = await store.recentMessages('g-m82-session', 20, 'sim');
+      const v2BotMsg = finalStored.find((m) => m.isSelf && m.personaVersion === versionB);
+      expect(v2BotMsg).toBeDefined();
+      expect(extractPlainText(v2BotMsg!.segments)).toContain('V2_CLEAN');
+    } finally {
+      releaseFirstCall?.();
+      await session.stop();
+      sendScheduler.stop();
+      await adapter.stop();
+      await store.close();
+    }
+  });
+
+  it('M8-4 falls back to session-scoped non-recalled messages on context selection error without leaking wrong group, prior generation, or recalled content', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const backingStore = await SqliteStore.open({ path: ':memory:' });
+    const resetResult = await backingStore.resetGroupSession({
+      platform: 'sim',
+      groupId: 'g-m84-fallback',
+      resetMessageId: 'reset-fallback-1',
+      updatedAt: BASE_TIME - 1_000,
+    });
+    expect(resetResult.generation).toBe(1);
+
+    const injectedWrongGroup = makeMessage({
+      groupId: 'g-other-secret',
+      messageId: 'msg-wrong-group-leak',
+      sessionGeneration: 1,
+      timestamp: BASE_TIME - 500,
+      segments: [{ type: 'text', text: 'WRONG_GROUP_FALLBACK_SECRET' }],
+    });
+    const injectedPriorGen = makeMessage({
+      groupId: 'g-m84-fallback',
+      messageId: 'msg-prior-gen-leak',
+      sessionGeneration: 0,
+      timestamp: BASE_TIME - 400,
+      segments: [{ type: 'text', text: 'PRIOR_GEN_FALLBACK_SECRET' }],
+    });
+    const injectedRecalled = makeMessage({
+      groupId: 'g-m84-fallback',
+      messageId: 'msg-recalled-leak',
+      sessionGeneration: 1,
+      recalled: true,
+      timestamp: BASE_TIME - 300,
+      segments: [{ type: 'text', text: 'RECALLED_FALLBACK_SECRET' }],
+    });
+    let corruptReads = 0;
+    const corruptMessage: ChatMessage = {
+      platform: 'sim',
+      groupId: 'g-m84-fallback',
+      messageId: 'msg-corrupt-segments',
+      sessionGeneration: 1,
+      sender: { userId: 'u-bob', nickname: '乙' },
+      timestamp: BASE_TIME - 200,
+      get segments(): Segment[] {
+        corruptReads += 1;
+        if (corruptReads === 1) {
+          throw new Error('simulated_context_selection_failure');
+        }
+        return [{ type: 'text', text: '同代次降级保留消息_FALLBACK_KEEP' }];
+      },
+      isSelf: false,
+    };
+
+    const wrappedStore: Store = new Proxy(backingStore, {
+      get(target, property) {
+        if (property === 'recentMessagesInSession') {
+          return async (params: Parameters<NonNullable<Store['recentMessagesInSession']>>[0]) => {
+            const storedMessages = await target.recentMessagesInSession(params);
+            return [
+              injectedWrongGroup,
+              injectedPriorGen,
+              injectedRecalled,
+              corruptMessage,
+              ...storedMessages,
+            ];
+          };
+        }
+        const member = Reflect.get(target, property, target) as unknown;
+        return typeof member === 'function'
+          ? (member as (...args: unknown[]) => unknown).bind(target)
+          : member;
+      },
+    });
+
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['小橘'],
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      tiers: {
+        ...defaults.tiers,
+        normal: {
+          ...defaults.tiers.normal,
+          allowNonMention: false,
+          baseProbability: 0,
+          debounceMs: 0,
+          maxCoalesceMs: 0,
+        },
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 0,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 0,
+    };
+    const responderInputs: RespondTurnInput[] = [];
+    const sessionLogs: SessionLogEntry[] = [];
+    const adapter = {
+      platform: 'sim' as const,
+      selfUserId: 'bot-m84-fb',
+      onEvent: () => () => undefined,
+      sendGroupMessage: () => Promise.resolve({ messageId: 'fb-sent-1', timestamp: clock.now() }),
+    };
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-m84-fb',
+      behavior,
+      allowedGroups: ['g-m84-fallback'],
+      clock,
+      store: wrappedStore,
+      random: () => 0.99,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const session = new GroupSession({
+      platform: 'sim',
+      groupId: 'g-m84-fallback',
+      selfUserId: 'bot-m84-fb',
+      botNickname: '小橘',
+      store: wrappedStore,
+      speakGate,
+      responder: {
+        respond: (input) => {
+          responderInputs.push(input);
+          return Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: '回退正常回复' }],
+            llmCalled: true,
+          });
+        },
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      clock,
+      onLog: (entry) => sessionLogs.push(entry),
+    });
+
+    try {
+      await session.flushQueue();
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m84-fallback',
+          messageId: 'msg-valid-gen1',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '同代次安全事实_SAFE_GEN1_FACT' }],
+        }),
+      });
+      await clock.advanceBy(1_000);
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          groupId: 'g-m84-fallback',
+          messageId: 'msg-trigger-fb',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-m84-fb', name: '小橘' },
+            { type: 'text', text: ' 确认下当前会话事实' },
+          ],
+        }),
+      });
+      await clock.advanceBy(50);
+      await session.waitForTurnIdle();
+
+      expect(responderInputs).toHaveLength(1);
+      const receivedIds = responderInputs[0]!.messages.map((item) => item.messageId);
+      expect(receivedIds).toContain('msg-valid-gen1');
+      expect(receivedIds).toContain('msg-corrupt-segments');
+      expect(receivedIds).toContain('msg-trigger-fb');
+      expect(receivedIds).not.toContain('msg-wrong-group-leak');
+      expect(receivedIds).not.toContain('msg-prior-gen-leak');
+      expect(receivedIds).not.toContain('msg-recalled-leak');
+      expect(
+        sessionLogs.some(
+          (entry) =>
+            entry.kind === 'warning' && entry.data?.['reason'] === 'context_selection_fallback',
+        ),
+      ).toBe(true);
+    } finally {
+      await session.stop();
+      scheduler.stop();
+      await backingStore.close();
+    }
+  });
+
+  it('M8-4 keeps PreSendJudge context topic-filtered, preserves @ permission and senderDisplayNames independence, and blocks same-sender topic_shifted continuation', async () => {
+    const clock = new ManualClock(BASE_TIME);
+    const store = await SqliteStore.open({ path: ':memory:' });
+    const defaults = createDefaultBehaviorConfig();
+    const behavior: BehaviorConfig = {
+      ...defaults,
+      aliases: ['小橘', 'mio'],
+      mentionDebounceMs: 0,
+      cooldownMs: 0,
+      maxBotMessagesPerMinute: 20,
+      conversationContinuation: {
+        ...defaults.conversationContinuation,
+        enabled: true,
+        ttlMs: 120_000,
+      },
+      semanticJudgment: {
+        ...defaults.semanticJudgment,
+        enabled: true,
+        timeoutMs: 5_000,
+        maxCallsPerMinute: 6,
+      },
+      dynamicTiming: {
+        ...defaults.dynamicTiming,
+        enabled: true,
+        directMentionWaitMs: 0,
+        followUpWaitMs: 0,
+        questionWaitMs: 0,
+        preSendReevalEnabled: true,
+        preSendUseSemanticJudge: true,
+      },
+    };
+    const humanize = {
+      ...createDefaultHumanizeConfig(),
+      firstDelayBaseMs: 500,
+      firstDelayPerCharMs: 0,
+      firstDelayMaxMs: 500,
+    };
+
+    const gateRequests: LlmChatRequest[] = [];
+    const responderInputs: RespondTurnInput[] = [];
+    const sends: OutgoingMessage[] = [];
+    const adapter = {
+      platform: 'qqbot' as const,
+      selfUserId: 'bot-m84-ps',
+      onEvent: () => () => undefined,
+      getMemberInfo: (groupId: string, userId: string) =>
+        Promise.resolve(
+          groupId === 'g-m84-ps' && (userId === 'u-alice' || userId === 'u-bob')
+            ? {
+                groupId,
+                userId,
+                nickname: userId === 'u-bob' ? '老王' : '甲',
+              }
+            : null,
+        ),
+      sendGroupMessage: (_groupId: string, message: OutgoingMessage) => {
+        sends.push(message);
+        return Promise.resolve({
+          messageId: `m84-ps-sent-${sends.length}`,
+          timestamp: clock.now(),
+        });
+      },
+    };
+    const budgetLedger = new BudgetLedger({
+      config: createDefaultBudgetConfig(),
+      store,
+      clock,
+    });
+    const gateClient: LlmClient = {
+      provider: 'fake-m84-presend',
+      kind: 'openai',
+      model: 'gate-mini',
+      chat: (request) => {
+        gateRequests.push(request);
+        return Promise.resolve({
+          text: JSON.stringify({
+            status: 'still_valid',
+            evidenceStrength: 'strong',
+            newInfoRelation: 'same_topic',
+          }),
+          toolCalls: [],
+          stopReason: 'stop',
+          usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+        });
+      },
+    };
+    const semanticJudge = new SemanticJudge({
+      config: behavior.semanticJudgment,
+      llmClient: gateClient,
+      budgetLedger,
+      clock,
+    });
+    const speakGate = new SpeakGate({
+      selfUserId: 'bot-m84-ps',
+      behavior,
+      allowedGroups: ['g-m84-ps'],
+      clock,
+      store,
+      random: () => 0.99,
+    });
+    const scheduler = new SendScheduler({
+      adapter,
+      clock,
+      config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+    });
+    const session = new GroupSession({
+      platform: 'qqbot',
+      groupId: 'g-m84-ps',
+      selfUserId: 'bot-m84-ps',
+      botNickname: '小橘',
+      store,
+      speakGate,
+      semanticJudge,
+      getMemberInfo: adapter.getMemberInfo,
+      responder: {
+        respond: (input) => {
+          responderInputs.push(input);
+          return Promise.resolve({
+            outcome: 'send_messages',
+            firstOutcome: 'send_messages',
+            finalOutcome: 'send_messages',
+            retried: false,
+            protocolMode: 'tools',
+            messages: [{ text: '你用的什么 Redis 版本？' }],
+            llmCalled: true,
+          });
+        },
+      },
+      sendScheduler: scheduler,
+      behavior,
+      humanize,
+      clock,
+    });
+
+    try {
+      await store.insertMessage(
+        makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-m84-ps',
+          messageId: 'ps-old-unrelated',
+          sender: { userId: 'u-bob', nickname: '老王' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '上周旅游照片整理完了_OLD_TRAVEL_NOISE' }],
+        }),
+      );
+      await clock.advanceBy(15 * 60_000);
+      await store.insertMessage(
+        makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-m84-ps',
+          messageId: 'ps-interleaved-noise',
+          sender: { userId: 'u-charlie', nickname: '丙' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: '晚上吃烤串还是火锅_INTERLEAVED_FOOD_NOISE' }],
+        }),
+      );
+      await clock.advanceBy(2_000);
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-m84-ps',
+          messageId: 'ps-redis-trigger',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now(),
+          segments: [
+            { type: 'at', userId: 'bot-m84-ps', name: '小橘' },
+            { type: 'text', text: ' Redis 哨兵主从切换超时怎么排查？' },
+          ],
+        }),
+      });
+      await clock.advanceBy(100);
+
+      expect(responderInputs).toHaveLength(1);
+      expect(responderInputs[0]?.messages.map((item) => item.messageId)).toEqual([
+        'ps-redis-trigger',
+      ]);
+      const allowedAt = responderInputs[0]?.allowedAtUserIds;
+      const allowedAtList = allowedAt !== undefined ? [...allowedAt] : [];
+      expect(allowedAtList).toContain('u-bob');
+      expect(responderInputs[0]?.senderDisplayNames?.get('qqbot\0u-bob')).toBe('老王');
+
+      await session.handleEvent({
+        type: 'message.created',
+        message: makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-m84-ps',
+          messageId: 'ps-redis-peer-update',
+          sender: { userId: 'u-bob', nickname: '老王' },
+          timestamp: clock.now(),
+          segments: [{ type: 'text', text: 'Redis 哨兵日志显示 quorum 没凑够' }],
+        }),
+      });
+      await clock.advanceBy(1_000);
+      await session.waitForTurnIdle();
+
+      expect(gateRequests).toHaveLength(1);
+      const preSendSerialized = JSON.stringify(gateRequests[0]);
+      expect(preSendSerialized).toContain('Redis 哨兵主从切换超时怎么排查');
+      expect(preSendSerialized).toContain('quorum 没凑够');
+      expect(preSendSerialized).not.toContain('OLD_TRAVEL_NOISE');
+      expect(preSendSerialized).not.toContain('INTERLEAVED_FOOD_NOISE');
+
+      expect(speakGate.getContinuationSnapshot('qqbot', 'g-m84-ps').openThreads).toHaveLength(1);
+      const contEval = speakGate.peekContinuation(
+        makeMessage({
+          platform: 'qqbot',
+          groupId: 'g-m84-ps',
+          messageId: 'ps-alice-new-topic',
+          sender: { userId: 'u-alice', nickname: '甲' },
+          timestamp: clock.now() + 5_000,
+          segments: [{ type: 'text', text: 'mio，周末去京都看红叶住哪片区域方便？' }],
+        }),
+        {
+          strength: 'weak',
+          signals: [{ kind: 'alias', strength: 'weak', detail: 'mio' }],
+          isDirectMention: false,
+          hasWeakSignal: true,
+          ignoredAsSelf: false,
+          ignoredAsKnownBot: false,
+          replyTargetIsSelf: false,
+        },
+      );
+      expect(contEval).toEqual({ status: 'none', noneReason: 'topic_shifted' });
+    } finally {
+      await session.stop();
+      scheduler.stop();
       await store.close();
     }
   });

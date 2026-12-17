@@ -8,6 +8,7 @@ import type { MemoryConfig } from '../src/config/schema.js';
 import type { ChatMessage } from '../src/core/events.js';
 import { DEFAULT_PERSONA } from '../src/core/persona.js';
 import type { LlmChatRequest, LlmChatResponse, LlmClient } from '../src/llm/index.js';
+import { ROBOT_SPEAKER_LABEL } from '../src/memory/index.js';
 import { BotRuntime } from '../src/runtime/index.js';
 import { SqliteStore } from '../src/store/index.js';
 
@@ -100,6 +101,7 @@ interface Fixture {
 async function createFixture(options: {
   readonly memory?: MemoryOverrides;
   readonly note?: string;
+  readonly knownBotIds?: readonly string[];
 }): Promise<Fixture> {
   const root = createTempDir();
   const dataDir = path.join(root, 'data');
@@ -125,6 +127,9 @@ async function createFixture(options: {
     store: { dataDir },
     groups: { allowlist: [SIM_GROUP_ID] },
     logging: { level: 'debug', format: 'json', timestamp: 'off' },
+    ...(options.knownBotIds !== undefined
+      ? { behavior: { knownBotIds: [...options.knownBotIds] } }
+      : {}),
     // Memory is off by default in the config schema; these tests opt in explicitly.
     memory: { enabled: true, ...options.memory },
   });
@@ -502,6 +507,61 @@ describe('BotRuntime 接入记忆服务', () => {
       expect(result.llmCalled).toBe(true);
       const content = fixture.llm.chatRequests.at(-1)?.messages[0]?.content;
       expect(typeof content === 'string' ? content : '').not.toContain('[群聊记忆]');
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('behavior.knownBotIds 中的机器人在记忆任务输入里标为机器人且不分配别名', async () => {
+    const knownBotId = 'sim-known-bot-1';
+    const fixture = await createFixture({
+      memory: { summary: { minNewMessages: 2 }, profiles: { enabled: true } },
+      knownBotIds: [knownBotId],
+    });
+    try {
+      await fixture.runtime.start();
+      await fixture.adapter.emitEvent({
+        type: 'message.created',
+        message: {
+          platform: 'sim',
+          groupId: SIM_GROUP_ID,
+          messageId: 'known-bot-1',
+          sender: { userId: knownBotId, nickname: '机器人账号' },
+          timestamp: fixture.clock.now(),
+          segments: [{ type: 'text', text: '/forget me' }],
+          isSelf: false,
+        },
+      });
+      await fixture.adapter.emitEvent({
+        type: 'message.created',
+        message: {
+          platform: 'sim',
+          groupId: SIM_GROUP_ID,
+          messageId: 'human-after-bot',
+          sender: { userId: USER_ID, nickname: '小明' },
+          timestamp: fixture.clock.now(),
+          segments: [{ type: 'text', text: '大家好' }],
+          isSelf: false,
+        },
+      });
+      await fixture.runtime.flushEvents();
+      await fixture.clock.advanceBy(60_000);
+
+      await until(fixture.clock, async () => {
+        const summary = await fixture.store.getGroupSummary({
+          platform: 'sim',
+          groupId: SIM_GROUP_ID,
+        });
+        return summary !== null;
+      });
+
+      expect(fixture.llm.memoryRequests).toHaveLength(1);
+      const content = fixture.llm.memoryRequests[0]?.messages[0]?.content;
+      const userPrompt = typeof content === 'string' ? content : '';
+      expect(userPrompt).toContain(`[${ROBOT_SPEAKER_LABEL}] /forget me`);
+      expect(userPrompt).toContain('[u1] 大家好');
+      expect(userPrompt).not.toContain('[u2]');
+      expect(userPrompt).not.toContain('[u1] /forget me');
     } finally {
       await fixture.cleanup();
     }

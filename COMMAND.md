@@ -11,26 +11,27 @@
 | 规则                         | 说明                                                                                                                                                                                  |
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 严格参数解析                 | 未知选项、多余位置参数、互斥选项组合或空值都会报错并退出 `1`                                                                                                                          |
-| `-h` / `--help`              | 打印完整帮助并退出 `0`（不带子命令时同样打印帮助；`db` 有独立参数解析）                                                                                                               |
+| `-h` / `--help`              | 打印完整帮助并退出 `0`（不带子命令时同样打印帮助；`db` / `groups` 有独立参数解析，`groups --help` 输出 `groups` 用法）                                                                |
 | `-v` / `--version`           | 打印 `iR1s v<版本号>` 并退出 `0`                                                                                                                                                      |
 | `-c` / `--config` 与 `--bot` | 全局互斥；`doctor` / `run` / `stickers` 可二选一或自动发现；`sim --llm` 仅支持 `-c`（不支持 `--bot`）；`set-secret` 支持 `--bot`（省略则写入用户目录）；`ext` / `memory` 必填 `--bot` |
 | 通用退出码                   | `0` 成功；`1` 参数错误、检查失败、锁冲突或拒绝执行；`set-secret` 在 Windows 下另有退出码 `2`                                                                                          |
 
 ## 1. 按任务速查子命令
 
-| 任务目标                           | 子命令                     | 是否联网                                                                           | 是否写盘                                                                   |
-| ---------------------------------- | -------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| 初始化独立 bot 目录                | `init-bot`                 | 否                                                                                 | 是（创建骨架目录与模板文件）                                               |
-| 安全录入密钥文件                   | `set-secret`               | 否                                                                                 | 是（原子写入密钥文件）                                                     |
-| 自检环境、配置与连通性             | `doctor`                   | **是**（默认 `GET` 探测 LLM `baseUrl`；`--online` 增查 QQ；`--vision` 调视觉模型） | **是**（默认在 `dataDir` 建删 `.tmp` 探针文件）                            |
-| 离线试跑 / 交互调对话              | `sim`                      | 无 `--llm` **否**；带 `--llm` **是**（调 LLM / 工具）                              | 无 `--llm` **否**；带 `--llm` **是**（写库与缓存）                         |
-| 启动机器人运行时                   | `run`                      | 视适配器而定（`sim` 调 LLM；`qqbot` 连网关与 LLM）                                 | 是（持 `dataDir` 锁、写 `ir1s.db` 与缓存）                                 |
-| 获取群 `group_openid` / 抓原始事件 | `qqbot-probe`              | 是（只读鉴权与 WS）                                                                | 是（写原始帧 JSONL）                                                       |
-| 查看或授权扩展                     | `ext`                      | 否（扩展运行在 `run --bot`）                                                       | `list`/`show` 否；`approve`/`revoke` 是                                    |
-| 查看或清空群记忆                   | `memory`                   | 否                                                                                 | `show` 否；`forget` 是                                                     |
-| 查看或移除表情包                   | `stickers`                 | 否                                                                                 | `list` 加锁开库（不存在或旧版时可能建库或迁移）；`remove` 另删文件并写墓碑 |
-| 统计或清理旧聊天记录               | `db`                       | 否                                                                                 | `preview` 否；`prune` 不可逆删库行                                         |
-| 已暂停的 OneBot 采集工具           | `capture` / `capture-anon` | 见附录 A                                                                           | 见附录 A                                                                   |
+| 任务目标                           | 子命令                     | 是否联网                                                                           | 是否写盘                                                                        |
+| ---------------------------------- | -------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 初始化独立 bot 目录                | `init-bot`                 | 否                                                                                 | 是（创建骨架目录与模板文件）                                                    |
+| 安全录入密钥文件                   | `set-secret`               | 否                                                                                 | 是（原子写入密钥文件）                                                          |
+| 自检环境、配置与连通性             | `doctor`                   | **是**（默认 `GET` 探测 LLM `baseUrl`；`--online` 增查 QQ；`--vision` 调视觉模型） | **是**（默认在 `dataDir` 建删 `.tmp` 探针文件）                                 |
+| 离线试跑 / 交互调对话              | `sim`                      | 无 `--llm` **否**；带 `--llm` **是**（调 LLM / 工具）                              | 无 `--llm` **否**；带 `--llm` **是**（写库与缓存）                              |
+| 启动机器人运行时                   | `run`                      | 视适配器而定（`sim` 调 LLM；`qqbot` 连网关与 LLM）                                 | 是（持 `dataDir` 锁、写 `ir1s.db` 与缓存）                                      |
+| 获取群 `group_openid` / 抓原始事件 | `qqbot-probe`              | 是（只读鉴权与 WS）                                                                | 是（写原始帧 JSONL）                                                            |
+| 查看或授权扩展                     | `ext`                      | 否（扩展运行在 `run --bot`）                                                       | `list`/`show` 否；`approve`/`revoke` 是                                         |
+| 查看或清空群记忆                   | `memory`                   | 否                                                                                 | `show` 否；`forget` 是                                                          |
+| 查看或移除表情包                   | `stickers`                 | 否                                                                                 | `list` 加锁开库（不存在或旧版时可能建库或迁移）；`remove` 另删文件并写墓碑      |
+| 离线查看群状态或恢复遗留 `removed` | `groups`                   | 否                                                                                 | `status`、`recover` 默认预览与 `--dry-run` 否；`recover --confirm` 持锁单行改库 |
+| 统计或清理旧聊天记录               | `db`                       | 否                                                                                 | `preview` 否；`prune` 不可逆删库行                                              |
+| 已暂停的 OneBot 采集工具           | `capture` / `capture-anon` | 见附录 A                                                                           | 见附录 A                                                                        |
 
 ## 2. 初始化目录与管理密钥
 
@@ -127,7 +128,7 @@ ir1s run --bot ./bots/bot-a -a qqbot
 | `--verbose`                  | 打印门控决定、候选回复与脱敏入站摘要（截断正文、缩写 `openid` / `msg_id` / 昵称） |
 | `--show-content`             | 必须配合 `--verbose`，关闭脱敏并打印完整正文与完整 `openid`（**高隐私风险**）     |
 
-运行约束：`groups.allowlist` 必须非空；`qqbot` 适配器还必须配置 `qqbot.enabled: true`（或 `IR1S_QQBOT_ENABLED=true`）与非空 `appId` / `secret*`，且默认 `qqbot.allowSend: false`（严格只读）。按 `Ctrl+C` 优雅退出。
+运行约束：`sim` 适配器及默认情况下 `groups.allowlist` 必须非空；`qqbot` 适配器须配置 `qqbot.enabled: true`（或 `IR1S_QQBOT_ENABLED=true`）与非空 `appId` / `secret*`，且须填写 `groups.allowlist` 或显式开启 `qqbot.allowAllGroups: true`（两者互斥，全群模式下仅接纳网关已见有效群事件），默认 `qqbot.allowSend: false`（严格只读）。按 `Ctrl+C` 优雅退出。
 
 ### `qqbot-probe`：官方 QQ Bot 只读探针
 
@@ -146,9 +147,49 @@ ir1s qqbot-probe --app-id YOUR_APP_ID --secret-env QQBOT_SECRET --duration 300
 
 严格只读（仅允许 `POST /app/getAppAccessToken`、`GET /gateway` 与 WS `Identify`/`Heartbeat`/`Resume`），不实现发送。原始帧含真实 `openid` 与群聊正文，且当前暂无 `qqbot` 专用匿名化工具，只留本机，严禁提交或外传。
 
+### `scripts/qqbot-marathon.ts`：官方 QQ Bot 6 小时全群长测脚本（仅源码运行）
+
+先在同一终端中按系统方式预先设置环境变量 `IR1S_MARATHON_LLM_KEY`（切勿把密钥明文写进命令行前缀或脚本），再从项目根目录运行：
+
+```bash
+# 互斥模式一（原版）：使用原 persona.md 与原报告路径（重复运行覆盖旧报告）
+node --import tsx scripts/qqbot-marathon.ts --allow-send
+# 互斥模式二（M7 温柔版）：内存使用 examples/persona.mio-gentle.md 并开启影子对照，每次独立 runs/ 目录
+node --import tsx scripts/qqbot-marathon.ts --m7-gentle --allow-send
+```
+
+以上两条示例互斥，按是否传入 `--m7-gentle` 区分；示例带 `--allow-send` 用于明确授权本次真实发送，去掉 `--allow-send` 时两种模式都默认严格只读（环境变量始终不可解除只读），6 小时计时不变。脚本不支持自定义配置或运行目录路径参数。
+
+- **固定目录与隔离**：仅读取 `data/qqbot-marathon/config.yaml`、`persona.md`、`secrets/qqbot.secret` 与 `data/`，不自动搜索其他配置；`--m7-gentle` 额外固定读取项目内 `examples/persona.mio-gentle.md`；自动隔离除 `IR1S_MARATHON_LLM_KEY` 以外的 `IR1S_*` 环境变量。
+- **模式与风险**：无参数默认严格只读（环境变量始终不可解除只读）；传 `--allow-send` 明确授权本次在所有已加入群真实发言（联网前输出高可见警告），兼容 `allowSend: false` 或 `true` 的模板配置并保留原 `sendMode`（如 `free`）与配额；`--m7-gentle` 可与 `--allow-send` 组合。
+- **M7 温柔版模式（`--m7-gentle`）**：仅在内存中把 `persona.file` 切换为固定的 `examples/persona.mio-gentle.md`（`# mio`，二十多岁猫系女子，短句文言、轻微傲娇、可接梗偶尔喵，关心他人、先共情再纠错、对事不对人、不嘲讽羞辱，保留群内沉默权）并开启 `shadowComparison.enabled: true`；不改写磁盘上的 `config.yaml` 与原 `persona.md`，原模型、提供方、密钥环境名、配额、数据库、数据目录锁与主策略保持不变。
+  - **按次隔离**：每次 `--m7-gentle` 启动都会在 `data/qqbot-marathon/runs/` 下用安全时间戳加随机后缀原子新建独立目录；心跳与最终汇总写入该目录的 `marathon-summary.json`，同时向同目录 `events.jsonl` 追加固定白名单的脱敏统计（仅心跳与终态，不含原始日志、群聊文本、标识、路径或密钥）。不会写入旧报告路径，也不会覆盖或串写其他运行记录；目录创建失败会在预检阶段直接停止且不回退到旧路径；启动时显示相对位置。
+- **纠正开关**：若配置未显式设置 `behavior.retryProactivePlainText`，长测脚本默认将其设为 `true` 并在启动时提示可能多一次同协议纠正调用；显式设为 `false` 时按配置关闭。
+- **报告与覆盖提醒**：原版模式沿用 `data/qqbot-marathon/data/marathon-summary.json` 输出脱敏汇总（不含正文、ID 与凭据），重复运行将覆盖前次同路径报告；`--m7-gentle` 模式只写本次独立的 `data/qqbot-marathon/runs/<安全时间戳-随机后缀>/marathon-summary.json` 与 `events.jsonl`，不覆盖旧报告。
+- **影子对照汇总（默认关闭）**：
+  - **启用与回退**：原版模式在 `data/qqbot-marathon/config.yaml` 显式设置 `shadowComparison.enabled: true` 并重启后启用；默认 `false`。回退时改回 `false` 并重启。`--m7-gentle` 每次启动仅在内存中强制开启，不修改磁盘配置。两者都不改变默认只读、发送授权、主策略与环境隔离；原版模式保留原有报告路径。
+  - **报告位置与状态**：心跳行以及本次运行中/最终的 `marathon-summary.json`（原版在 `data/qqbot-marathon/data/`，`--m7-gentle` 在 `data/qqbot-marathon/runs/<安全时间戳-随机后缀>/`）的 `shadowComparison` 字段只输出固定键、白名单原因与数值，`events` 包含 `coalescedNonTriggerMessages`、`preSendReevaluations`、`preSendSkips` 等固定计数。未启用为 `status=disabled`；启用时正常运行中为 `active`、停止后为 `stopped`。`alignment.bothReply` 等对齐数字仅表示双方门控意向，不代表实际送达；实际发送看 `send.actualSentCount`。
+  - **缺失与未终结口径**：报告缺失、读取失败或格式无效时显示 `status=unavailable` 且计数为 `null`，`missingSamples` 包含 `shadow_comparison_report`，不按 0 记录，也不影响主流程或汇总写入。若已配置启用且停止后报告仍可读但状态仍为 `active`，则明确标为未正常终结：`missingSamples` 包含 `shadow_comparison_stop_unconfirmed` 并附中文说明；保留已知数字，不误判运行中心跳，不覆盖原退出原因/状态，不将主流程改为失败。
+  - **限制**：`undecidedReasons` 仅保留白名单原因，其余归入 `unknown`；未判定与缺样本分列，不计算正确率，也不调用模型、工具或发送。影子只观察门控层旁路，语义判断恒为 `undecided`，不评估回复文本或送达，未标注流量仅作脱敏聚合。
+  - **实测边界**：不能替代正式三群连续长测；真实长测须由用户自行启动，最低超过 4 小时、目标 6 小时，目前尚未声称实测通过。
+- **统计口径**：
+  - `protocolsUsed`：各层汇总与 `byTrigger` 内的 `protocolsUsed` 按**已调用大模型的回合最终协议**（`protocolMode`）每回合最多计 1 次，不按单次模型请求或初始协议累计（例如被点名触发 `retryJsonFallbackOnParseError` 由 `tools` 回退到 `json` 时计入 `json`）。
+  - 首轮显式沉默与普通文本：在 `modelAndBudget.byTrigger` 的 `mention` / `proactive` 内（`groups.perGroup[].responder.byTrigger` 与 `groups.ambiguousAttribution.responderByTrigger` 各群也有相应分组），第一轮独立的 `[SILENT]` 等显式标记与普通文本分别计入 `firstExplicitSilenceMarkerTurns` 与 `firstPlainTextIgnoredTurns`；前者不触发重试（不改变发言与重试决策），后者在允许重试时可能纠正成功，两个首轮计数都不能直接当作 `finalOutcomes.plain_text_ignored`。
+  - 发送计划不等于送达：`retryRecoveredToSendPlan`、`plainTextRetryRecoveredToSendPlan` 与 `plannedSegmentsCount` 仅反映回复计划（只读模式会拦截并计入 `blockedReadOnlyCount`，可发送模式下仍受限频、拒发或跳过影响），实际送达看 `send.actualSentCount`。
+- **M8 脱敏指标（心跳与终态均含 `m8`）**：`marathon-summary.json`（默认模式与 `--m7-gentle`）及 `--m7-gentle` 的 `events.jsonl` 心跳/终态均输出固定白名单 `m8` 对象，仅含数值与固定枚举键，不含群号、用户号、正文、路径、人格内容或版本哈希原文；写入前会按固定白名单逐字段重建，丢弃任何未知键或嵌套对象。运行时事件字段只含数值与固定枚举，高频事件使用 `debug` 级；长测仅在其内部内存运行时配置强制 `logging.level=debug` 与 `logging.format=json`（不打印、不写入报告、不改变机器人行为或模型调用），由内部 `logWriter` 按 `data.event` 与固定枚举字段计数，不匹配中文日志文案。字段与来源：
+  - `persona.refreshSuccesses` 与 `persona.refreshVersionChanges`：运行时 `component=persona` 的 `debug` 事件 `persona_refresh_succeeded`，`versionChanged` 固定为 `changed` / `unchanged`（不含版本哈希）；成功刷新次数与其中版本发生变化次数分别累计。
+  - `persona.refreshFailuresByCategory`：运行时 `component=persona` 的 `warn` 事件 `persona_refresh_failed`，按 `category` 的 `file_not_found` / `permission_denied` / `invalid_content` / `other` 计数。**刷新失败计数是去重后的条数**：自动刷新连续同类失败沿用运行时既有去重只记一次，恢复成功后或管理员 `/reload` 后重新允许记录；管理员 `/reload` 失败每次记录。
+  - `session.resetSuccesses` 与 `session.generationAdvances`：运行时 `component=session` 的 `debug` 事件 `session_reset`，`result` 为 `success` / `not_advanced` / `failed`、`generationAdvanced` 为 `yes` / `no`；成功重置与代次实际推进分别计数。
+  - `adminCommands.handledByCommand`、`adminCommands.byResult`、`adminCommands.unauthorizedRejections` 与 `adminCommands.replySkippedByReason`：运行时 `component=admin` 的 `debug` 事件 `admin_command_result`（仅指令种类 `command` 与结果枚举 `result`，不含用户号）与 `admin_reply_skipped`（`command` 与 `reason` 固定为 `admin_muted` / `platform_unsendable`）。`handledByCommand` 按指令种类统计 `result=handled` 的次数，`byResult` 统计全部结果枚举，`unauthorizedRejections` 为 `result=unauthorized` 的次数，`replySkippedByReason` 统计确认回复跳过原因。
+  - `groupStateHydration.hydrationFailed`、`groupStateHydration.retries` 与 `groupStateHydration.recoveries`：`hydrationFailed` 为会话 `pre_gate_exit` 中 `reason=hydration_failed` 的次数；`retries` 与 `recoveries` 来自 `group_state_hydration_retry` 事件（`result` 为 `recovered` / `failed`，每次到期重试汇总一条，恢复成功计入 `recoveries`）。
+  - `contextIsolation.excludedStaleGenerationMessages` 与 `contextIsolation.excludedStalePersonaMessages`：每次回复构建汇总一条 `component=context` 的 `debug` 事件 `reply_context_isolation`（不逐条记），两个数值字段跨回复累加；前者统计因旧会话代次被排除出当前回复上下文的候选消息条数（含存储查询窗口与筛选阶段排除），后者统计回复上下文实际选中（含引用目标）且因旧人格版本或无版本而被占位隔离的自发言条数。
+  - `memory.summaryRuns` 与 `memory.skippedByReason`（`skipped_clearing` / `skipped_interval` / `skipped_threshold` / `skipped_backoff` / `skipped_hourly_cap` / `skipped_budget`）：运行时转发记忆日志时把已有 `entry.event` 写入 `data.event`；`summaryRuns` 统计 `job_completed` / `job_failed` / `batch_empty` / `job_aborted`，`skippedByReason` 按对应固定事件名计数。
+- **门控前退出诊断**：当有实时入站但主 `gate_decision` 为 0 时，长测心跳行与结束摘要会独立输出 `门控前退出`，`marathon-summary.json` 的 `groups.preGateExits`（及 `perGroup.<alias>.preGateExits`、`ambiguousAttribution.preGateExits`）与 `--m7-gentle` 的 `events.jsonl` 中的 `preGateExits` 仅记录固定匿名枚举计数（不计入 `gate_decision`，不含群号、用户、正文或原始字段）。常见原因为持久静音或不可发（`admin_muted`、`platform_muted`、`platform_removed`、`admin_muted_and_unsendable`）、重复写入（`duplicate_message`）、管理指令处理（`admin_command_handled`）、未许可群（`group_not_allowed`），以及 `updated_existing`、`recalled_before_gate`、`session_stopped`、`session_unavailable`（未列举值归入 `unknown`）。复测排查可直接只读运行 `node --import tsx scripts/qqbot-marathon.ts --m7-gentle`（不传 `--allow-send`）观察首个心跳与汇总定位原因，不会自动解除静音、清理历史数据库或放宽发送限制。
+- **历史 `platform_removed` 安全恢复**：本项目不主动查询离线重入历史或群成员状态，也不会仅凭普通群消息、`@` 或通知开关事件（`GROUP_MSG_RECEIVE`/`GROUP_MSG_REJECT`）自动清除持久 `removed` 状态；同时严格要求同群 `GROUP_ADD_ROBOT` 携带有效且时间严格更新的时间戳（同时间/更早，或缺失/无效/超漂移回退的时间戳均不恢复），且不会解除 `admin_muted` 或平台禁言（含先 `muted` 后移出再添加）。单群安全核对与恢复路径：先以只读方式启动 `node --import tsx scripts/qqbot-marathon.ts --m7-gentle`（不传 `--allow-send`）确认 `门控前退出` 仅含 `platform_removed`；仅在目标群管理员愿意且可将机器人重新邀请入群时，保持该只读进程在线，由管理员移出机器人并隔开数秒后再重新邀请，使网关推送严格更新的同群 `GROUP_ADD_ROBOT`（零发言、不改动其他群与历史数据、保留静音与平台禁言）；重加后再在群内发新消息，比较新消息前后的 `入站`、`门控` 与 `门控前退出` 计数增量以确认 `platform_removed` 不再增加。禁止清空/删除数据库、批量重置 `group_states`、发送主动探测消息或放宽默认只读限制。
+
 ## 4. 群内管理与记忆指令
 
-群内指令由确定性入口直接处理（不经模型门控），前缀取 `admin.commandPrefix`（默认 `/`），指令词不区分大小写。消息正文仅允许纯文本或单个前置 `@bot`（不能含其他 `@`、`@全体` 或图片/引用段）；机器人自身、`knownBotIds`、`isHistoryBackfill` 与非白名单群一律忽略。
+群内指令由确定性入口直接处理（不经模型门控），前缀取 `admin.commandPrefix`（默认 `/`），指令词不区分大小写；正文可省略 `@bot`，裸 `/status` 等同样按指令解析。消息正文仅允许纯文本或单个前置 `@bot`（不能含其他 `@`、`@全体` 或图片/引用段）。忽略来源：平台 `sender.isBot` 或 `behavior.knownBotIds` 的机器人管理指令形消息由管理指令入口拦截并记为 `admin_command_handled`，不执行、不回复、不回落普通门控或模型；机器人自身与 `isHistoryBackfill` 的消息在运行时进入管理指令入口前即被排除，不经过该入口，也不会记为 `admin_command_handled`。重复投递（未入库）同样不执行、不回复，非忽略来源按 `isAuthorized` 返回。非白名单群一律忽略；普通成员记忆指令（`/memory me` 等）保持原有处理。
 
 ### 4.1 管理员指令（始终可用，按 `admin.users` 鉴权）
 
@@ -160,6 +201,15 @@ ir1s qqbot-probe --app-id YOUR_APP_ID --secret-env QQBOT_SECRET --duration 300
 | `/unmute`、`/恢复`、`/解除静音`                                           | 管理员 | 解除静音，恢复本群正常门控                                  |
 | `/usage`、`/用量`                                                         | 管理员 | 读取 `BudgetLedger`，回复当日全局与本群已用/预留/上限 token |
 | `/activity`（可选 `quiet` \| `normal` \| `lively`）、`/活跃度`、`/status` | 管理员 | 无参数时查看本群状态；带档位时切换本群活跃度（持久化到库）  |
+| `/new`                                                                    | 管理员 | 精确无参重置本群短期会话代次，取消旧计划并阻断旧上下文回流  |
+| `/reload`                                                                 | 管理员 | 精确无参重新读取当前配置的人格文件并刷新生效人格快照        |
+| `/persona`                                                                | 管理员 | 精确无参只读查看当前生效人格的名称、版本与加载时间          |
+
+> **管理员确认回复策略**：平台不可发（群被平台禁言或移出）时，所有管理员与成员指令的确认回复一律跳过（不发送、不入库），但指令本身照常执行。管理员静音时，仅 `/mute`、`/unmute` 与只读查询 `/status`（无参数）、`/usage`、`/persona`、`/memory`（群记忆状态）照常回复；`/new`、`/reload`、带档位 `/activity`、非法参数反馈、`/forget group`、会话已满提示以及普通成员的 `/memory me`、`/forget me`、`/remember me` 跳过回复，但指令与副作用照常执行。回复是否跳过按活动会话或持久化群状态中的管理员静音与平台可发送状态判断，重启后无活动会话时沿用持久化状态。
+
+> **`/new` 边界说明**：仅接受管理员发送的精确无参形式（可带单个前置 `@bot`，附加参数视为普通消息），非管理员、机器人、`knownBotIds`、自身与历史回填均不执行不回复（平台或 `knownBotIds` 机器人的指令形消息走管理指令入口并记为 `admin_command_handled`；机器人自身与 `isHistoryBackfill` 消息在运行时进入管理指令入口前即被排除），重复投递幂等且不重复升代。重置仅作用于当前单群并持久化跨重启/会话驱逐生效；同时间戳消息与旧代显式引用不回流新代上下文，旧防抖/思考/打字/重规划/语义判断及旧接续立即取消；已发出的在途消息仍按旧代次落库并计入真实发送频控、每日上限与预算保护，但不回流新代。确认回复记入新代，且遵守群静音、平台不可发、只读模式与发送上限保护；原始聊天历史、长期记忆、静音/活跃度状态与安全限制均完整保留。
+
+> **`/reload` 与 `/persona` 边界说明**：仅接受管理员发送的精确无参形式（可带单个前置 `@bot`，不接受指定路径或其他参数；带参数时不刷新、不回复），非管理员、机器人、`knownBotIds`、自身与历史回填均不执行不回复（平台或 `knownBotIds` 机器人的指令形消息走管理指令入口并记为 `admin_command_handled`；机器人自身与 `isHistoryBackfill` 消息在运行时进入管理指令入口前即被排除），重复投递无副作用。`/reload` 按配置中已加载的人格文件路径重新读取，回复「当前未配置人格文件，无需刷新」「内容未变化（版本 …）」「已更新（旧版本 … → 新版本 …）」或文件无效/读取失败时的「继续使用原版本（版本 …）」；`/persona` 不读取或刷新文件，只回复当前生效人格的名称、版本、加载时间（ISO 时间与毫秒时间戳）。两者均不泄露人格正文、文件路径或异常原文，也不修改会话代次、长期记忆、静音/活跃度、预算或历史原文；两者本身仍照常执行（`/reload` 刷新后续新回合快照，`/persona` 只读查询），且不解除禁言或只读状态；平台不可发时两者的确认回复均跳过（不发送、不入库），管理员静音时 `/reload` 确认回复跳过而 `/persona` 只读查询照常回复；可发送时与 `/new`、`/usage` 走同一管理员回复发送路径，遵守只读模式与发送上限保护。
 
 ### 4.2 记忆指令（仅在 `memory.enabled: true` 时生效）
 
@@ -210,7 +260,7 @@ ir1s ext revoke EXT_ID --bot ./bots/bot-a
 
 注：扩展与内置工具仅在 `ir1s run --bot <dir>` 且 `tools.enabled: true`（默认 `false`）时装载；`tools.enabled: false` 时完全不读 `extensions.yaml`。
 
-## 7. 表情包库与离线消息清理（`stickers` / `db`）
+## 7. 表情包库、离线群状态恢复与消息清理（`stickers` / `groups` / `db`）
 
 ### `stickers`：查看或移除本地表情包
 
@@ -222,6 +272,38 @@ ir1s stickers remove HASH_PREFIX --bot ./bots/bot-a
 
 - **加锁与迁移注意**：`list` 与 `remove` **均会获取 `dataDir` 独占锁并通过正常可写方式打开 `ir1s.db`**——若数据库尚未创建会建库，若版本较旧会执行结构迁移；同一 `dataDir` 有 bot 运行时会因锁冲突失败，需先停 bot。
 - `list` 输出总数、总字节、格式、分类、情绪标签与次数（不含完整群 ID 与发送者）；`remove` 按 1~64 位十六进制哈希前缀**不可逆删除** `dataDir/stickers/` 文件并写入拉黑墓碑阻止再次收录（匹配多条时要求提供更长前缀）。
+
+### `groups`：离线查看群状态与显式恢复单个 QQBot 遗留 `removed`
+
+> **长测中请勿使用**：仅在长测或 bot 进程**完全停止**后于本机离线使用（`status` 与 `recover` 均不要在长测运行期间执行）；绝不接管或中断运行中实例，不引入任何群聊或在线解锁命令。
+
+长测结束后，可从项目根目录直接运行源码（也可在全局安装或 `npm link` 后将 `node --import tsx src/cli/bin.ts` 替换为 `ir1s`；独立 bot 实例请将 `--db` 换为 `./bots/<实例>/data/ir1s.db`）：
+
+```bash
+# 1. 只读查看脱敏短选择器、可核对的时间与群状态（不写库、不联网、不读配置）
+node --import tsx src/cli/bin.ts groups status --db ./data/qqbot-marathon/data/ir1s.db
+
+# 2. 复制目标群精确选择器做只读预览（默认预览或显式 --dry-run，不写库）
+node --import tsx src/cli/bin.ts groups recover --db ./data/qqbot-marathon/data/ir1s.db --group qqbot:0123456789abcdef
+node --import tsx src/cli/bin.ts groups recover --db ./data/qqbot-marathon/data/ir1s.db --group qqbot:0123456789abcdef --dry-run
+
+# 3. 仅在你本人已核实机器人确已重新入群且已停止 bot 后，显式追加 --confirm 执行单行写入
+node --import tsx src/cli/bin.ts groups recover --db ./data/qqbot-marathon/data/ir1s.db --group qqbot:0123456789abcdef --confirm
+```
+
+| 子命令                                                                | 锁与要求                      | 行为与副作用                                                                                                                                                                 |
+| --------------------------------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `groups status --db <file>`                                           | 无锁只读                      | 输出脱敏稳定短选择器（`qqbot:<16位小写十六进制>`）、发送状态、管理员静音、活跃度覆盖、状态时间/更新时间及入库消息统计；不打印原始群 ID、配置或路径                           |
+| `groups recover --db <file> --group <精确选择器>`（或加 `--dry-run`） | 无锁只读（默认预览）          | 校验目标为唯一 `qqbot` 且仍为 `removed` 后输出变更前后预览与人工核验提醒，绝不写库、绝不误建库                                                                               |
+| `groups recover --db <file> --group <精确选择器> --confirm`           | **获取真实 `dataDir` 独占锁** | 事务内重查并执行条件单行 `UPDATE`，严格仅将该 `qqbot` 目标行由 `removed` 改为 `sendable` 且时间戳不可回退；保留 `admin_muted`、`activity_override`、平台 `muted` 及其他行/表 |
+
+**严格边界与核验责任**：
+
+- **无法代为核验重新入群**：`groups` 为本地离线工具，**不能替用户核验机器人是否已重新入群**；显式传入 `--confirm` 即代表使用者本人已核实该群重新入群。
+- **同实例核对与多个 `removed` 禁猜选**：`recover` 传入的 `--db` **必须与此前执行 `status` 时为同一实例数据库**；若库中同时存在多个 `removed` 记录且无法通过状态时间、更新时间与入库消息记录确定哪一条对应目标群，**请勿猜选**。
+- **不读配置、不联网、不建库不迁移、勿手删旁文件**：`--db` 必须显式指向已有的本地 SQLite 实例库文件（解析真实路径，绝不新建库、不初始化、不迁移、不读取任何配置文件或 `IR1S_*` 环境变量、不联网）；若库版本不是 `17`、表结构不符或存在 `-wal`/`-shm`/`-journal` 旁文件，均拒绝执行且不触碰旁文件。**出现旁文件时须先正常停止进程并等待数据库干净关闭，切勿手删旁文件**。
+- **精确单选与冲突拒绝**：`--group` 必须精确匹配 `status` 输出的 `qqbot:<16位小写十六进制>` 选择器，拒绝前缀、大小写不符、原始群 ID、非 `qqbot` 选择器、多选/通配符、重复传参以及 `--dry-run` 与 `--confirm` 同时传入；所有报错与输出均脱敏，不回显原始标识或路径。
+- **运行中拒写与事务原子性**：`--confirm` 先获取真实 `dataDir` 独占锁，运行中实例持锁时直接拒写；目标当前若已为 `sendable`（含重复执行）或为 `muted`（平台禁言）均拒绝写入并退出 `1`，不改动时间戳或数据库内容；事务内校验总变更行数严格为 `1`，写入过程中发生任何异常或非预期连带修改均自动回滚并释放锁。
 
 ### `db`：离线统计与清理 `messages` 原文
 
@@ -239,12 +321,12 @@ ir1s db prune --db ./bots/bot-a/data/ir1s.db --days 30
 
 - `--db` 必须是已有的本地库文件，`--days` 为正整数；**不支持 `--db=...` / `--days=...` 写法或重复传参**。
 - 同目录若存在 `-wal`、`-shm` 或 `-journal` 旁文件，两条命令均会拒绝执行（须正常停止进程并关闭数据库，**切勿手删旁文件**）。
-- `prune` 要求库结构版本为 `15`（不自动迁移旧库）；**删除不可撤销**，不执行压缩，也不清理已生成的群摘要、成员备注、退出记录或媒体文件；执行前务必先备份已正常关闭的数据库。
+- `prune` 要求库结构版本为 `17`（不自动迁移旧库）；**删除不可撤销**，不执行压缩，也不清理已生成的群摘要、成员备注、退出记录或媒体文件；执行前务必先备份已正常关闭的数据库。
 
 ## 8. 隐私与副作用总览
 
-- **默认保守开关**：`qqbot.allowSend`（`false`）、`tools.enabled`（`false`）、`memory.enabled`（`false`）、`memory.profiles.enabled`（`false`）、`stickers.enabled`（`false`）、`stickers.send.enabled`（`false`）默认全关；`groups.allowlist` 默认为空（拒绝所有群）；聊天原文默认不自动清理。
-- **高风险操作前核对**：`db prune`、`memory forget`、群内 `/forget group` / `/forget me`、`stickers remove`、`ext revoke`、`set-secret --force` 均会删除或覆盖状态，执行前确认目录与备份；`run --verbose --show-content` 会打印完整群聊正文与完整 `openid`，排查结束立即关闭。
+- **默认保守开关**：`qqbot.allowSend`（`false`）、`qqbot.allowAllGroups`（`false`）、`tools.enabled`（`false`）、`memory.enabled`（`false`）、`memory.profiles.enabled`（`false`）、`stickers.enabled`（`false`）、`stickers.send.enabled`（`false`）默认全关；`groups.allowlist` 默认为空（拒绝所有群）；聊天原文默认不自动清理。
+- **高风险操作前核对**：`db prune`、`groups recover --confirm`、`memory forget`、群内 `/forget group` / `/forget me`、`stickers remove`、`ext revoke`、`set-secret --force` 均会修改、删除或覆盖状态，执行前确认目录、目标群与备份；`run --verbose --show-content` 会打印完整群聊正文与完整 `openid`，排查结束立即关闭。
 
 ## 附录 A：已暂停的 `capture` 与 `capture-anon`
 

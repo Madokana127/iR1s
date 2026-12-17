@@ -3,6 +3,7 @@ import { redactGroupIdForLog, type AdminConfig, type BehaviorActivity } from '..
 import type { BudgetLedger } from './budget.js';
 import { sanitizeUserText } from './context.js';
 import type { ChatMessage, Platform } from './events.js';
+import type { PersonaSnapshot, PersonaRefreshResult } from './persona-state.js';
 import type { GroupSession } from './session.js';
 
 export type ParsedAdminCommand =
@@ -14,6 +15,9 @@ export type ParsedAdminCommand =
   | { readonly kind: 'mute' }
   | { readonly kind: 'unmute' }
   | { readonly kind: 'usage' }
+  | { readonly kind: 'new_session' }
+  | { readonly kind: 'reload'; readonly invalidArgs?: boolean }
+  | { readonly kind: 'persona'; readonly invalidArgs?: boolean }
   | {
       readonly kind: 'activity';
       readonly setTier?: BehaviorActivity;
@@ -26,7 +30,15 @@ export interface AdminCommandResult {
   readonly authorized?: boolean;
   readonly command?: ParsedAdminCommand['kind'];
   readonly sessionUnavailable?: boolean;
+  readonly sessionResetAdvanced?: boolean;
+  readonly resetFailed?: boolean;
+  readonly replySessionGeneration?: number;
   readonly replyText?: string;
+  /**
+   * Whether this confirmation reply may still be delivered while the group is admin-muted.
+   * Platform-unsendable groups always skip replies regardless of this flag. Defaults to false.
+   */
+  readonly replyAllowedWhenAdminMuted?: boolean;
 }
 
 const VALID_ACTIVITIES: ReadonlySet<string> = new Set(['quiet', 'normal', 'lively']);
@@ -102,6 +114,10 @@ export function parseAdminCommandFromMessage(
     options?.commandPrefix ?? '/',
     options?.memoryCommands === true ? { memoryCommands: true } : {},
   );
+}
+
+function isMemberMemoryCommandKind(kind: ParsedAdminCommand['kind']): boolean {
+  return kind === 'memory_me' || kind === 'forget_me' || kind === 'remember_me';
 }
 
 /**
@@ -184,6 +200,24 @@ export function parseAdminCommand(
     case 'usage':
     case '用量':
       return { kind: 'usage' };
+    case 'new': {
+      if (tokens.length !== 1) {
+        return null;
+      }
+      return { kind: 'new_session' };
+    }
+    case 'reload': {
+      if (tokens.length !== 1) {
+        return { kind: 'reload', invalidArgs: true };
+      }
+      return { kind: 'reload' };
+    }
+    case 'persona': {
+      if (tokens.length !== 1) {
+        return { kind: 'persona', invalidArgs: true };
+      }
+      return { kind: 'persona' };
+    }
     case 'activity':
     case '活跃度':
     case 'status': {
@@ -233,6 +267,16 @@ export interface AdminMemoryServicePort {
   }): Promise<AdminMemoryStatus>;
 }
 
+/**
+ * Narrow view of persona state used by `/reload` and `/persona`.
+ * `PersonaState` satisfies this interface structurally.
+ */
+export interface AdminPersonaStatePort {
+  readonly sourcePath: string | null;
+  readonly snapshot: PersonaSnapshot;
+  refresh(): Promise<PersonaRefreshResult>;
+}
+
 export interface AdminCommandHandlerOptions {
   readonly adminConfig: AdminConfig;
   readonly budgetLedger: BudgetLedger;
@@ -242,6 +286,14 @@ export interface AdminCommandHandlerOptions {
   readonly knownBotIds?: readonly string[];
   /** Present only when memory is enabled; also switches on the memory command parsing. */
   readonly memory?: AdminMemoryServicePort;
+  /** Persona hot-reload state used by `/reload` and `/persona`. */
+  readonly personaState?: AdminPersonaStatePort;
+  /**
+   * Optional diagnostic port invoked when `/reload` fails to refresh the persona file.
+   * The handler forwards the raw error without logging it; callers must sanitize before logging.
+   */
+  readonly onPersonaRefreshError?: (error: unknown) => void;
+  readonly onSessionReset?: (platform: Platform, groupId: string) => void;
   readonly clock?: { now(): number };
 }
 
@@ -258,6 +310,9 @@ export class AdminCommandHandler {
   private readonly selfUserIdSource: string | (() => string) | undefined;
   private readonly isGroupAllowed: ((groupId: string) => boolean) | undefined;
   private readonly memory: AdminMemoryServicePort | undefined;
+  private readonly personaState: AdminPersonaStatePort | undefined;
+  private readonly onPersonaRefreshError: ((error: unknown) => void) | undefined;
+  private readonly onSessionReset: ((platform: Platform, groupId: string) => void) | undefined;
   private readonly clock: { now(): number };
 
   constructor(options: AdminCommandHandlerOptions) {
@@ -271,6 +326,9 @@ export class AdminCommandHandler {
     this.selfUserIdSource = options.selfUserId;
     this.isGroupAllowed = options.isGroupAllowed;
     this.memory = options.memory;
+    this.personaState = options.personaState;
+    this.onPersonaRefreshError = options.onPersonaRefreshError;
+    this.onSessionReset = options.onSessionReset;
     this.clock = options.clock ?? { now: () => Date.now() };
   }
 
@@ -290,6 +348,61 @@ export class AdminCommandHandler {
   private formatMinutesAgo(updatedAt: number): string {
     const minutes = Math.max(0, Math.floor((this.clock.now() - updatedAt) / 60_000));
     return `${minutes} 分钟前`;
+  }
+
+  private formatPersonaLoadedAt(loadedAt: number): string {
+    if (!Number.isFinite(loadedAt)) {
+      return '未知';
+    }
+    const date = new Date(loadedAt);
+    if (Number.isNaN(date.getTime())) {
+      return '未知';
+    }
+    return `${date.toISOString()}（${loadedAt} ms）`;
+  }
+
+  private notifyPersonaRefreshError(error: unknown): void {
+    const callback = this.onPersonaRefreshError;
+    if (callback === undefined) {
+      return;
+    }
+    try {
+      callback(error);
+    } catch {
+      // Diagnostic callbacks must never change `/reload` behavior or its reply text.
+    }
+  }
+
+  private async handlePersonaReload(): Promise<string> {
+    const personaState = this.personaState;
+    if (personaState === undefined || personaState.sourcePath === null) {
+      return '当前未配置人格文件，无需刷新，当前人格保持不变。';
+    }
+    const beforeVersion = personaState.snapshot.version;
+    let result: PersonaRefreshResult;
+    try {
+      result = await personaState.refresh();
+    } catch (error: unknown) {
+      this.notifyPersonaRefreshError(error);
+      return `人格文件无效或读取失败，继续使用原版本（版本 ${beforeVersion}）。`;
+    }
+    if (result.error !== undefined) {
+      this.notifyPersonaRefreshError(result.error);
+      return `人格文件无效或读取失败，继续使用原版本（版本 ${beforeVersion}）。`;
+    }
+    if (result.changed) {
+      return `人格已刷新：已更新（旧版本 ${beforeVersion} → 新版本 ${result.snapshot.version}）。`;
+    }
+    return `人格已刷新：内容未变化（版本 ${result.snapshot.version}）。`;
+  }
+
+  private formatPersonaStatus(): string {
+    const personaState = this.personaState;
+    if (personaState === undefined) {
+      return '当前未配置人格信息。';
+    }
+    const snapshot = personaState.snapshot;
+    return `当前人格：名称 ${snapshot.persona.name} | 版本 ${snapshot.version} | 加载时间 ${this.formatPersonaLoadedAt(snapshot.loadedAt)}`;
   }
 
   private async handleMemberMemoryCommand(
@@ -325,15 +438,46 @@ export class AdminCommandHandler {
 
   async tryHandle(
     message: ChatMessage,
-    options: { inserted: boolean },
+    options: {
+      readonly inserted: boolean;
+      /**
+       * Optional pre-parsed command supplied by the caller. It must be the parse result for this
+       * exact `message` using the same command prefix and resolved self user ID; the handler trusts
+       * it and does not re-verify that correspondence.
+       */
+      readonly parsed?: ParsedAdminCommand | null;
+    },
   ): Promise<AdminCommandResult> {
-    if (
-      !options.inserted ||
+    let parsed: ParsedAdminCommand | null;
+    if (options.parsed !== undefined) {
+      parsed = options.parsed;
+    } else {
+      const resolvedSelfUserId = this.getSelfUserId();
+      parsed = parseAdminCommandFromMessage(message, {
+        commandPrefix: this.commandPrefix,
+        ...(resolvedSelfUserId !== undefined ? { selfUserId: resolvedSelfUserId } : {}),
+        ...(this.memory !== undefined ? { memoryCommands: true } : {}),
+      });
+    }
+
+    const isIgnoredSource =
       message.isHistoryBackfill === true ||
       message.isSelf ||
       message.sender.isBot === true ||
-      this.knownBotIdsSet.has(message.sender.userId)
-    ) {
+      this.knownBotIdsSet.has(message.sender.userId);
+    if (isIgnoredSource) {
+      if (parsed !== null && !isMemberMemoryCommandKind(parsed.kind)) {
+        return {
+          matched: true,
+          handled: true,
+          authorized: false,
+          command: parsed.kind,
+        };
+      }
+      return { matched: false, handled: false };
+    }
+
+    if (parsed === null) {
       return { matched: false, handled: false };
     }
 
@@ -341,14 +485,16 @@ export class AdminCommandHandler {
       return { matched: false, handled: false };
     }
 
-    const resolvedSelfUserId = this.getSelfUserId();
-    const parsed = parseAdminCommandFromMessage(message, {
-      commandPrefix: this.commandPrefix,
-      ...(resolvedSelfUserId !== undefined ? { selfUserId: resolvedSelfUserId } : {}),
-      ...(this.memory !== undefined ? { memoryCommands: true } : {}),
-    });
-    if (parsed === null) {
-      return { matched: false, handled: false };
+    if (!options.inserted) {
+      if (isMemberMemoryCommandKind(parsed.kind)) {
+        return { matched: false, handled: false };
+      }
+      return {
+        matched: true,
+        handled: true,
+        authorized: this.isAuthorized(message.platform, message.sender.userId),
+        command: parsed.kind,
+      };
     }
 
     // Member commands: anyone in the group may use them; the member is always the sender.
@@ -372,6 +518,7 @@ export class AdminCommandHandler {
         authorized: true,
         command: parsed.kind,
         replyText,
+        replyAllowedWhenAdminMuted: false,
       };
     }
 
@@ -381,6 +528,27 @@ export class AdminCommandHandler {
         handled: true,
         authorized: false,
         command: parsed.kind,
+      };
+    }
+
+    if (parsed.kind === 'reload' || parsed.kind === 'persona') {
+      if (parsed.invalidArgs === true) {
+        return {
+          matched: true,
+          handled: true,
+          authorized: true,
+          command: parsed.kind,
+        };
+      }
+      const replyText =
+        parsed.kind === 'reload' ? await this.handlePersonaReload() : this.formatPersonaStatus();
+      return {
+        matched: true,
+        handled: true,
+        authorized: true,
+        command: parsed.kind,
+        replyText,
+        replyAllowedWhenAdminMuted: parsed.kind === 'persona',
       };
     }
 
@@ -402,6 +570,7 @@ export class AdminCommandHandler {
         authorized: true,
         command: 'usage',
         replyText,
+        replyAllowedWhenAdminMuted: true,
       };
     }
 
@@ -425,6 +594,7 @@ export class AdminCommandHandler {
         authorized: true,
         command: 'memory_status',
         replyText: `记忆：摘要 ${summaryLine} | 成员备注 ${status.noteCount} 条 | 本小时已用 ${status.hourlyUsedTokens} / 上限 ${status.hourlyMaxTokens} token`,
+        replyAllowedWhenAdminMuted: true,
       };
     }
 
@@ -440,6 +610,7 @@ export class AdminCommandHandler {
         authorized: true,
         command: 'forget_group',
         replyText: `已清空本群的记忆摘要和 ${cleared.deletedNotes} 条成员备注。`,
+        replyAllowedWhenAdminMuted: false,
       };
     }
 
@@ -452,6 +623,7 @@ export class AdminCommandHandler {
         command: parsed.kind,
         sessionUnavailable: true,
         replyText: '当前会话数已满，无法执行该管理指令，请稍后再试。',
+        replyAllowedWhenAdminMuted: false,
       };
     }
 
@@ -464,6 +636,7 @@ export class AdminCommandHandler {
           authorized: true,
           command: 'mute',
           replyText: '已静音本群，并已清空待发计划。',
+          replyAllowedWhenAdminMuted: true,
         };
       }
       case 'unmute': {
@@ -474,7 +647,46 @@ export class AdminCommandHandler {
           authorized: true,
           command: 'unmute',
           replyText: '已恢复本群发言。',
+          replyAllowedWhenAdminMuted: true,
         };
+      }
+      case 'new_session': {
+        try {
+          const resetResult = await session.resetShortTermSession({
+            resetMessageId: message.messageId,
+            updatedAt: this.clock.now(),
+          });
+          if (!resetResult.advanced) {
+            return {
+              matched: true,
+              handled: true,
+              authorized: true,
+              command: 'new_session',
+              sessionResetAdvanced: false,
+            };
+          }
+          this.onSessionReset?.(message.platform, message.groupId);
+          return {
+            matched: true,
+            handled: true,
+            authorized: true,
+            command: 'new_session',
+            sessionResetAdvanced: true,
+            replySessionGeneration: resetResult.generation,
+            replyText: '已重置本群短期会话，历史记录、长期记忆与安全限制保持不变。',
+            replyAllowedWhenAdminMuted: false,
+          };
+        } catch {
+          return {
+            matched: true,
+            handled: true,
+            authorized: true,
+            command: 'new_session',
+            resetFailed: true,
+            replyText: '重置本群短期会话失败，当前会话未变更，请稍后重试。',
+            replyAllowedWhenAdminMuted: false,
+          };
+        }
       }
       case 'activity': {
         if (parsed.invalidArg !== undefined) {
@@ -484,11 +696,13 @@ export class AdminCommandHandler {
             authorized: true,
             command: 'activity',
             replyText: `无效的活跃度档位 "${parsed.invalidArg}"，可选值：quiet | normal | lively。`,
+            replyAllowedWhenAdminMuted: false,
           };
         }
         if (parsed.setTier !== undefined) {
           await session.setActivityOverride(parsed.setTier);
         }
+        await session.waitForHydration();
         const status = session.getActivityStatus();
         const prefix =
           parsed.setTier !== undefined ? `已切换本群活跃度为 ${parsed.setTier} | ` : '';
@@ -499,6 +713,7 @@ export class AdminCommandHandler {
           authorized: true,
           command: 'activity',
           replyText,
+          replyAllowedWhenAdminMuted: parsed.setTier === undefined,
         };
       }
     }

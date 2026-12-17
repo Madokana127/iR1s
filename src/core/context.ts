@@ -1,6 +1,7 @@
 import type { Store } from '../store/index.js';
 import {
   abbreviateUserId,
+  isIdShapedDisplayName,
   type ChatMessage,
   type ImageSegment,
   type Platform,
@@ -28,6 +29,7 @@ export interface RenderContextOptions {
   selfUserId?: string;
   /** Optional bot display label appended alongside '[你]' (defaults to '[你]'). */
   botLabel?: string;
+  currentPersonaVersion?: string;
   /** Optional set of known external bot user IDs to label alongside `sender.isBot`. */
   knownBotIds?: ReadonlySet<string> | readonly string[];
   /**
@@ -40,6 +42,17 @@ export interface RenderContextOptions {
    * without altering the context renderer signature.
    */
   resolveMediaDescription?: MediaCaptionResolver;
+  /**
+   * Optional non-recalled cross-window quoted target messages used as a safe preview fallback
+   * when an explicit reply target fell outside the rendered window (strictly same platform,
+   * groupId, and sessionGeneration; recalled messages are always ignored).
+   */
+  quotedTargets?: readonly ChatMessage[];
+  /**
+   * Optional sanitized sender display-name lookup (keyed by `${platform}\0${userId}` or `userId`)
+   * used only to resolve `@userId` segments whose author has no line in the filtered window.
+   */
+  senderDisplayNames?: ReadonlyMap<string, string>;
 }
 
 export interface LoadGroupContextOptions extends RenderContextOptions {
@@ -59,13 +72,34 @@ export interface RenderedContext {
 
 const DEFAULT_CONTEXT_FETCH_LIMIT = 30;
 const EMPTY_GROUP_TEXT = '（暂无最近群聊消息）';
-const MAX_REPLY_PREVIEW_CODEPOINTS = 30;
+const MAX_REPLY_PREVIEW_CODEPOINTS = 60;
 const MAX_DISPLAY_NAME_CODEPOINTS = 32;
 const MAX_MEDIA_DESC_CODEPOINTS = 200;
 const MAX_TEXT_SEGMENT_CODEPOINTS = 1000;
 
 export const CHAT_LOG_START_TAG = '<chat_log>';
 export const CHAT_LOG_END_TAG = '</chat_log>';
+export const STALE_SELF_AUTHOR_LABEL = '[历史机器人]';
+export const STALE_SELF_REPLY_TARGET_LABEL = '历史机器人';
+export const STALE_SELF_MESSAGE_PLACEHOLDER = '[历史机器人发言已省略]';
+export const STALE_SELF_REPLY_PREVIEW_PLACEHOLDER = '历史机器人发言已省略';
+
+export function isStaleSelfPersonaMessage(
+  message: Pick<ChatMessage, 'isSelf' | 'personaVersion'>,
+  currentPersonaVersion?: string,
+): boolean {
+  if (!message.isSelf) {
+    return false;
+  }
+  const activeVersion = currentPersonaVersion?.trim();
+  if (activeVersion === undefined || activeVersion.length === 0) {
+    return false;
+  }
+  const messageVersion = message.personaVersion?.trim();
+  return (
+    messageVersion === undefined || messageVersion.length === 0 || messageVersion !== activeVersion
+  );
+}
 
 /* eslint-disable no-control-regex */
 const LINE_BREAK_PATTERN = /[\r\n\u000B\u000C\u0085\u2028\u2029]+/g;
@@ -339,10 +373,11 @@ function renderMessageBody(
               options.selfUserId.length > 0 &&
               segment.userId === options.selfUserId) ||
             isQqbotMentionIsYou(segment.raw);
-          const cleanName =
+          const rawCleanName =
             segment.name !== undefined
               ? stripSpoofedBotTags(sanitizeUserText(segment.name, MAX_DISPLAY_NAME_CODEPOINTS))
               : '';
+          const cleanName = isIdShapedDisplayName(rawCleanName, segment.userId) ? '' : rawCleanName;
           if (isSelfAt) {
             const cleanBotLabel =
               options.botLabel !== undefined
@@ -412,6 +447,80 @@ function renderMessageBody(
         break;
       }
       case 'unknown': {
+        if (
+          segment.originalType === 'external_reply' &&
+          typeof segment.raw === 'object' &&
+          segment.raw !== null &&
+          !Array.isArray(segment.raw)
+        ) {
+          const outerRaw = segment.raw as Record<string, unknown>;
+          const innerSegmentRaw = outerRaw['segmentRaw'];
+          const rawRec =
+            typeof innerSegmentRaw === 'object' &&
+            innerSegmentRaw !== null &&
+            !Array.isArray(innerSegmentRaw)
+              ? (innerSegmentRaw as Record<string, unknown>)
+              : outerRaw;
+          let rawPreview =
+            typeof rawRec['preview'] === 'string' && rawRec['preview'].trim().length > 0
+              ? rawRec['preview'].trim()
+              : typeof outerRaw['preview'] === 'string' && outerRaw['preview'].trim().length > 0
+                ? outerRaw['preview'].trim()
+                : '';
+          if (rawPreview.length === 0) {
+            const rawParallel =
+              typeof rawRec['parallel_message'] === 'object' &&
+              rawRec['parallel_message'] !== null &&
+              !Array.isArray(rawRec['parallel_message'])
+                ? (rawRec['parallel_message'] as Record<string, unknown>)
+                : undefined;
+            const rawNodes = Array.isArray(rawRec['msg_elements'])
+              ? rawRec['msg_elements']
+              : rawParallel !== undefined && Array.isArray(rawParallel['msg_nodes'])
+                ? (rawParallel['msg_nodes'] as unknown[])
+                : [];
+            const previewParts: string[] = [];
+            for (const node of rawNodes) {
+              if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+                continue;
+              }
+              const nodeRec = node as Record<string, unknown>;
+              const nestedParallel =
+                typeof nodeRec['parallel_message'] === 'object' &&
+                nodeRec['parallel_message'] !== null &&
+                !Array.isArray(nodeRec['parallel_message'])
+                  ? (nodeRec['parallel_message'] as Record<string, unknown>)
+                  : undefined;
+              const nodeText =
+                typeof nodeRec['content'] === 'string' && nodeRec['content'].trim().length > 0
+                  ? nodeRec['content'].trim()
+                  : typeof nodeRec['text'] === 'string' && nodeRec['text'].trim().length > 0
+                    ? nodeRec['text'].trim()
+                    : nestedParallel !== undefined &&
+                        typeof nestedParallel['text'] === 'string' &&
+                        nestedParallel['text'].trim().length > 0
+                      ? nestedParallel['text'].trim()
+                      : '';
+              if (nodeText.length > 0) {
+                previewParts.push(nodeText);
+              }
+            }
+            if (
+              previewParts.length === 0 &&
+              rawParallel !== undefined &&
+              typeof rawParallel['text'] === 'string' &&
+              rawParallel['text'].trim().length > 0
+            ) {
+              previewParts.push(rawParallel['text'].trim());
+            }
+            rawPreview = previewParts.join(' ').trim();
+          }
+          const safePreview = sanitizeUserText(rawPreview, MAX_REPLY_PREVIEW_CODEPOINTS);
+          if (safePreview.length > 0) {
+            parts.push(`[回复 引用「${safePreview}」]`);
+            break;
+          }
+        }
         const cleanType = segment.originalType
           ? sanitizeUserText(segment.originalType, MAX_DISPLAY_NAME_CODEPOINTS)
           : '';
@@ -428,8 +537,12 @@ function resolveDisplayAuthor(
   message: ChatMessage,
   botLabel?: string,
   knownBotIds?: ReadonlySet<string>,
+  currentPersonaVersion?: string,
 ): string {
   if (message.isSelf) {
+    if (isStaleSelfPersonaMessage(message, currentPersonaVersion)) {
+      return STALE_SELF_AUTHOR_LABEL;
+    }
     const cleanBotLabel =
       botLabel !== undefined ? sanitizeUserText(botLabel, MAX_DISPLAY_NAME_CODEPOINTS) : '';
     return cleanBotLabel.length > 0 ? `[你(${cleanBotLabel})]` : '[你]';
@@ -443,7 +556,7 @@ function resolveDisplayAuthor(
     message.sender.card !== undefined
       ? stripSpoofedBotTags(sanitizeUserText(message.sender.card, MAX_DISPLAY_NAME_CODEPOINTS))
       : '';
-  if (card.length > 0) {
+  if (card.length > 0 && !isIdShapedDisplayName(card, message.sender.userId)) {
     return attachBotTag(card);
   }
 
@@ -451,7 +564,7 @@ function resolveDisplayAuthor(
     message.sender.nickname !== undefined
       ? stripSpoofedBotTags(sanitizeUserText(message.sender.nickname, MAX_DISPLAY_NAME_CODEPOINTS))
       : '';
-  if (nickname.length > 0) {
+  if (nickname.length > 0 && !isIdShapedDisplayName(nickname, message.sender.userId)) {
     return attachBotTag(nickname);
   }
 
@@ -465,13 +578,17 @@ function resolveReplyTargetLabel(
   message: ChatMessage,
   botLabel?: string,
   knownBotIds?: ReadonlySet<string>,
+  currentPersonaVersion?: string,
 ): string {
   if (message.isSelf) {
+    if (isStaleSelfPersonaMessage(message, currentPersonaVersion)) {
+      return STALE_SELF_REPLY_TARGET_LABEL;
+    }
     const cleanBotLabel =
       botLabel !== undefined ? sanitizeUserText(botLabel, MAX_DISPLAY_NAME_CODEPOINTS) : '';
     return cleanBotLabel.length > 0 ? `你(${cleanBotLabel})` : '你';
   }
-  return resolveDisplayAuthor(message, botLabel, knownBotIds);
+  return resolveDisplayAuthor(message, botLabel, knownBotIds, currentPersonaVersion);
 }
 
 function formatLineSet(
@@ -490,11 +607,41 @@ function formatLineSet(
         ? options.knownBotIds
         : new Set(options.knownBotIds);
   const senderNames = new Map<string, string>();
+  if (options.senderDisplayNames !== undefined) {
+    for (const [rawKey, rawName] of options.senderDisplayNames.entries()) {
+      const cleanName = stripSpoofedBotTags(sanitizeUserText(rawName, MAX_DISPLAY_NAME_CODEPOINTS));
+      if (cleanName.length === 0) {
+        continue;
+      }
+      if (rawKey.includes('\0')) {
+        const sepIdx = rawKey.indexOf('\0');
+        const userId = rawKey.slice(sepIdx + 1);
+        if (!isIdShapedDisplayName(cleanName, userId)) {
+          senderNames.set(rawKey, cleanName);
+        }
+      } else if (!isIdShapedDisplayName(cleanName, rawKey)) {
+        for (const msg of windowMessages) {
+          senderNames.set(scopedSenderKey(msg.platform, rawKey), cleanName);
+        }
+      }
+    }
+  }
   for (const msg of windowMessages) {
     senderNames.set(
       scopedSenderKey(msg.platform, msg.sender.userId),
-      resolveDisplayAuthor(msg, options.botLabel, knownBotSet),
+      resolveDisplayAuthor(msg, options.botLabel, knownBotSet, options.currentPersonaVersion),
     );
+  }
+
+  const externalQuotedByScope = new Map<string, ChatMessage>();
+  if (options.quotedTargets !== undefined) {
+    for (const target of options.quotedTargets) {
+      if (target.recalled === true) {
+        continue;
+      }
+      const extKey = `${target.platform}\0${target.groupId}\0${target.messageId}`;
+      externalQuotedByScope.set(extKey, target);
+    }
   }
 
   const shortIdToMessageId = new Map<string, string>();
@@ -514,9 +661,14 @@ function formatLineSet(
   const bodyByMsgKey = new Map<string, string>();
   for (const msg of windowMessages) {
     const key = scopedMessageKey(msg.platform, msg.messageId);
+    const staleSelf = isStaleSelfPersonaMessage(msg, options.currentPersonaVersion);
     bodyByMsgKey.set(
       key,
-      msg.recalled ? '[消息已撤回]' : renderMessageBody(msg, senderNames, options),
+      msg.recalled
+        ? '[消息已撤回]'
+        : staleSelf
+          ? STALE_SELF_MESSAGE_PLACEHOLDER
+          : renderMessageBody(msg, senderNames, options),
     );
   }
 
@@ -524,7 +676,12 @@ function formatLineSet(
     const key = scopedMessageKey(msg.platform, msg.messageId);
     const shortId = messageKeyToShortId.get(key) ?? '?';
     const relTime = formatRelativeTime(msg.timestamp, nowMs);
-    const author = resolveDisplayAuthor(msg, options.botLabel, knownBotSet);
+    const author = resolveDisplayAuthor(
+      msg,
+      options.botLabel,
+      knownBotSet,
+      options.currentPersonaVersion,
+    );
     const body = bodyByMsgKey.get(key) ?? '';
     const replySegment = msg.segments.find((seg) => seg.type === 'reply');
     const replyTargetId = replySegment?.messageId ?? msg.replyToMessageId;
@@ -535,11 +692,20 @@ function formatLineSet(
       const targetMsg = msgByKey.get(targetKey);
       if (targetMsg !== undefined) {
         const targetShortId = messageKeyToShortId.get(targetKey) ?? '?';
-        const targetLabel = resolveReplyTargetLabel(targetMsg, options.botLabel, knownBotSet);
+        const targetLabel = resolveReplyTargetLabel(
+          targetMsg,
+          options.botLabel,
+          knownBotSet,
+          options.currentPersonaVersion,
+        );
+        const targetStaleSelf = isStaleSelfPersonaMessage(targetMsg, options.currentPersonaVersion);
         const targetBody = bodyByMsgKey.get(targetKey) ?? '';
-        const preview = truncateByCodepoints(targetBody, MAX_REPLY_PREVIEW_CODEPOINTS)
-          .replace(/\[/g, '〔')
-          .replace(/\]/g, '〕');
+        const preview =
+          targetStaleSelf && !targetMsg.recalled
+            ? STALE_SELF_REPLY_PREVIEW_PLACEHOLDER
+            : truncateByCodepoints(targetBody, MAX_REPLY_PREVIEW_CODEPOINTS)
+                .replace(/\[/g, '〔')
+                .replace(/\]/g, '〕');
         replyPrefix =
           preview.length > 0
             ? `[回复 ${targetLabel}(#${targetShortId})「${preview}」]`
@@ -549,7 +715,36 @@ function formatLineSet(
           abbreviateUserId(replyTargetId),
           MAX_DISPLAY_NAME_CODEPOINTS,
         );
-        replyPrefix = `[回复 #${safeReplyId}]`;
+        const extTarget = externalQuotedByScope.get(
+          `${msg.platform}\0${msg.groupId}\0${replyTargetId}`,
+        );
+        if (
+          extTarget !== undefined &&
+          extTarget.recalled !== true &&
+          (extTarget.sessionGeneration ?? 0) === (msg.sessionGeneration ?? 0)
+        ) {
+          const extLabel = resolveReplyTargetLabel(
+            extTarget,
+            options.botLabel,
+            knownBotSet,
+            options.currentPersonaVersion,
+          );
+          const extStaleSelf = isStaleSelfPersonaMessage(extTarget, options.currentPersonaVersion);
+          const extBody = extStaleSelf
+            ? STALE_SELF_REPLY_PREVIEW_PLACEHOLDER
+            : renderMessageBody(extTarget, senderNames, options);
+          const extPreview = extStaleSelf
+            ? STALE_SELF_REPLY_PREVIEW_PLACEHOLDER
+            : truncateByCodepoints(extBody, MAX_REPLY_PREVIEW_CODEPOINTS)
+                .replace(/\[/g, '〔')
+                .replace(/\]/g, '〕');
+          replyPrefix =
+            extPreview.length > 0
+              ? `[回复 ${extLabel}(#${safeReplyId})「${extPreview}」]`
+              : `[回复 ${extLabel}(#${safeReplyId})]`;
+        } else {
+          replyPrefix = `[回复 #${safeReplyId}]`;
+        }
       }
     }
 

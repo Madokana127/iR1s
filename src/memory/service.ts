@@ -72,6 +72,7 @@ export interface MemoryGroupRef {
 
 export type MemoryServiceEvent =
   | 'store_unsupported'
+  | 'skipped_clearing'
   | 'skipped_backoff'
   | 'skipped_interval'
   | 'skipped_threshold'
@@ -137,11 +138,14 @@ export interface MemoryServiceOptions {
   readonly budgetLedger: BudgetLedger;
   readonly clock?: SimClock;
   readonly groups: readonly MemoryGroupRef[];
+  readonly getGroups?: () => readonly MemoryGroupRef[];
   /** Caller passes `min(slot maxOutputTokens, 1024)`. */
   readonly maxOutputTokens?: number;
   /** Background loop cadence (default 60 seconds). */
   readonly scanIntervalMs?: number;
   readonly secrets?: readonly string[];
+  /** Bot accounts configured via `behavior.knownBotIds`; kept out of aliases and notes. */
+  readonly knownBotIds?: ReadonlySet<string> | readonly string[];
   readonly onLog?: (entry: MemoryLogEntry) => void;
 }
 
@@ -182,14 +186,18 @@ export class MemoryService {
   private readonly budgetLedger: BudgetLedger;
   private readonly clock: SimClock;
   private readonly groups: readonly MemoryGroupRef[];
+  private readonly getGroups: (() => readonly MemoryGroupRef[]) | undefined;
   private readonly maxOutputTokens: number;
   private readonly secrets: readonly string[];
+  private readonly knownBotIds: ReadonlySet<string>;
   private readonly onLog: ((entry: MemoryLogEntry) => void) | undefined;
 
   private readonly lastRunAtByGroup = new Map<string, number>();
   private readonly backoffUntilByGroup = new Map<string, number>();
   private readonly consecutiveFailuresByGroup = new Map<string, number>();
   private readonly batchStateByGroup = new Map<string, BatchState>();
+  private readonly clearEpochByGroup = new Map<string, number>();
+  private readonly clearingCountByGroup = new Map<string, number>();
   private lastServedGroupKey: string | null = null;
   private hourlyCapLoggedHour: number | null = null;
   private budgetBackoffUntil: number | null = null;
@@ -215,9 +223,16 @@ export class MemoryService {
     this.budgetLedger = options.budgetLedger;
     this.clock = options.clock ?? new SystemClock();
     this.groups = options.groups;
+    this.getGroups = options.getGroups;
     this.maxOutputTokens = Math.max(1, options.maxOutputTokens ?? MEMORY_DEFAULT_MAX_OUTPUT_TOKENS);
     this.scanIntervalMs = Math.max(1, options.scanIntervalMs ?? MEMORY_DEFAULT_SCAN_INTERVAL_MS);
     this.secrets = options.secrets ?? [];
+    this.knownBotIds =
+      options.knownBotIds === undefined
+        ? new Set<string>()
+        : options.knownBotIds instanceof Set
+          ? options.knownBotIds
+          : new Set(options.knownBotIds);
     this.onLog = options.onLog;
   }
 
@@ -333,24 +348,35 @@ export class MemoryService {
    */
   async clearGroup(platform: Platform, groupId: string): Promise<ClearGroupMemoryResult> {
     const key = buildGroupKey(groupId, platform);
-    if (this.jobGroupKey === key && this.jobAbort !== null) {
-      this.jobAbort.abort(new Error('memory_cleared'));
-      const done = this.jobDone;
-      if (done !== null) {
-        await done;
+    this.clearEpochByGroup.set(key, (this.clearEpochByGroup.get(key) ?? 0) + 1);
+    this.clearingCountByGroup.set(key, (this.clearingCountByGroup.get(key) ?? 0) + 1);
+    try {
+      if (this.jobGroupKey === key && this.jobAbort !== null) {
+        this.jobAbort.abort(new Error('memory_cleared'));
+        const done = this.jobDone;
+        if (done !== null) {
+          await done;
+        }
+      }
+
+      const cleared =
+        this.store.clearGroupMemory !== undefined
+          ? await this.store.clearGroupMemory({ platform, groupId, clearedAt: this.clock.now() })
+          : { deletedSummary: 0, deletedNotes: 0 };
+
+      this.lastRunAtByGroup.delete(key);
+      this.backoffUntilByGroup.delete(key);
+      this.consecutiveFailuresByGroup.delete(key);
+      this.batchStateByGroup.delete(key);
+      return cleared;
+    } finally {
+      const remaining = (this.clearingCountByGroup.get(key) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.clearingCountByGroup.delete(key);
+      } else {
+        this.clearingCountByGroup.set(key, remaining);
       }
     }
-
-    const cleared =
-      this.store.clearGroupMemory !== undefined
-        ? await this.store.clearGroupMemory({ platform, groupId, clearedAt: this.clock.now() })
-        : { deletedSummary: 0, deletedNotes: 0 };
-
-    this.lastRunAtByGroup.delete(key);
-    this.backoffUntilByGroup.delete(key);
-    this.consecutiveFailuresByGroup.delete(key);
-    this.batchStateByGroup.delete(key);
-    return cleared;
   }
 
   /** Deletes one member's note and records the opt-out (delegates to the store). */
@@ -592,7 +618,17 @@ export class MemoryService {
     if (selected === null) {
       return { ran: false, outcome: 'nothing_due' };
     }
-    this.lastServedGroupKey = memoryGroupKey(selected.group);
+    const selectedKey = memoryGroupKey(selected.group);
+    if (this.isGroupClearStale(selectedKey, selected.clearEpoch)) {
+      this.emitLog(
+        'debug',
+        'skipped_clearing',
+        '记忆任务跳过：该群记忆正在清空或刚被清空',
+        selected.group,
+      );
+      return { ran: false, outcome: 'nothing_due' };
+    }
+    this.lastServedGroupKey = selectedKey;
 
     const controller = new AbortController();
     if (this.stopped) {
@@ -603,7 +639,7 @@ export class MemoryService {
       resolveDone = resolve;
     });
     this.jobAbort = controller;
-    this.jobGroupKey = memoryGroupKey(selected.group);
+    this.jobGroupKey = selectedKey;
     this.jobDone = done;
     this.jobDoneResolve = resolveDone ?? null;
     try {
@@ -622,12 +658,24 @@ export class MemoryService {
     }
   }
 
+  private resolveGroups(): readonly MemoryGroupRef[] {
+    return this.getGroups !== undefined ? this.getGroups() : this.groups;
+  }
+
+  private isGroupClearStale(key: string, clearEpoch: number): boolean {
+    return (
+      (this.clearingCountByGroup.get(key) ?? 0) > 0 ||
+      (this.clearEpochByGroup.get(key) ?? 0) !== clearEpoch
+    );
+  }
+
   private async selectGroup(now: number): Promise<{
     group: MemoryGroupRef;
     summaryCoveredUntilId: number;
     summaryText: string | undefined;
+    clearEpoch: number;
   } | null> {
-    const groups = this.groups;
+    const groups = this.resolveGroups();
     if (groups.length === 0) {
       return null;
     }
@@ -644,6 +692,16 @@ export class MemoryService {
       }
       const key = memoryGroupKey(group);
 
+      if ((this.clearingCountByGroup.get(key) ?? 0) > 0) {
+        this.emitLog(
+          'debug',
+          'skipped_clearing',
+          '记忆任务跳过：该群记忆正在清空或刚被清空',
+          group,
+        );
+        continue;
+      }
+
       const backoffUntil = this.backoffUntilByGroup.get(key);
       if (backoffUntil !== undefined && now < backoffUntil) {
         this.emitLog('debug', 'skipped_backoff', '记忆任务跳过：该群仍在失败退避中', group);
@@ -656,10 +714,31 @@ export class MemoryService {
         continue;
       }
 
+      const clearEpoch = this.clearEpochByGroup.get(key) ?? 0;
       const summary = await this.store.getGroupSummary!({
         platform: group.platform,
         groupId: group.groupId,
       });
+      if (this.isGroupClearStale(key, clearEpoch)) {
+        this.emitLog(
+          'debug',
+          'skipped_clearing',
+          '记忆任务跳过：该群记忆正在清空或刚被清空',
+          group,
+        );
+        continue;
+      }
+      if (
+        lastRunAt === undefined &&
+        summary !== null &&
+        summary.summary.trim().length > 0 &&
+        now >= summary.updatedAt &&
+        now - summary.updatedAt < minIntervalMs
+      ) {
+        this.emitLog('debug', 'skipped_interval', '记忆任务跳过：距上次任务不足最小间隔', group);
+        continue;
+      }
+
       const coveredUntilId = summary?.coveredUntilId ?? 0;
       const newMessageCount = await this.store.countMessagesAfter!(
         group.platform,
@@ -667,6 +746,15 @@ export class MemoryService {
         coveredUntilId,
         { excludeSelf: true },
       );
+      if (this.isGroupClearStale(key, clearEpoch)) {
+        this.emitLog(
+          'debug',
+          'skipped_clearing',
+          '记忆任务跳过：该群记忆正在清空或刚被清空',
+          group,
+        );
+        continue;
+      }
       if (newMessageCount < this.config.summary.minNewMessages) {
         this.emitLog(
           'debug',
@@ -677,7 +765,12 @@ export class MemoryService {
         continue;
       }
 
-      return { group, summaryCoveredUntilId: coveredUntilId, summaryText: summary?.summary };
+      return {
+        group,
+        summaryCoveredUntilId: coveredUntilId,
+        summaryText: summary?.summary,
+        clearEpoch,
+      };
     }
 
     return null;
@@ -725,6 +818,7 @@ export class MemoryService {
       messages,
       includeProfiles: this.config.profiles.enabled,
       optedOutUserIds,
+      knownBotIds: this.knownBotIds,
       maxInputTokens: this.config.maxJobInputTokens,
       maxSummaryChars: this.config.summary.maxChars,
       maxCharsPerMember: this.config.profiles.maxCharsPerMember,

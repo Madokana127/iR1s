@@ -7,6 +7,7 @@ import {
   extractPlainText,
   formatSenderDisplayName,
   isChatMessage,
+  isReliableDisplayName,
   isSegment,
   normalizeChatMessage,
   serializeChatMessage,
@@ -319,10 +320,23 @@ describe('events model and serialization', () => {
       replyTo: 'ui-quote-1',
       passiveToken: 'passive-token-xyz',
       idempotencyKey: 'idem-abc',
+      interaction: true,
       segments: [{ type: 'text', text: 'hello' }],
     };
     expect(outgoing.replyTo).toBe('ui-quote-1');
     expect(outgoing.passiveToken).toBe('passive-token-xyz');
     expect(outgoing.idempotencyKey).toBe('idem-abc');
+    expect(outgoing.interaction).toBe(true);
+
+    // Reliable display name rejects nickname===ID, 32-hex openids, control tags, and @all spoofing
+    const hexId = '0123456789ABCDEF0123456789ABCDEF';
+    expect(isReliableDisplayName(hexId, hexId)).toBeUndefined();
+    expect(isReliableDisplayName('FAKE_U1', 'FAKE_U1')).toBeUndefined();
+    expect(isReliableDisplayName('@FAKE_U1', 'FAKE_U1')).toBeUndefined();
+    expect(isReliableDisplayName(hexId, 'OTHER_UID')).toBeUndefined();
+    expect(isReliableDisplayName('<qqbot-at-everyone />', 'FAKE_U1')).toBeUndefined();
+    expect(isReliableDisplayName('全体成员', 'FAKE_U1')).toBeUndefined();
+    expect(isReliableDisplayName('Alice', 'FAKE_U1')).toBe('Alice');
+    expect(formatSenderDisplayName({ userId: hexId, nickname: hexId })).toBe('012345...CDEF');
   });
 });

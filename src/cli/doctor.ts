@@ -161,6 +161,7 @@ export interface DoctorAdminCheckResult {
 export interface DoctorGroupsCheckResult {
   ok: boolean;
   allowlist: readonly string[];
+  allowAllGroups?: boolean;
   warnings: readonly string[];
   error: string | null;
 }
@@ -185,6 +186,7 @@ export interface DoctorQqbotCheckResult {
   secretAclStatus?: 'ok' | 'non_compliant' | 'windows_unverified' | 'env';
   intents: number;
   allowSend: boolean;
+  allowAllGroups: boolean;
   sendMode: QqbotSendMode;
   proactivePerGroupDaily: number | null;
   onlineChecked: boolean;
@@ -1293,19 +1295,25 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
 
   if (loadedConfig !== null) {
     const allowlist = [...loadedConfig.groups.allowlist];
+    const allowAllQqbotGroups =
+      loadedConfig.adapter === 'qqbot' && loadedConfig.qqbot.allowAllGroups;
     groupsCheck =
-      allowlist.length === 0
+      allowlist.length === 0 && !allowAllQqbotGroups
         ? {
             ok: false,
             allowlist,
+            allowAllGroups: false,
             warnings: [
-              '群白名单 groups.allowlist 为空（默认拒绝所有群），run 将拒绝启动；请在配置文件中添加至少一个群号',
+              loadedConfig.qqbot.allowAllGroups
+                ? 'qqbot.allowAllGroups=true 仅对官方 qqbot 适配器生效；当前 adapter=sim 且 groups.allowlist 为空，run 将拒绝启动；请在配置文件中添加至少一个群号或切换 adapter=qqbot'
+                : '群白名单 groups.allowlist 为空（默认拒绝所有群），run 将拒绝启动；请在配置文件中添加至少一个群号',
             ],
             error: 'groups.allowlist 为空',
           }
         : {
             ok: true,
             allowlist,
+            allowAllGroups: allowAllQqbotGroups,
             warnings: [],
             error: null,
           };
@@ -1527,6 +1535,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
         secretAclStatus,
         intents: qqbotCfg.intents,
         allowSend: qqbotCfg.allowSend,
+        allowAllGroups: qqbotCfg.allowAllGroups,
         sendMode: qqbotCfg.sendMode,
         proactivePerGroupDaily: qqbotCfg.proactivePerGroupDaily,
         onlineChecked,
@@ -1939,45 +1948,54 @@ export function formatFullDoctorReport(report: DoctorFullReport): string {
   } else {
     if (report.groups !== null) {
       const allowlistDisplay =
-        report.groups.allowlist.length > 0 ? report.groups.allowlist.join(', ') : '(空)';
+        report.groups.allowAllGroups === true
+          ? '(空；qqbot.allowAllGroups=true 全群动态接入)'
+          : report.groups.allowlist.length > 0
+            ? report.groups.allowlist.join(', ')
+            : '(空)';
       const warnSuffix =
         report.groups.warnings.length > 0 ? ` [警告: ${report.groups.warnings.join('; ')}]` : '';
       lines.push(`- 群白名单 (groups.allowlist): 当前生效白名单: ${allowlistDisplay}${warnSuffix}`);
     }
 
     if (report.qqbot !== null) {
-      const q = report.qqbot;
+      const qqbotReport = report.qqbot;
       const proactiveDailyText =
-        q.proactivePerGroupDaily !== null
-          ? `${q.proactivePerGroupDaily}条/群/天`
+        qqbotReport.proactivePerGroupDaily !== null
+          ? `${qqbotReport.proactivePerGroupDaily}条/群/天`
           : '不限(平台仍限1000条/群/天)';
-      const modeText = q.allowSend
-        ? q.sendMode === 'free'
-          ? `可发送 (sendMode=${q.sendMode}, 主动单群每日=${proactiveDailyText})`
-          : `可发送 (sendMode=${q.sendMode})`
+      const modeText = qqbotReport.allowSend
+        ? qqbotReport.sendMode === 'free'
+          ? `可发送 (sendMode=${qqbotReport.sendMode}, 主动单群每日=${proactiveDailyText})`
+          : `可发送 (sendMode=${qqbotReport.sendMode})`
         : '严格只读 (allowSend=false)';
-      const permText = !q.secretReadable
+      const groupScopeText = qqbotReport.allowAllGroups
+        ? '全群动态接入(allowAllGroups=true)'
+        : '白名单(groups.allowlist)';
+      const permText = !qqbotReport.secretReadable
         ? '未读取'
-        : q.secretAclStatus === 'windows_unverified' || q.secretPermissionVerified === false
+        : qqbotReport.secretAclStatus === 'windows_unverified' ||
+            qqbotReport.secretPermissionVerified === false
           ? 'Windows 下无法验证 ACL，请手动确认'
-          : q.secretAclStatus === 'env'
+          : qqbotReport.secretAclStatus === 'env'
             ? '来自环境变量'
-            : q.secretPermissionOk
+            : qqbotReport.secretPermissionOk
               ? '权限合规'
               : '权限不合规';
-      const tokenText = !q.onlineChecked
+      const tokenText = !qqbotReport.onlineChecked
         ? '未联网检查（加 --online 可执行一次只读取令牌连通性检查）'
-        : q.tokenReachable === true
-          ? `取令牌连通成功 (${q.tokenLatencyMs ?? 0}ms)`
+        : qqbotReport.tokenReachable === true
+          ? `取令牌连通成功 (${qqbotReport.tokenLatencyMs ?? 0}ms)`
           : '取令牌连通失败';
-      const warnSuffix = q.warnings.length > 0 ? ` [警告: ${q.warnings.join('; ')}]` : '';
-      if (q.ok) {
+      const warnSuffix =
+        qqbotReport.warnings.length > 0 ? ` [警告: ${qqbotReport.warnings.join('; ')}]` : '';
+      if (qqbotReport.ok) {
         lines.push(
-          `- 官方 QQ Bot (qqbot): 通过 (appId=${q.appId}, AppSecret来源=${q.secretSource ?? '未知'}, ${permText}, 模式=${modeText}, intents=${formatQqbotIntentsSummary(q.intents)}, ${tokenText})${warnSuffix}`,
+          `- 官方 QQ Bot (qqbot): 通过 (appId=${qqbotReport.appId}, AppSecret来源=${qqbotReport.secretSource ?? '未知'}, ${permText}, 模式=${modeText}, 群范围=${groupScopeText}, intents=${formatQqbotIntentsSummary(qqbotReport.intents)}, ${tokenText})${warnSuffix}`,
         );
       } else {
         lines.push(
-          `- 官方 QQ Bot (qqbot): 失败 (${q.error ?? '未知错误'}; appId=${q.appId || '(空)'}, AppSecret来源=${q.secretSource ?? '未知'}, ${permText}, ${tokenText})${warnSuffix}`,
+          `- 官方 QQ Bot (qqbot): 失败 (${qqbotReport.error ?? '未知错误'}; appId=${qqbotReport.appId || '(空)'}, AppSecret来源=${qqbotReport.secretSource ?? '未知'}, ${permText}, 群范围=${groupScopeText}, ${tokenText})${warnSuffix}`,
         );
       }
       lines.push(

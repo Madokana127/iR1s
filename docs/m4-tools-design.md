@@ -61,7 +61,7 @@
 
 - `tools` 模式：如上，原生函数调用。
 - `json` 模式：第一阶段不开放信息类工具（该模式本来就是给不支持函数调用的端点准备的）。注册表不向 `json` 模式提供工具，`doctor` 与启动日志提示一次。
-- 重试回退到 `json`（`retryJsonFallbackOnParseError`）时，回退请求同样不带信息类工具。
+- 重试回退到 `json`（`retryJsonFallbackOnParseError`）或非点名普通文本同协议纠正（`retryProactivePlainText`）时，纠正请求同样不带信息类工具且禁止重放信息工具调用。
 
 ## 6. ToolRegistry 与 ToolProvider
 

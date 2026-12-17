@@ -83,10 +83,10 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 0,
-        currentVersion: 15,
-        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        currentVersion: 17,
+        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
       });
-      expect(readUserVersion(db)).toBe(15);
+      expect(readUserVersion(db)).toBe(17);
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table') ORDER BY name")
@@ -102,6 +102,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       expect(tables).toContain('budget_usage');
       expect(tables).toContain('budget_reservations');
       expect(tables).toContain('group_states');
+      expect(tables).toContain('group_session_generations');
+      expect(tables).toContain('group_session_resets');
       expect(tables).toContain('daily_send_counts');
       expect(tables).toContain('extension_approvals');
     } finally {
@@ -124,8 +126,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 15,
-        currentVersion: 15,
+        previousVersion: 17,
+        currentVersion: 17,
         appliedVersions: [],
       });
 
@@ -158,12 +160,11 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       `,
       ).run();
 
-      // Now upgrade from v1 -> latest; versions 2..15 should run and rebuild FTS5 for existing rows
       const upgradeResult = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgradeResult).toEqual({
         previousVersion: 1,
-        currentVersion: 15,
-        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        currentVersion: 17,
+        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
       });
 
       const ftsHit = db
@@ -210,8 +211,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const upgraded = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgraded).toEqual({
         previousVersion: 2,
-        currentVersion: 15,
-        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        currentVersion: 17,
+        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
       });
       const row = db
         .prepare(
@@ -240,8 +241,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const upgraded = runMigrations(v3Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 3,
-          currentVersion: 15,
-          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+          currentVersion: 17,
+          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         });
 
         const tables = v3Db
@@ -382,13 +383,13 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const olderResult = runMigrations(older, DEFAULT_MIGRATIONS.slice(0, 1));
         expect(newerResult).toEqual({
           previousVersion: 0,
-          currentVersion: 15,
-          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+          currentVersion: 17,
+          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         });
         expect(olderResult.appliedVersions).toEqual([]);
-        expect(olderResult.currentVersion).toBe(15);
-        expect(readUserVersion(newer)).toBe(15);
-        expect(readUserVersion(older)).toBe(15);
+        expect(olderResult.currentVersion).toBe(17);
+        expect(readUserVersion(newer)).toBe(17);
+        expect(readUserVersion(older)).toBe(17);
       } finally {
         older.close();
         newer.close();
@@ -1516,10 +1517,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res8 = runMigrations(dupDb, DEFAULT_MIGRATIONS);
         expect(res8).toEqual({
           previousVersion: 7,
-          currentVersion: 15,
-          appliedVersions: [8, 9, 10, 11, 12, 13, 14, 15],
+          currentVersion: 17,
+          appliedVersions: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
         });
-        expect(readUserVersion(dupDb)).toBe(15);
+        expect(readUserVersion(dupDb)).toBe(17);
         const preserved = dupDb
           .prepare('SELECT sender_is_bot FROM messages WHERE message_id = ?')
           .get('m-dup-1') as { sender_is_bot: number } | undefined;
@@ -1540,8 +1541,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res9 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res9).toEqual({
         previousVersion: 8,
-        currentVersion: 15,
-        appliedVersions: [9, 10, 11, 12, 13, 14, 15],
+        currentVersion: 17,
+        appliedVersions: [9, 10, 11, 12, 13, 14, 15, 16, 17],
       });
       // Idempotent re-run
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
@@ -1627,8 +1628,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res10 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res10).toEqual({
         previousVersion: 9,
-        currentVersion: 15,
-        appliedVersions: [10, 11, 12, 13, 14, 15],
+        currentVersion: 17,
+        appliedVersions: [10, 11, 12, 13, 14, 15, 16, 17],
       });
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
     } finally {
@@ -1863,10 +1864,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res13 = runMigrations(v12Db, DEFAULT_MIGRATIONS);
         expect(res13).toEqual({
           previousVersion: 12,
-          currentVersion: 15,
-          appliedVersions: [13, 14, 15],
+          currentVersion: 17,
+          appliedVersions: [13, 14, 15, 16, 17],
         });
-        expect(readUserVersion(v12Db)).toBe(15);
+        expect(readUserVersion(v12Db)).toBe(17);
         expect(runMigrations(v12Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
       } finally {
         v12Db.close();
@@ -1984,6 +1985,960 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       await expect(store.revokeExtensionApprovals('github-ro')).rejects.toThrow(
         'SqliteStore is already closed',
       );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('m8-2: upgrades v15 database to v16 with nullable persona_version, preserves legacy nulls, handles duplicates/reopen, blocks non-self injection, and isolates groups', async () => {
+    const temp = createTempDbPath();
+    const versionA = `sha256:${'a'.repeat(64)}`;
+    const versionB = `sha256:${'b'.repeat(64)}`;
+    const versionSpoof = `sha256:${'f'.repeat(64)}`;
+    try {
+      mkdirSync(path.dirname(temp.dbPath), { recursive: true });
+      const v15Db = new DatabaseSync(temp.dbPath);
+      try {
+        const res15 = runMigrations(v15Db, DEFAULT_MIGRATIONS.slice(0, 15));
+        expect(res15.currentVersion).toBe(15);
+        v15Db
+          .prepare(
+            `INSERT INTO messages (
+              platform, group_id, message_id, sender_id, sender_name, timestamp,
+              segments_json, text_plain, is_self
+            ) VALUES
+              ('qqbot', 'g-a', 'm-legacy-human', 'u1', '甲', 1765000010000, '[{"type":"text","text":"遗留人类消息"}]', '遗留人类消息', 0),
+              ('qqbot', 'g-a', 'm-legacy-self', 'bot-1', '旧人设', 1765000011000, '[{"type":"text","text":"遗留机器人自发言"}]', '遗留机器人自发言', 1)`,
+          )
+          .run();
+        v15Db.exec(`
+          INSERT INTO group_summaries (platform, group_id, summary, covered_until_id, updated_at)
+          VALUES ('qqbot', 'g-a', '旧摘要保留', 2, 1765000012000);
+        `);
+
+        const upgraded = runMigrations(v15Db, DEFAULT_MIGRATIONS);
+        expect(upgraded).toEqual({
+          previousVersion: 15,
+          currentVersion: 17,
+          appliedVersions: [16, 17],
+        });
+        expect(readUserVersion(v15Db)).toBe(17);
+        expect(runMigrations(v15Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
+
+        const columns = v15Db
+          .prepare('PRAGMA table_info(messages)')
+          .all()
+          .map((row) => ({ name: row['name'], notnull: row['notnull'] }));
+        expect(columns).toContainEqual({ name: 'persona_version', notnull: 0 });
+
+        const legacyRows = v15Db
+          .prepare(
+            'SELECT message_id, is_self, persona_version FROM messages ORDER BY timestamp ASC',
+          )
+          .all();
+        expect(legacyRows).toEqual([
+          { message_id: 'm-legacy-human', is_self: 0, persona_version: null },
+          { message_id: 'm-legacy-self', is_self: 1, persona_version: null },
+        ]);
+      } finally {
+        v15Db.close();
+      }
+
+      const idempotentDb = new DatabaseSync(':memory:');
+      try {
+        runMigrations(idempotentDb, DEFAULT_MIGRATIONS.slice(0, 15));
+        idempotentDb.exec('ALTER TABLE messages ADD COLUMN persona_version TEXT');
+        const idemRes = runMigrations(idempotentDb, DEFAULT_MIGRATIONS);
+        expect(idemRes).toEqual({
+          previousVersion: 15,
+          currentVersion: 17,
+          appliedVersions: [16, 17],
+        });
+      } finally {
+        idempotentDb.close();
+      }
+
+      const store1 = await SqliteStore.open({ path: temp.dbPath });
+      const readRawRow = (groupId: string, messageId: string) => {
+        const rawDb = new DatabaseSync(temp.dbPath, { readOnly: true });
+        try {
+          return rawDb
+            .prepare(
+              'SELECT is_self, persona_version, text_plain, revision FROM messages WHERE platform = ? AND group_id = ? AND message_id = ?',
+            )
+            .get('qqbot', groupId, messageId);
+        } finally {
+          rawDb.close();
+        }
+      };
+      try {
+        const legacySelf = await store1.getMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-legacy-self',
+        });
+        expect(legacySelf?.isSelf).toBe(true);
+        expect(legacySelf?.personaVersion).toBeUndefined();
+
+        const legacyHuman = await store1.getMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-legacy-human',
+        });
+        expect(legacyHuman?.isSelf).toBe(false);
+        expect(legacyHuman?.personaVersion).toBeUndefined();
+        expect((await store1.getGroupSummary({ platform: 'qqbot', groupId: 'g-a' }))?.summary).toBe(
+          '旧摘要保留',
+        );
+
+        const humanInjected = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-human-spoof',
+          sender: { userId: 'u2', nickname: '乙' },
+          timestamp: 1765000013000,
+          segments: [{ type: 'text', text: '普通人类消息带伪造版本' }],
+          isSelf: false,
+          personaVersion: versionSpoof,
+        });
+        expect(humanInjected).toEqual({ inserted: true, status: 'inserted' });
+        expect(readRawRow('g-a', 'm-human-spoof')).toEqual({
+          is_self: 0,
+          persona_version: null,
+          text_plain: '普通人类消息带伪造版本',
+          revision: 1,
+        });
+
+        const humanDupSpoof = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-human-spoof',
+          sender: { userId: 'u2', nickname: '乙' },
+          timestamp: 1765000013000,
+          segments: [{ type: 'text', text: '普通人类消息带伪造版本' }],
+          isSelf: true,
+          personaVersion: versionSpoof,
+        });
+        expect(humanDupSpoof).toEqual({ inserted: false, status: 'duplicate' });
+        expect(readRawRow('g-a', 'm-human-spoof')).toEqual({
+          is_self: 0,
+          persona_version: null,
+          text_plain: '普通人类消息带伪造版本',
+          revision: 1,
+        });
+
+        const humanRevSpoof = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-human-spoof',
+          sender: { userId: 'u2', nickname: '乙' },
+          timestamp: 1765000013000,
+          segments: [{ type: 'text', text: '普通人类消息改版' }],
+          isSelf: true,
+          revision: 2,
+          personaVersion: versionSpoof,
+        });
+        expect(humanRevSpoof).toEqual({
+          inserted: false,
+          status: 'duplicate',
+          updated: true,
+          revision: 2,
+        });
+        expect(
+          (
+            await store1.getMessage({
+              platform: 'qqbot',
+              groupId: 'g-a',
+              messageId: 'm-human-spoof',
+            })
+          )?.personaVersion,
+        ).toBeUndefined();
+        expect(readRawRow('g-a', 'm-human-spoof')).toEqual({
+          is_self: 0,
+          persona_version: null,
+          text_plain: '普通人类消息改版',
+          revision: 2,
+        });
+
+        const selfV1 = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-shared-id',
+          sender: { userId: 'bot-1', nickname: '阿橘' },
+          timestamp: 1765000014000,
+          segments: [{ type: 'text', text: 'A群v1自发言检索词' }],
+          isSelf: true,
+          personaVersion: versionA,
+        });
+        expect(selfV1).toEqual({ inserted: true, status: 'inserted' });
+
+        const selfV1DupOther = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-shared-id',
+          sender: { userId: 'bot-1', nickname: '小满' },
+          timestamp: 1765000014000,
+          segments: [{ type: 'text', text: 'A群v1自发言检索词' }],
+          isSelf: true,
+          personaVersion: versionB,
+        });
+        expect(selfV1DupOther).toEqual({ inserted: false, status: 'duplicate' });
+        expect(
+          (
+            await store1.getMessage({
+              platform: 'qqbot',
+              groupId: 'g-a',
+              messageId: 'm-self-shared-id',
+            })
+          )?.personaVersion,
+        ).toBe(versionA);
+
+        const selfRev2Other = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-shared-id',
+          sender: { userId: 'bot-1', nickname: '小满' },
+          timestamp: 1765000014000,
+          segments: [{ type: 'text', text: 'A群v1自发言检索词更新版' }],
+          isSelf: true,
+          revision: 2,
+          personaVersion: versionB,
+        });
+        expect(selfRev2Other).toEqual({
+          inserted: false,
+          status: 'duplicate',
+          updated: true,
+          revision: 2,
+        });
+        const selfAfterRev2 = await store1.getMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-shared-id',
+        });
+        expect(selfAfterRev2?.personaVersion).toBe(versionA);
+        expect(selfAfterRev2?.revision).toBe(2);
+        expect(selfAfterRev2?.segments).toEqual([
+          { type: 'text', text: 'A群v1自发言检索词更新版' },
+        ]);
+        expect(readRawRow('g-a', 'm-self-shared-id')).toEqual({
+          is_self: 1,
+          persona_version: versionA,
+          text_plain: 'A群v1自发言检索词更新版',
+          revision: 2,
+        });
+
+        await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-echo-first',
+          sender: { userId: 'bot-1', nickname: '阿橘' },
+          timestamp: 1765000015000,
+          segments: [{ type: 'text', text: '先回显后确认' }],
+          isSelf: true,
+        });
+        const mergedDup = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-echo-first',
+          sender: { userId: 'bot-1', nickname: '阿橘' },
+          timestamp: 1765000015000,
+          segments: [{ type: 'text', text: '先回显后确认' }],
+          isSelf: true,
+          personaVersion: versionA,
+        });
+        expect(mergedDup).toEqual({ inserted: false, status: 'duplicate' });
+        expect(
+          (
+            await store1.getMessage({
+              platform: 'qqbot',
+              groupId: 'g-a',
+              messageId: 'm-self-echo-first',
+            })
+          )?.personaVersion,
+        ).toBe(versionA);
+
+        await store1.updateMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-placeholder',
+          segments: [{ type: 'text', text: '乱序占位更新' }],
+          revision: 2,
+          timestamp: 1765000015500,
+        });
+        const mergedPlaceholder = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-placeholder',
+          sender: { userId: 'bot-1', nickname: '小满' },
+          timestamp: 1765000015500,
+          segments: [{ type: 'text', text: '乱序占位初始' }],
+          isSelf: true,
+          personaVersion: versionB,
+        });
+        expect(mergedPlaceholder).toEqual({ inserted: true, status: 'inserted' });
+        expect(
+          (
+            await store1.getMessage({
+              platform: 'qqbot',
+              groupId: 'g-a',
+              messageId: 'm-self-placeholder',
+            })
+          )?.personaVersion,
+        ).toBe(versionB);
+
+        await store1.updateMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-placeholder-rev1',
+          segments: [{ type: 'text', text: '乱序占位同版更新' }],
+          revision: 1,
+          timestamp: 1765000015600,
+        });
+        const mergedPlaceholderRev1 = await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-placeholder-rev1',
+          sender: { userId: 'bot-1', nickname: '阿橘' },
+          timestamp: 1765000015600,
+          segments: [{ type: 'text', text: '乱序占位同版初始' }],
+          isSelf: true,
+          revision: 1,
+          personaVersion: versionA,
+        });
+        expect(mergedPlaceholderRev1).toEqual({ inserted: true, status: 'inserted' });
+        const readPlaceholderRev1 = await store1.getMessage({
+          platform: 'qqbot',
+          groupId: 'g-a',
+          messageId: 'm-self-placeholder-rev1',
+        });
+        expect(readPlaceholderRev1?.isSelf).toBe(true);
+        expect(readPlaceholderRev1?.personaVersion).toBe(versionA);
+        expect(readPlaceholderRev1?.segments).toEqual([{ type: 'text', text: '乱序占位同版更新' }]);
+
+        await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-b',
+          messageId: 'm-self-shared-id',
+          sender: { userId: 'bot-1', nickname: '小满' },
+          timestamp: 1765000016000,
+          segments: [{ type: 'text', text: 'B群v2自发言检索词' }],
+          isSelf: true,
+          personaVersion: versionB,
+        });
+
+        await store1.insertMessage({
+          platform: 'qqbot',
+          groupId: 'g-b',
+          messageId: 'm-self-blank-version',
+          sender: { userId: 'bot-1', nickname: '小满' },
+          timestamp: 1765000016500,
+          segments: [{ type: 'text', text: '空白版本不落库' }],
+          isSelf: true,
+          personaVersion: '   ',
+        });
+      } finally {
+        await store1.close();
+      }
+
+      const rawCheckDb = new DatabaseSync(temp.dbPath, { readOnly: true });
+      try {
+        const humanRow = rawCheckDb
+          .prepare('SELECT is_self, persona_version FROM messages WHERE message_id = ?')
+          .get('m-human-spoof');
+        expect(humanRow).toEqual({ is_self: 0, persona_version: null });
+        const blankRow = rawCheckDb
+          .prepare('SELECT is_self, persona_version FROM messages WHERE message_id = ?')
+          .get('m-self-blank-version');
+        expect(blankRow).toEqual({ is_self: 1, persona_version: null });
+      } finally {
+        rawCheckDb.close();
+      }
+
+      const store2 = await SqliteStore.open({ path: temp.dbPath });
+      try {
+        const recentA = await store2.recentMessages('g-a', 20, 'qqbot');
+        expect(
+          recentA.map((m) => ({
+            id: m.messageId,
+            isSelf: m.isSelf,
+            personaVersion: m.personaVersion,
+          })),
+        ).toEqual([
+          { id: 'm-legacy-human', isSelf: false, personaVersion: undefined },
+          { id: 'm-legacy-self', isSelf: true, personaVersion: undefined },
+          { id: 'm-human-spoof', isSelf: false, personaVersion: undefined },
+          { id: 'm-self-shared-id', isSelf: true, personaVersion: versionA },
+          { id: 'm-self-echo-first', isSelf: true, personaVersion: versionA },
+          { id: 'm-self-placeholder', isSelf: true, personaVersion: versionB },
+          { id: 'm-self-placeholder-rev1', isSelf: true, personaVersion: versionA },
+        ]);
+
+        const recentB = await store2.recentMessages('g-b', 20, 'qqbot');
+        expect(
+          recentB.map((m) => ({
+            id: m.messageId,
+            isSelf: m.isSelf,
+            personaVersion: m.personaVersion,
+          })),
+        ).toEqual([
+          { id: 'm-self-shared-id', isSelf: true, personaVersion: versionB },
+          { id: 'm-self-blank-version', isSelf: true, personaVersion: undefined },
+        ]);
+
+        const searchA = await store2.searchText('A群v1自发言检索词更新版', {
+          platform: 'qqbot',
+          groupId: 'g-a',
+        });
+        expect(searchA).toHaveLength(1);
+        expect(searchA[0]?.personaVersion).toBe(versionA);
+        expect(searchA[0]?.segments).toEqual([{ type: 'text', text: 'A群v1自发言检索词更新版' }]);
+
+        const searchB = await store2.searchText('B群v2自发言检索词', {
+          platform: 'qqbot',
+          groupId: 'g-b',
+        });
+        expect(searchB).toHaveLength(1);
+        expect(searchB[0]?.personaVersion).toBe(versionB);
+
+        const afterA = await store2.listMessagesAfter('qqbot', 'g-a', 0, 20);
+        expect(afterA.find((m) => m.messageId === 'm-legacy-self')?.personaVersion).toBeUndefined();
+        expect(afterA.find((m) => m.messageId === 'm-self-shared-id')?.personaVersion).toBe(
+          versionA,
+        );
+        expect(afterA.find((m) => m.messageId === 'm-human-spoof')?.personaVersion).toBeUndefined();
+      } finally {
+        await store2.close();
+      }
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('m8-3: upgrades v16 to v17 with per-group session generations, preserves legacy 0 and group_states/memory, isolates same-timestamp and late self messages, handles out-of-order placeholders/duplicates, and persists across reopen', async () => {
+    const temp = createTempDbPath();
+    const sharedTimestamp = 1_765_000_050_000;
+    const versionAlpha = `sha256:${'a'.repeat(64)}`;
+    try {
+      mkdirSync(path.dirname(temp.dbPath), { recursive: true });
+      const v16Db = new DatabaseSync(temp.dbPath);
+      try {
+        const v16Res = runMigrations(v16Db, DEFAULT_MIGRATIONS.slice(0, 16));
+        expect(v16Res.currentVersion).toBe(16);
+        v16Db
+          .prepare(
+            `INSERT INTO messages (
+              platform, group_id, message_id, sender_id, sender_name, timestamp,
+              segments_json, text_plain, is_self, persona_version
+            ) VALUES
+              ('qqbot', 'group-a', 'legacy-a-human', 'user-1', '甲', ?, '[{"type":"text","text":"旧库遗留人类消息"}]', '旧库遗留人类消息', 0, NULL),
+              ('qqbot', 'group-a', 'legacy-a-self', 'bot-1', '小橘', ?, '[{"type":"text","text":"旧库遗留自发言"}]', '旧库遗留自发言', 1, ?),
+              ('qqbot', 'group-b', 'legacy-b-human', 'user-2', '乙', ?, '[{"type":"text","text":"B群遗留消息"}]', 'B群遗留消息', 0, NULL)`,
+          )
+          .run(
+            sharedTimestamp - 2_000,
+            sharedTimestamp - 1_000,
+            versionAlpha,
+            sharedTimestamp - 1_500,
+          );
+        v16Db.exec(`
+          INSERT INTO group_states (platform, group_id, admin_muted, sendability_status, last_sendability_timestamp, activity_override, updated_at)
+          VALUES ('qqbot', 'group-a', 1, 'muted', 1765000040000, 'quiet', 1765000040000);
+          INSERT INTO group_summaries (platform, group_id, summary, covered_until_id, updated_at)
+          VALUES ('qqbot', 'group-a', '长期摘要保留', 2, 1765000041000);
+          INSERT INTO member_notes (platform, group_id, user_id, note, updated_at)
+          VALUES ('qqbot', 'group-a', 'user-1', '成员备注保留', 1765000041000);
+          INSERT INTO memory_optout (platform, group_id, user_id, created_at)
+          VALUES ('qqbot', 'group-a', 'user-optout', 1765000041000);
+          INSERT INTO daily_send_counts (day_key, sent_count, updated_at)
+          VALUES ('2026-12-16', 12, 1765000041000);
+        `);
+
+        const upgraded = runMigrations(v16Db, DEFAULT_MIGRATIONS);
+        expect(upgraded).toEqual({
+          previousVersion: 16,
+          currentVersion: 17,
+          appliedVersions: [17],
+        });
+        expect(readUserVersion(v16Db)).toBe(17);
+        expect(runMigrations(v16Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
+
+        const legacyRows = v16Db
+          .prepare('SELECT message_id, session_generation FROM messages ORDER BY timestamp ASC')
+          .all();
+        expect(legacyRows).toEqual([
+          { message_id: 'legacy-a-human', session_generation: 0 },
+          { message_id: 'legacy-b-human', session_generation: 0 },
+          { message_id: 'legacy-a-self', session_generation: 0 },
+        ]);
+      } finally {
+        v16Db.close();
+      }
+
+      const partialDb = new DatabaseSync(':memory:');
+      try {
+        runMigrations(partialDb, DEFAULT_MIGRATIONS.slice(0, 16));
+        partialDb.exec(
+          'ALTER TABLE messages ADD COLUMN session_generation INTEGER NOT NULL DEFAULT 0',
+        );
+        const partialRes = runMigrations(partialDb, DEFAULT_MIGRATIONS);
+        expect(partialRes).toEqual({
+          previousVersion: 16,
+          currentVersion: 17,
+          appliedVersions: [17],
+        });
+      } finally {
+        partialDb.close();
+      }
+
+      const storeFirst = await SqliteStore.open({ path: temp.dbPath });
+      try {
+        expect(
+          await storeFirst.getGroupSessionGeneration({ platform: 'qqbot', groupId: 'group-a' }),
+        ).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          generation: 0,
+          lastResetMessageId: null,
+          updatedAt: null,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'same-ts-gen0',
+          sender: { userId: 'user-1', nickname: '甲' },
+          timestamp: sharedTimestamp,
+          segments: [{ type: 'text', text: '同时戳旧代消息' }],
+          isSelf: false,
+          sessionGeneration: 99,
+        });
+        await storeFirst.insertMessage({
+          platform: 'sim',
+          groupId: 'group-a',
+          messageId: 'sim-group-a-msg',
+          sender: { userId: 'user-1', nickname: '甲' },
+          timestamp: sharedTimestamp,
+          segments: [{ type: 'text', text: '跨平台同名群消息' }],
+          isSelf: false,
+        });
+
+        await storeFirst.updateMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-update-before-reset',
+          segments: [{ type: 'text', text: '旧代乱序更新占位' }],
+          revision: 2,
+          timestamp: sharedTimestamp,
+        });
+        await storeFirst.recallMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-recall-before-reset',
+          recalledAt: sharedTimestamp,
+        });
+
+        const resetFirst = await storeFirst.resetGroupSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          resetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 10,
+        });
+        expect(resetFirst).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          previousGeneration: 0,
+          generation: 1,
+          advanced: true,
+          lastResetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 10,
+        });
+
+        const resetDuplicate = await storeFirst.resetGroupSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          resetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 20,
+        });
+        expect(resetDuplicate).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          previousGeneration: 1,
+          generation: 1,
+          advanced: false,
+          lastResetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 10,
+        });
+
+        expect(
+          (await storeFirst.getGroupSessionGeneration({ platform: 'qqbot', groupId: 'group-b' }))
+            .generation,
+        ).toBe(0);
+        expect(
+          (await storeFirst.getGroupSessionGeneration({ platform: 'sim', groupId: 'group-a' }))
+            .generation,
+        ).toBe(0);
+
+        await storeFirst.upsertGroupState({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          adminMuted: false,
+          sendabilityStatus: 'sendable',
+          lastSendabilityTimestamp: sharedTimestamp + 30,
+          activityOverride: 'lively',
+          updatedAt: sharedTimestamp + 30,
+        });
+        expect(
+          await storeFirst.getGroupSessionGeneration({ platform: 'qqbot', groupId: 'group-a' }),
+        ).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          generation: 1,
+          lastResetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 10,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'same-ts-gen1',
+          sender: { userId: 'user-1', nickname: '甲' },
+          timestamp: sharedTimestamp,
+          segments: [{ type: 'text', text: '同时戳新代消息' }],
+          isSelf: false,
+          sessionGeneration: 0,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'late-self-gen0',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 50,
+          segments: [{ type: 'text', text: '旧回合迟到确认自发言' }],
+          isSelf: true,
+          personaVersion: versionAlpha,
+          sessionGeneration: 0,
+        });
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'late-self-gen0',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 50,
+          segments: [{ type: 'text', text: '旧回合迟到确认自发言改版' }],
+          isSelf: true,
+          revision: 2,
+          sessionGeneration: 1,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'echo-first-late-self',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 60,
+          segments: [{ type: 'text', text: '先回显后迟到确认' }],
+          isSelf: true,
+        });
+        expect(
+          (
+            await storeFirst.getMessageInSession({
+              platform: 'qqbot',
+              groupId: 'group-a',
+              messageId: 'echo-first-late-self',
+            })
+          )?.messageId,
+        ).toBe('echo-first-late-self');
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'echo-first-late-self',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 60,
+          segments: [{ type: 'text', text: '先回显后迟到确认' }],
+          isSelf: true,
+          personaVersion: versionAlpha,
+          sessionGeneration: 0,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-update-before-reset',
+          sender: { userId: 'user-1', nickname: '甲' },
+          timestamp: sharedTimestamp,
+          segments: [{ type: 'text', text: '旧代乱序补齐初始' }],
+          isSelf: false,
+          revision: 1,
+        });
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-recall-before-reset',
+          sender: { userId: 'user-1', nickname: '甲' },
+          timestamp: sharedTimestamp,
+          segments: [{ type: 'text', text: '旧代撤回后补齐' }],
+          isSelf: false,
+        });
+
+        await storeFirst.updateMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-self-placeholder-after-reset',
+          segments: [{ type: 'text', text: '新代占位旧代自发确认' }],
+          revision: 2,
+          timestamp: sharedTimestamp + 70,
+        });
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'ooo-self-placeholder-after-reset',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 70,
+          segments: [{ type: 'text', text: '新代占位旧代自发初始' }],
+          isSelf: true,
+          personaVersion: versionAlpha,
+          sessionGeneration: 0,
+        });
+
+        await storeFirst.insertMessage({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          messageId: 'gen1-self-current',
+          sender: { userId: 'bot-1', nickname: '小橘' },
+          timestamp: sharedTimestamp + 80,
+          segments: [{ type: 'text', text: '本代正常自发言' }],
+          isSelf: true,
+          personaVersion: versionAlpha,
+        });
+
+        const gen1Recent = await storeFirst.recentMessagesInSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          limit: 20,
+        });
+        expect(gen1Recent.map((item) => item.messageId)).toEqual([
+          'same-ts-gen1',
+          'gen1-self-current',
+        ]);
+        expect(gen1Recent.every((item) => item.sessionGeneration === 1)).toBe(true);
+
+        expect(
+          await storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'same-ts-gen0',
+          }),
+        ).toBeNull();
+        expect(
+          await storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'late-self-gen0',
+          }),
+        ).toBeNull();
+        expect(
+          await storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'echo-first-late-self',
+          }),
+        ).toBeNull();
+        expect(
+          await storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'ooo-update-before-reset',
+          }),
+        ).toBeNull();
+        expect(
+          await storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'ooo-self-placeholder-after-reset',
+          }),
+        ).toBeNull();
+        expect(
+          (
+            await storeFirst.getMessageInSession({
+              platform: 'qqbot',
+              groupId: 'group-a',
+              messageId: 'same-ts-gen1',
+            })
+          )?.sessionGeneration,
+        ).toBe(1);
+
+        const gen0Recent = await storeFirst.recentMessagesInSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          limit: 20,
+          sessionGeneration: 0,
+        });
+        expect(gen0Recent.map((item) => item.messageId)).toEqual([
+          'legacy-a-human',
+          'legacy-a-self',
+          'same-ts-gen0',
+          'ooo-update-before-reset',
+          'ooo-recall-before-reset',
+          'late-self-gen0',
+          'echo-first-late-self',
+          'ooo-self-placeholder-after-reset',
+        ]);
+        expect(
+          (
+            await storeFirst.getMessageInSession({
+              platform: 'qqbot',
+              groupId: 'group-a',
+              messageId: 'echo-first-late-self',
+              sessionGeneration: 0,
+            })
+          )?.personaVersion,
+        ).toBe(versionAlpha);
+
+        const resetSecond = await storeFirst.resetGroupSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          resetMessageId: 'cmd-new-2',
+          updatedAt: sharedTimestamp + 200,
+        });
+        expect(resetSecond).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          previousGeneration: 1,
+          generation: 2,
+          advanced: true,
+          lastResetMessageId: 'cmd-new-2',
+          updatedAt: sharedTimestamp + 200,
+        });
+
+        const replayOldReset = await storeFirst.resetGroupSession({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          resetMessageId: 'cmd-new-1',
+          updatedAt: sharedTimestamp + 250,
+        });
+        expect(replayOldReset).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          previousGeneration: 2,
+          generation: 2,
+          advanced: false,
+          lastResetMessageId: 'cmd-new-2',
+          updatedAt: sharedTimestamp + 200,
+        });
+
+        await expect(
+          storeFirst.resetGroupSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            resetMessageId: '   ',
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          storeFirst.recentMessagesInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            limit: -1,
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          storeFirst.getMessageInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'same-ts-gen1',
+            sessionGeneration: -1,
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          storeFirst.insertMessage({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            messageId: 'bad-self-gen',
+            sender: { userId: 'bot-1', nickname: '小橘' },
+            timestamp: sharedTimestamp + 300,
+            segments: [{ type: 'text', text: '非法代次' }],
+            isSelf: true,
+            sessionGeneration: -1,
+          }),
+        ).rejects.toThrow(RangeError);
+      } finally {
+        await storeFirst.close();
+      }
+
+      const storeReopened = await SqliteStore.open({ path: temp.dbPath });
+      try {
+        expect(
+          await storeReopened.getGroupSessionGeneration({ platform: 'qqbot', groupId: 'group-a' }),
+        ).toEqual({
+          platform: 'qqbot',
+          groupId: 'group-a',
+          generation: 2,
+          lastResetMessageId: 'cmd-new-2',
+          updatedAt: sharedTimestamp + 200,
+        });
+        expect(
+          await storeReopened.recentMessagesInSession({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            limit: 20,
+          }),
+        ).toEqual([]);
+
+        const groupBRecent = await storeReopened.recentMessagesInSession({
+          platform: 'qqbot',
+          groupId: 'group-b',
+          limit: 20,
+        });
+        expect(groupBRecent.map((item) => item.messageId)).toEqual(['legacy-b-human']);
+
+        const simGroupARecent = await storeReopened.recentMessagesInSession({
+          platform: 'sim',
+          groupId: 'group-a',
+          limit: 20,
+        });
+        expect(simGroupARecent.map((item) => item.messageId)).toEqual(['sim-group-a-msg']);
+
+        const fullHistoryA = await storeReopened.recentMessages('group-a', 30, 'qqbot');
+        expect(fullHistoryA).toHaveLength(10);
+        expect(
+          (
+            await storeReopened.getMessage({
+              platform: 'qqbot',
+              groupId: 'group-a',
+              messageId: 'same-ts-gen0',
+            })
+          )?.segments,
+        ).toEqual([{ type: 'text', text: '同时戳旧代消息' }]);
+        expect(
+          (
+            await storeReopened.searchText('同时戳旧代消息', {
+              platform: 'qqbot',
+              groupId: 'group-a',
+            })
+          ).map((item) => item.messageId),
+        ).toEqual(['same-ts-gen0']);
+        expect((await storeReopened.listMessagesAfter('qqbot', 'group-a', 0, 30)).length).toBe(10);
+        expect(
+          (await storeReopened.getGroupSummary({ platform: 'qqbot', groupId: 'group-a' }))?.summary,
+        ).toBe('长期摘要保留');
+        expect(
+          (await storeReopened.listMemberNotes({ platform: 'qqbot', groupId: 'group-a' }))[0]?.note,
+        ).toBe('成员备注保留');
+        expect(
+          await storeReopened.isMemoryOptedOut({
+            platform: 'qqbot',
+            groupId: 'group-a',
+            userId: 'user-optout',
+          }),
+        ).toBe(true);
+        expect(await storeReopened.getDailySendCount('2026-12-16')).toBe(12);
+        expect(
+          (await storeReopened.getGroupState({ platform: 'qqbot', groupId: 'group-a' }))
+            ?.activityOverride,
+        ).toBe('lively');
+      } finally {
+        await storeReopened.close();
+      }
     } finally {
       temp.cleanup();
     }

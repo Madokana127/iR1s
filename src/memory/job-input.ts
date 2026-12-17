@@ -31,6 +31,11 @@ export interface BuildMemoryJobInputOptions {
   readonly includeProfiles: boolean;
   /** Users who ran `/forget me` in this group; they never get an alias nor a note. */
   readonly optedOutUserIds: ReadonlySet<string>;
+  /**
+   * Bot accounts configured via `behavior.knownBotIds`; labeled as robots and never aliased.
+   * Their notes are neither rendered nor written by jobs; existing stored note rows are not deleted.
+   */
+  readonly knownBotIds?: ReadonlySet<string> | readonly string[];
   /** Hard cap for the whole request (system + user prompt), estimated with `estimateTextTokens`. */
   readonly maxInputTokens: number;
   /** Product cap for the merged summary. */
@@ -124,10 +129,18 @@ export function buildMemoryJobInput(options: BuildMemoryJobInputOptions): Memory
   });
   const systemTokens = estimateTextTokens(systemPrompt, estimator);
 
+  const knownBotIds =
+    options.knownBotIds === undefined
+      ? new Set<string>()
+      : options.knownBotIds instanceof Set
+        ? options.knownBotIds
+        : new Set(options.knownBotIds);
+  const isRobotSender = (message: MessageWithId): boolean =>
+    message.isSelf || message.sender.isBot === true || knownBotIds.has(message.sender.userId);
+
   const isAliasCandidate = (message: MessageWithId): boolean =>
     options.includeProfiles &&
-    !message.isSelf &&
-    message.sender.isBot !== true &&
+    !isRobotSender(message) &&
     !options.optedOutUserIds.has(message.sender.userId);
 
   // Internal direction is userId -> alias so a member keeps the same label across messages;
@@ -163,7 +176,7 @@ export function buildMemoryJobInput(options: BuildMemoryJobInputOptions): Memory
 
     const candidateAliases = new Map(aliasByUserId);
     let label: string;
-    if (message.isSelf || message.sender.isBot === true) {
+    if (isRobotSender(message)) {
       label = ROBOT_SPEAKER_LABEL;
     } else if (isAliasCandidate(message)) {
       const existing = candidateAliases.get(message.sender.userId);

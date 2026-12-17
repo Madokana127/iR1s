@@ -1185,4 +1185,113 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
       await adapterB.stop();
     }
   });
+
+  it('b41.104: keeps sim outbound @ and interaction:true behavior unaffected', async () => {
+    const outputs: string[] = [];
+    const adapter = new SimAdapter({
+      groupId: 'sim-g-104',
+      enableStdin: false,
+      output: (line) => outputs.push(line),
+    });
+    await adapter.start();
+    try {
+      await adapter.pushInputLine('[uid:u-helper] 游戏助手: 在');
+      const res = await adapter.sendGroupMessage('sim-g-104', {
+        interaction: true,
+        segments: [
+          { type: 'at', userId: 'u-helper', name: '游戏助手' },
+          { type: 'text', text: '签到' },
+        ],
+      });
+      expect(res.status).toBe('confirmed');
+      expect(outputs[0]).toContain('@游戏助手 签到');
+      expect(outputs[0]).not.toContain('qqbot-at-user');
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  it('b41.108.1: resolves dynamic botNickname and extraBotMentions with a pre-parse refresh hook', async () => {
+    const clock = new ManualClock(1_000);
+    const outputs: string[] = [];
+    const events: AdapterEvent[] = [];
+    let nickname = '阿橘';
+    let extraMentions: readonly string[] = ['旧别名'];
+    let pendingIdentity: { nickname: string; extraMentions: readonly string[] } | undefined;
+    let refreshCalls = 0;
+    const adapter = new SimAdapter({
+      groupId: 'g-dyn',
+      clock,
+      enableStdin: false,
+      botNickname: () => nickname,
+      extraBotMentions: () => extraMentions,
+      refreshBotIdentity: () => {
+        refreshCalls += 1;
+        if (pendingIdentity !== undefined) {
+          nickname = pendingIdentity.nickname;
+          extraMentions = pendingIdentity.extraMentions;
+          pendingIdentity = undefined;
+        }
+        return Promise.resolve();
+      },
+      output: (line) => outputs.push(line),
+    });
+    adapter.onEvent((event) => {
+      events.push(event);
+    });
+
+    await adapter.start();
+    try {
+      const first = await adapter.pushInputLine('@阿橘 你好');
+      expect(refreshCalls).toBe(1);
+      expect(first?.segments).toEqual([
+        { type: 'at', userId: adapter.selfUserId, name: '阿橘' },
+        { type: 'text', text: '你好' },
+      ]);
+
+      expect(await adapter.pushInputLine('')).toBeNull();
+      expect(await adapter.pushInputLine('   \r\n')).toBeNull();
+      expect(refreshCalls).toBe(1);
+
+      pendingIdentity = { nickname: '小满', extraMentions: ['新别名'] };
+      const second = await adapter.pushInputLine('@新别名 第二句');
+      expect(refreshCalls).toBe(2);
+      expect(adapter.selfDisplayName).toBe('小满');
+      expect(second?.segments).toEqual([
+        { type: 'at', userId: adapter.selfUserId, name: '小满' },
+        { type: 'text', text: '第二句' },
+      ]);
+      expect((await adapter.getMemberInfo('g-dyn', adapter.selfUserId))?.nickname).toBe('小满');
+
+      const sent = await adapter.sendGroupMessage('g-dyn', {
+        segments: [{ type: 'text', text: '收到' }],
+      });
+      expect(sent.status).toBe('confirmed');
+      expect(outputs[outputs.length - 1]).toContain('小满: 收到');
+      const history = await adapter.fetchHistory('g-dyn');
+      const sentMessage = history.find((message) => message.messageId === sent.messageId);
+      expect(sentMessage?.sender.nickname).toBe('小满');
+
+      const stale = await adapter.pushInputLine('@阿橘 旧名');
+      expect(stale?.segments).toEqual([{ type: 'text', text: '@阿橘 旧名' }]);
+
+      pendingIdentity = { nickname: '阿青', extraMentions: ['竹名'] };
+      await adapter.replayScript([
+        { nickname: '甲', userId: 'u-1', text: '@竹名 剧本', delayMs: 0 },
+      ]);
+      expect(refreshCalls).toBe(4);
+      const created = events.find(
+        (event) => event.type === 'message.created' && event.message.sender.userId === 'u-1',
+      );
+      expect(created?.type).toBe('message.created');
+      if (created?.type === 'message.created') {
+        expect(created.message.segments).toEqual([
+          { type: 'at', userId: adapter.selfUserId, name: '阿青' },
+          { type: 'text', text: '剧本' },
+        ]);
+      }
+    } finally {
+      await adapter.stop();
+    }
+  });
 });

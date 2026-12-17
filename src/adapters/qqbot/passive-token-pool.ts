@@ -64,6 +64,7 @@ export interface EventTokenEntrySnapshot {
 interface InternalPassiveEntry {
   readonly msgId: string;
   readonly groupId: string;
+  readonly senderUserId?: string;
   readonly createdAt: number;
   readonly expiresAt: number;
   remainingUses: number;
@@ -267,6 +268,7 @@ export class QqbotPassiveTokenPool {
   registerInboundMessage(params: {
     readonly groupId: string;
     readonly msgId: string;
+    readonly senderUserId?: string;
     readonly eventTimestampMs?: number;
     readonly receivedAt: number;
     readonly isSelf?: boolean;
@@ -314,9 +316,11 @@ export class QqbotPassiveTokenPool {
       }
     }
 
+    const cleanSender = params.senderUserId?.trim();
     bucket.entries.set(msgId, {
       msgId,
       groupId,
+      ...(cleanSender !== undefined && cleanSender.length > 0 ? { senderUserId: cleanSender } : {}),
       createdAt: params.receivedAt,
       expiresAt,
       remainingUses: this.maxRepliesPerMsg,
@@ -392,6 +396,35 @@ export class QqbotPassiveTokenPool {
     this.addSeenId(bucket, eventId, expiresAt);
     bucket.latestEventId = eventId;
     return true;
+  }
+
+  markSuppressedId(params: {
+    readonly groupId: string;
+    readonly id: string;
+    readonly receivedAt: number;
+    readonly kind?: PassiveTokenKind;
+  }): void {
+    const groupId = params.groupId.trim();
+    const id = params.id.trim();
+    if (groupId.length === 0 || id.length === 0) {
+      return;
+    }
+    const bucket = this.getOrCreateBucket(groupId, params.receivedAt);
+    this.maybePruneBucket(groupId, bucket, params.receivedAt);
+    if (!this.buckets.has(groupId)) {
+      this.buckets.set(groupId, bucket);
+    }
+    const ttl = params.kind === 'event_id' ? this.eventTtlMs : this.ttlMs;
+    this.addSeenId(bucket, id, params.receivedAt + ttl);
+  }
+
+  getTokenSenderUserId(groupId: string, triggerMsgId: string): string | undefined {
+    const cleanGroup = groupId.trim();
+    const cleanMsgId = triggerMsgId.trim();
+    if (cleanGroup.length === 0 || cleanMsgId.length === 0) {
+      return undefined;
+    }
+    return this.buckets.get(cleanGroup)?.entries.get(cleanMsgId)?.senderUserId;
   }
 
   /**
@@ -657,6 +690,25 @@ export class QqbotPassiveTokenPool {
         bucket.latestEventId = null;
       }
     }
+    this.deleteIfEmpty(cleanGroup, bucket);
+  }
+
+  invalidateGroup(groupId: string): void {
+    const cleanGroup = groupId.trim();
+    const bucket = this.buckets.get(cleanGroup);
+    if (bucket === undefined) {
+      return;
+    }
+    for (const entry of bucket.entries.values()) {
+      entry.invalidated = true;
+    }
+    bucket.entries.clear();
+    for (const eventEntry of bucket.eventEntries.values()) {
+      eventEntry.invalidated = true;
+    }
+    bucket.eventEntries.clear();
+    bucket.latestTriggerMsgId = null;
+    bucket.latestEventId = null;
     this.deleteIfEmpty(cleanGroup, bucket);
   }
 

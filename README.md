@@ -80,7 +80,7 @@ npm.cmd install --prefix . --no-save --no-audit --no-fund "$archive"
 
 ## 使用须知
 
-- **只读与模型调用**：默认 `qqbot.allowSend: false` 且 `groups.allowlist` 为空（拒绝所有群）。接入白名单后，只读试跑**仍会把收到的群消息写入本地数据库**，上下文和图片也可能发给配置的模型，仅拦截群内发送；开启 `allowSend: true` 前须由你确认。
+- **只读与模型调用**：默认 `qqbot.allowSend: false`、`qqbot.allowAllGroups: false` 且 `groups.allowlist` 为空（拒绝所有群）。接入白名单（或显式为官方 QQ Bot 开启 `qqbot.allowAllGroups: true`）后，只读试跑**仍会把收到的群消息写入本地数据库**，上下文和图片也可能发给配置的模型，仅拦截群内发送；开启 `allowSend: true` 前须由你确认。
 - **隐私与外发**：`config.local.yaml`、`secrets/`、`data/` 及探针/采集原始文件只留本机，勿提交或外传；`run --verbose --show-content` 会输出完整正文与完整 `openid`，排查后请关闭并清理日志；开启联网搜索时，模型生成的搜索词会发往 Tavily 或 DeepSeek。
 - **合规与风险**：大模型备案、用户告知与内容过滤等要求，请部署方与运营方在启用前自行对照平台最新服务协议、运营规范及相关法规核对并承担责任；使用第三方个人号协议端存在风控和封号风险。
 - **路线暂停**：LLBot / OneBot 相关工作已无限期暂停，仅保留已有只读采集与脱敏工具；`ir1s run` 当前仅支持 `sim` 与 `qqbot`。

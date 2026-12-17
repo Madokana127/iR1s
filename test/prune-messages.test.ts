@@ -1,11 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { APP_SLUG } from '../src/config/constants.js';
 import { DEFAULT_MIGRATIONS, runMigrations } from '../src/store/migrations.js';
-import { PruneMessagesError, pruneMessages } from '../src/store/prune-messages.js';
+import {
+  PRUNE_MESSAGES_SUPPORTED_USER_VERSION,
+  PruneMessagesError,
+  pruneMessages,
+} from '../src/store/prune-messages.js';
 import { DataDirLockError, acquireDataDirLock } from '../src/store/data-dir-lock.js';
 
 const CUTOFF = 2_000;
@@ -370,6 +374,34 @@ describe('pruneMessages', () => {
       await expect(
         pruneMessages(missingTriggerPath, CUTOFF, () => Promise.resolve(true)),
       ).rejects.toMatchObject({ reason: 'unsupported_database' });
+
+      for (const badVersion of [15, 16, PRUNE_MESSAGES_SUPPORTED_USER_VERSION + 1]) {
+        const wrongVerDir = path.join(temp.dir, `bad-ver-${badVersion}`);
+        mkdirSync(wrongVerDir, { recursive: true });
+        const wrongVerPath = createMigratedDb(wrongVerDir);
+        const wrongVerDb = new DatabaseSync(wrongVerPath);
+        try {
+          wrongVerDb.exec(`PRAGMA user_version = ${badVersion}`);
+        } finally {
+          wrongVerDb.close();
+        }
+        await expect(
+          pruneMessages(wrongVerPath, CUTOFF, () => Promise.resolve(true)),
+        ).rejects.toMatchObject({ reason: 'unsupported_database' });
+      }
+
+      const missingGenDir = path.join(temp.dir, 'missing-gen-table');
+      mkdirSync(missingGenDir, { recursive: true });
+      const missingGenPath = createMigratedDb(missingGenDir);
+      const missingGenDb = new DatabaseSync(missingGenPath);
+      try {
+        missingGenDb.exec('DROP TABLE group_session_generations');
+      } finally {
+        missingGenDb.close();
+      }
+      await expect(
+        pruneMessages(missingGenPath, CUTOFF, () => Promise.resolve(true)),
+      ).rejects.toMatchObject({ reason: 'unsupported_database' });
     } finally {
       temp.cleanup();
     }
@@ -512,6 +544,47 @@ describe('pruneMessages', () => {
 
       const lock = await acquireDataDirLock(path.dirname(dbPath), { heartbeatIntervalMs: 0 });
       await lock.release();
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('keeps group_session_generations intact after pruning old messages', async () => {
+    const temp = createTempDir();
+    try {
+      const dbPath = createMigratedDb(temp.dir);
+      const seedDb = new DatabaseSync(dbPath);
+      try {
+        insertMessage(seedDb, { messageId: 'm-old-gen', timestamp: 1_000, senderId: 'u1' });
+        insertMessage(seedDb, { messageId: 'm-new-gen', timestamp: 3_000, senderId: 'u1' });
+        seedDb
+          .prepare(
+            `INSERT INTO group_session_generations (platform, group_id, generation, last_reset_message_id, updated_at)
+             VALUES ('qqbot', 'g1', 4, 'cmd-new-4', 2_500)`,
+          )
+          .run();
+      } finally {
+        seedDb.close();
+      }
+
+      const result = await pruneMessages(dbPath, CUTOFF, () => Promise.resolve(true));
+      expect(result).toEqual({ status: 'deleted', counts: { total: 2, older: 1 } });
+
+      const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const genRow = verifyDb
+          .prepare(
+            'SELECT generation, last_reset_message_id, updated_at FROM group_session_generations WHERE platform = ? AND group_id = ?',
+          )
+          .get('qqbot', 'g1');
+        expect(genRow).toEqual({
+          generation: 4,
+          last_reset_message_id: 'cmd-new-4',
+          updated_at: 2_500,
+        });
+      } finally {
+        verifyDb.close();
+      }
     } finally {
       temp.cleanup();
     }

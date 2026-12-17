@@ -1,5 +1,6 @@
 import type { Store } from '../store/index.js';
 import type { ChatMessage } from './events.js';
+import { isGenericAliasName } from './persona.js';
 
 export type AddressingStrength = 'strong' | 'weak' | 'none';
 
@@ -39,6 +40,65 @@ export interface AddressingResult {
 
 const ASCII_WORD_CHAR = /^[A-Za-z0-9_]$/;
 const HAN_CHAR = /^\p{Script=Han}$/u;
+const URL_FOR_ALIAS_STRIP_PATTERN = /\b(?:https?:\/\/|ftp:\/\/|www\.)\S+/gi;
+
+export interface MergeBotAliasesInput {
+  readonly manualAliases?: readonly string[];
+  readonly personaAliases?: readonly string[];
+  readonly selfDisplayName?: string;
+  readonly verifiedDisplayNames?: readonly (string | undefined)[];
+  readonly extraDisplayNames?: readonly (string | undefined)[];
+}
+
+/**
+ * Merges manually configured aliases with auto-derived persona aliases and verified live platform
+ * display names (e.g. QQBot READY username / verified group card), deduplicating case-insensitively
+ * while filtering generic placeholders ONLY on auto-derived persona/filename aliases.
+ */
+export function mergeBotAliases(input: MergeBotAliasesInput): string[] {
+  const merged: string[] = [];
+  const seenLower = new Set<string>();
+
+  const pushExact = (raw: string | undefined): void => {
+    const clean = raw?.trim();
+    if (clean === undefined || clean.length === 0) {
+      return;
+    }
+    const lower = clean.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      merged.push(clean);
+    }
+  };
+
+  const pushPersona = (raw: string | undefined): void => {
+    const clean = raw?.trim();
+    if (clean === undefined || isGenericAliasName(clean)) {
+      return;
+    }
+    const lower = clean.toLowerCase();
+    if (!seenLower.has(lower)) {
+      seenLower.add(lower);
+      merged.push(clean);
+    }
+  };
+
+  for (const alias of input.manualAliases ?? []) {
+    pushExact(alias);
+  }
+  for (const alias of input.personaAliases ?? []) {
+    pushPersona(alias);
+  }
+  pushExact(input.selfDisplayName);
+  for (const name of input.verifiedDisplayNames ?? []) {
+    pushExact(name);
+  }
+  for (const name of input.extraDisplayNames ?? []) {
+    pushExact(name);
+  }
+
+  return merged;
+}
 
 function isAsciiWordChar(ch: string | undefined): boolean {
   return ch !== undefined && ASCII_WORD_CHAR.test(ch);
@@ -224,7 +284,8 @@ export function detectAddressingSync(options: DetectAddressingSyncOptions): Addr
       if (segment.type !== 'text') {
         continue;
       }
-      for (const alias of findMatchingAliases(segment.text, aliases)) {
+      const sanitizedTextForAliases = segment.text.replace(URL_FOR_ALIAS_STRIP_PATTERN, ' ');
+      for (const alias of findMatchingAliases(sanitizedTextForAliases, aliases)) {
         matchedAliases.add(alias);
       }
     }

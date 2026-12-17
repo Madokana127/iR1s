@@ -4,12 +4,13 @@ import { DatabaseSync, type SQLOutputValue } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { acquireDataDirLock } from './data-dir-lock.js';
 
-export const PRUNE_MESSAGES_SUPPORTED_USER_VERSION = 15;
+export const PRUNE_MESSAGES_SUPPORTED_USER_VERSION = 17;
 const SIDECAR_SUFFIXES = ['-wal', '-shm', '-journal'] as const;
 const REQUIRED_TABLES = [
   'messages',
   'messages_fts',
   'message_media',
+  'group_session_generations',
   'group_summaries',
   'member_notes',
   'memory_optout',

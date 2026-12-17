@@ -138,6 +138,8 @@ export interface ChatMessage {
   segments: Segment[];
   replyToMessageId?: string;
   isSelf: boolean;
+  personaVersion?: string;
+  sessionGeneration?: number;
   /** True when message comes from history backfill rather than real-time stream. */
   isHistoryBackfill?: boolean;
   /** Monotonically increasing revision number when edited (defaults to 1). */
@@ -158,6 +160,8 @@ export interface OutgoingMessage {
   passiveToken?: string;
   /** Optional stable idempotency key per planned message segment for M1-8 scheduler. */
   idempotencyKey?: string;
+  /** True only for explicit directed interaction commands (requires verified target). */
+  interaction?: boolean;
 }
 
 const VALID_PLATFORMS: readonly Platform[] = ['onebot11', 'qqbot', 'sim'];
@@ -178,6 +182,12 @@ function isOptionalFiniteNumber(value: unknown): value is number | undefined {
 function isOptionalPositiveInteger(value: unknown): value is number | undefined {
   return (
     value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1)
+  );
+}
+
+function isOptionalNonNegativeInteger(value: unknown): value is number | undefined {
+  return (
+    value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
   );
 }
 
@@ -302,6 +312,8 @@ export function isChatMessage(value: unknown): value is ChatMessage {
     segments.every((seg) => isSegment(seg)) &&
     isOptionalString(value['replyToMessageId']) &&
     typeof value['isSelf'] === 'boolean' &&
+    isOptionalString(value['personaVersion']) &&
+    isOptionalNonNegativeInteger(value['sessionGeneration']) &&
     isOptionalBoolean(value['isHistoryBackfill']) &&
     isOptionalPositiveInteger(value['revision']) &&
     isOptionalBoolean(value['recalled']) &&
@@ -382,13 +394,94 @@ export function abbreviateUserId(userId: string): string {
   return `${chars.slice(0, 6).join('')}...${chars.slice(-4).join('')}`;
 }
 
+const INVISIBLE_DISPLAY_CHARS_PATTERN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+const HEX_32_DISPLAY_PATTERN = /^(?:[@＠]\s*)?[0-9a-f]{32}$/i;
+const HEX_LONG_DISPLAY_PATTERN = /^(?:[@＠]\s*)?[0-9a-f]{16,}$/i;
+const ROBOT_MSG_ID_DISPLAY_PATTERN = /^(?:[@＠]\s*)?ROBOT\d+\.\d+_/i;
+const CONTROL_IN_DISPLAY_NAME_PATTERN =
+  /[<>＜＞]|&(?:lt|gt|commat);|&#(?:x[0-9a-f]+|\d+);|\[CQ:|qqbot-[a-z-]+|https?:\/\/|http:\/\/|qqbot-media:\/\//i;
+const RESERVED_DISPLAY_TOKENS = new Set([
+  'all',
+  'everyone',
+  '全体',
+  '全体成员',
+  '所有人',
+  '未知用户',
+]);
+
+export function isIdShapedDisplayName(rawName: string | undefined, userId?: string): boolean {
+  if (typeof rawName !== 'string') {
+    return true;
+  }
+  const clean = rawName.toWellFormed().replace(INVISIBLE_DISPLAY_CHARS_PATTERN, '').trim();
+  if (clean.length === 0) {
+    return true;
+  }
+  const cleanWithoutAt = clean.replace(/^[@＠]+/, '').trim();
+  if (userId !== undefined) {
+    const cleanUid = userId.trim();
+    if (cleanUid.length > 0) {
+      const uidLower = cleanUid.toLowerCase();
+      if (clean.toLowerCase() === uidLower || cleanWithoutAt.toLowerCase() === uidLower) {
+        return true;
+      }
+      if (/^[0-9a-f]{32}$/i.test(cleanUid) && clean.toLowerCase().includes(uidLower)) {
+        return true;
+      }
+      const abbr = abbreviateUserId(cleanUid);
+      if (clean === abbr || cleanWithoutAt === abbr) {
+        return true;
+      }
+    }
+  }
+  if (HEX_32_DISPLAY_PATTERN.test(clean) || ROBOT_MSG_ID_DISPLAY_PATTERN.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates whether `rawName` is a trustworthy human-readable display name rather than
+ * an echoed raw ID, 32-hex OpenID, control tag, or `@all` spoofing token.
+ */
+export function isReliableDisplayName(
+  rawName: string | undefined,
+  userId?: string,
+): string | undefined {
+  if (typeof rawName !== 'string') {
+    return undefined;
+  }
+  const clean = rawName
+    .toWellFormed()
+    .replace(INVISIBLE_DISPLAY_CHARS_PATTERN, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length === 0) {
+    return undefined;
+  }
+  if (isIdShapedDisplayName(clean, userId) || HEX_LONG_DISPLAY_PATTERN.test(clean)) {
+    return undefined;
+  }
+  if (CONTROL_IN_DISPLAY_NAME_PATTERN.test(clean)) {
+    return undefined;
+  }
+  const lowerNoAt = clean
+    .replace(/^[@＠]+/, '')
+    .trim()
+    .toLowerCase();
+  if (RESERVED_DISPLAY_TOKENS.has(clean.toLowerCase()) || RESERVED_DISPLAY_TOKENS.has(lowerNoAt)) {
+    return undefined;
+  }
+  return clean;
+}
+
 export function formatSenderDisplayName(sender: ChatSender): string {
   const card = sender.card?.trim();
-  if (card && card.length > 0) {
+  if (card && card.length > 0 && !isIdShapedDisplayName(card, sender.userId)) {
     return card;
   }
   const nickname = sender.nickname?.trim();
-  if (nickname && nickname.length > 0) {
+  if (nickname && nickname.length > 0 && !isIdShapedDisplayName(nickname, sender.userId)) {
     return nickname;
   }
   return abbreviateUserId(sender.userId);

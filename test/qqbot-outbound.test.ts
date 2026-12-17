@@ -444,8 +444,8 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
         'MSG_A and MSG_B registered',
       );
 
-      // Send 5 messages bound to MSG_A: msg_seq must increment 1..5, @ encoded as <@member_openid>,
-      // replyTo mapped to REFIDX_IN_A, unknown replyTo omitted safely.
+      // Send 5 messages bound to MSG_A: msg_seq must increment 1..5; ordinary @ with matching
+      // native replyTarget omits raw <@uid> and uses message_reference, unknown replyTo omitted safely.
       const res1 = await adapter.sendGroupMessage('FAKE_GROUP_1', {
         passiveToken: 'MSG_A',
         replyTo: 'MSG_A',
@@ -459,7 +459,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       expect(res1.messageId).toBe('FAKE_OUT_MSG_1');
       expect(server.messagePosts[0]?.body).toEqual({
         msg_type: 0,
-        content: '<@FAKE_MEMBER_1> 收到啦',
+        content: '收到啦',
         msg_id: 'MSG_A',
         msg_seq: 1,
         message_reference: { message_id: 'REFIDX_IN_A' },
@@ -894,10 +894,26 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
         { group_openid: 'FAKE_GROUP_1', timestamp: 1765000099 },
         5,
       );
-      await waitForCondition(
-        () => adapter.getGroupSendability('FAKE_GROUP_1') === 'sendable',
-        'GROUP_ADD_ROBOT processed',
+      server.pushDispatch(
+        'GROUP_MSG_REJECT',
+        { group_openid: 'FAKE_GROUP_1', op_member_openid: 'FAKE_ADMIN', timestamp: 1765000100 },
+        6,
       );
+      await waitForCondition(
+        () => adapter.getInboundPushState('FAKE_GROUP_1') === 'rejected',
+        'GROUP_ADD_ROBOT frame flushed while muted',
+      );
+      expect(adapter.getGroupSendability('FAKE_GROUP_1')).toBe('muted');
+      await expect(
+        adapter.sendGroupMessage('FAKE_GROUP_1', {
+          passiveToken: 'MSG_ERR_2',
+          segments: [{ type: 'text', text: 'still muted after add event' }],
+        }),
+      ).rejects.toMatchObject({ reason: 'muted', retryable: false });
+      expect(server.messagePosts.length).toBe(postsWhileMuted);
+
+      adapter.setGroupSendability('FAKE_GROUP_1', 'sendable');
+      expect(adapter.getGroupSendability('FAKE_GROUP_1')).toBe('sendable');
       nextResp = { status: 403, body: { err_code: 40034101, message: 'not member' } };
       await expect(
         adapter.sendGroupMessage('FAKE_GROUP_1', {
@@ -908,9 +924,19 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       expect(
         emittedEvents.some((e) => e.type === 'group.sendabilityChanged' && e.status === 'removed'),
       ).toBe(true);
+      expect(adapter.getGroupSendability('FAKE_GROUP_1')).toBe('removed');
+
+      server.pushDispatch(
+        'GROUP_ADD_ROBOT',
+        { group_openid: 'FAKE_GROUP_1', timestamp: 1765000120 },
+        7,
+      );
+      await waitForCondition(
+        () => adapter.getGroupSendability('FAKE_GROUP_1') === 'sendable',
+        'GROUP_ADD_ROBOT restores removed',
+      );
 
       // 10) 40034128 invalid passive token invalidates pool entry; 40054016 offline gateway maps to other non-retryable
-      adapter.setGroupSendability('FAKE_GROUP_1', 'sendable');
       nextResp = { status: 400, body: { err_code: 40054016, message: 'bot offline' } };
       await expect(
         adapter.sendGroupMessage('FAKE_GROUP_1', {
@@ -1933,6 +1959,16 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
         '&#64;all',
         '&#x40;全体',
         '@&#97;ll',
+        '<qqbot-at-everyone />',
+        '<qqbot-at-everyone>',
+        '<QQBOT-AT-EVERYONE/>',
+        '＜qqbot-at-everyone /＞',
+        '&lt;qqbot-at-everyone /&gt;',
+        '<qqbot-at-\u200beveryone />',
+        '<qqbot-at-user id="all" />',
+        '<qqbot-at-user id="everyone" />',
+        '<qqbot-at-user id="全体成员" />',
+        '<qqbot-at-user id=&quot;all&quot; />',
       ]) {
         await expect(
           adapter.sendGroupMessage('FAKE_GROUP_1', {
@@ -1942,13 +1978,31 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
         ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
       }
 
-      // 3. Concatenated split smuggling across text+text and text+at boundaries
+      // 3. Concatenated split smuggling across text+text and text+at boundaries (including new Markdown tags)
       await expect(
         adapter.sendGroupMessage('FAKE_GROUP_1', {
           passiveToken: 'MSG_AT_TRIG',
           segments: [
             { type: 'text', text: '<@' },
             { type: 'text', text: 'all>' },
+          ],
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
+      await expect(
+        adapter.sendGroupMessage('FAKE_GROUP_1', {
+          passiveToken: 'MSG_AT_TRIG',
+          segments: [
+            { type: 'text', text: '<qqbot-at-' },
+            { type: 'text', text: 'everyone />' },
+          ],
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
+      await expect(
+        adapter.sendGroupMessage('FAKE_GROUP_1', {
+          passiveToken: 'MSG_AT_TRIG',
+          segments: [
+            { type: 'text', text: '<qqbot-at-user id="' },
+            { type: 'text', text: 'all" />' },
           ],
         }),
       ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
@@ -1974,7 +2028,8 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       // Zero outbound /messages requests were made
       expect(server.messagePosts).toHaveLength(0);
 
-      // Valid official 32-char hex member_openid works cleanly
+      // Ordinary text with unverified 32-char hex member_openid (no interaction flag, no reliable nickname)
+      // MUST omit raw ID and control tags and send clean useful text only.
       const ok = await adapter.sendGroupMessage('FAKE_GROUP_1', {
         passiveToken: 'MSG_AT_TRIG',
         segments: [
@@ -1983,9 +2038,11 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
         ],
       });
       expect(ok.status).toBe('confirmed');
-      expect(server.messagePosts[0]?.body?.['content']).toBe(
-        '<@0123456789ABCDEF0123456789ABCDEF> 你好',
-      );
+      expect(server.messagePosts[0]?.body).toMatchObject({
+        msg_type: 0,
+        content: '你好',
+      });
+      expect(server.messagePosts[0]?.body?.['message_reference']).toBeUndefined();
     } finally {
       await adapter.stop();
       await server.close();
@@ -3352,6 +3409,486 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       await store.close();
       await server.close();
       temp.cleanup();
+    }
+  });
+
+  it('b41.104: ordinary QQ text prefers native reply without guessing, falls back to reliable nickname or omits, and strips echoed/malformed/32-hex/split raw IDs', async () => {
+    const server = await startFakeQqbotServer();
+    const clock = new ManualClock(1_765_000_000_000);
+    const hexTarget = '0123456789ABCDEF0123456789ABCDEF';
+    const hexIdEqualsNick = 'FEDCBA9876543210FEDCBA9876543210';
+    const adapter = new QqbotAdapter({
+      appId: 'FAKE_APP_104A',
+      clientSecretForTests: 'FAKE_SEC_104A',
+      allowSend: true,
+      allowedGroups: ['FAKE_GROUP_1'],
+      clock,
+      unsafeApiBaseUrlForTests: server.apiBaseUrl,
+      info: () => undefined,
+      errorOut: () => undefined,
+    });
+
+    try {
+      await adapter.start();
+
+      // MSG_IDX_HEX: has msg_idx and real member_openid, nickname === ID
+      server.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'MSG_IDX_HEX',
+          group_openid: 'FAKE_GROUP_1',
+          timestamp: '2026-12-13T12:00:00+08:00',
+          content: '在吗',
+          author: { member_openid: hexIdEqualsNick, username: hexIdEqualsNick },
+          message_scene: { source: 'default', ext: ['msg_idx=REFIDX_HEX_1'] },
+        },
+        2,
+      );
+      // MSG_ALICE_NO_IDX: has reliable nickname 'Alice', NO msg_idx
+      server.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'MSG_ALICE_NO_IDX',
+          group_openid: 'FAKE_GROUP_1',
+          timestamp: '2026-12-13T12:00:01+08:00',
+          content: '我叫Alice',
+          author: { member_openid: hexTarget, username: 'Alice' },
+        },
+        3,
+      );
+      await waitForCondition(
+        () => adapter.getPassiveTokenPool().size('FAKE_GROUP_1') >= 2,
+        'b41.104 inbound registered',
+      );
+
+      // 1) Ordinary @ without explicit replyTo upgrades to native message_reference when passiveToken matches target with msg_idx
+      await adapter.sendGroupMessage('FAKE_GROUP_1', {
+        passiveToken: 'MSG_IDX_HEX',
+        segments: [
+          { type: 'at', userId: hexIdEqualsNick },
+          { type: 'text', text: '在的呀' },
+        ],
+      });
+      expect(server.messagePosts[0]?.body).toEqual({
+        msg_type: 0,
+        content: '在的呀',
+        msg_id: 'MSG_IDX_HEX',
+        msg_seq: 1,
+        message_reference: { message_id: 'REFIDX_HEX_1' },
+      });
+
+      // 2) Target is different user (hexTarget='Alice') while passiveToken belongs to hexIdEqualsNick ->
+      //    MUST NOT mis-quote MSG_IDX_HEX, falls back to reliable @Alice
+      await adapter.sendGroupMessage('FAKE_GROUP_1', {
+        passiveToken: 'MSG_IDX_HEX',
+        segments: [
+          { type: 'at', userId: hexTarget },
+          { type: 'text', text: '下午好' },
+        ],
+      });
+      expect(server.messagePosts[1]?.body).toEqual({
+        msg_type: 0,
+        content: '@Alice 下午好',
+        msg_id: 'MSG_IDX_HEX',
+        msg_seq: 2,
+      });
+
+      // 3) Target has nickname === ID and NO ref_idx (or explicit replyTo points elsewhere) ->
+      //    no reliable nickname so omit @, keep useful body text only
+      await adapter.sendGroupMessage('FAKE_GROUP_1', {
+        passiveToken: 'MSG_ALICE_NO_IDX',
+        segments: [
+          { type: 'at', userId: hexIdEqualsNick, name: hexIdEqualsNick },
+          { type: 'text', text: '记得喝水' },
+        ],
+      });
+      expect(server.messagePosts[2]?.body).toEqual({
+        msg_type: 0,
+        content: '记得喝水',
+        msg_id: 'MSG_ALICE_NO_IDX',
+        msg_seq: 1,
+      });
+
+      // 4) Fallback sanitization covers LLM echoes, malformed tags, entity/fullwidth, bare 32-hex (incl zero-width),
+      //    ROBOT message IDs, and cross-adjacent-segment splicing while keeping useful text + math/40-char SHA
+      await adapter.sendGroupMessage('FAKE_GROUP_1', {
+        passiveToken: 'MSG_ALICE_NO_IDX',
+        segments: [
+          { type: 'text', text: `<@${hexTarget}> <qqbot-at-user id="${hexIdEqualsNick}" /> ` },
+          { type: 'text', text: '&lt;@0123456789ABCDEF0123456789ABCDEF&gt; ' },
+          { type: 'text', text: '＜qqbot-at-user id="ABC" /＞ ' },
+          { type: 'text', text: `<@01234567 <qqbot-at-user id='998877' 算了 ` },
+          { type: 'text', text: `0123456789ABCDEF\u200B0123456789ABCDEF ` },
+          { type: 'text', text: `ROBOT1.0_abcd1234 ` },
+          { type: 'text', text: '3 < 5 且 commit=1234567890abcdef1234567890abcdef12345678' },
+        ],
+      });
+      expect(server.messagePosts[3]?.body).toEqual({
+        msg_type: 0,
+        content: '算了 3 < 5 且 commit=1234567890abcdef1234567890abcdef12345678',
+        msg_id: 'MSG_ALICE_NO_IDX',
+        msg_seq: 2,
+      });
+
+      // Cross-adjacent-segment splicing of `<qqbot-at-user ... />`, bare 32-hex, and known 32-hex glued to adjacent hex chars (`A+ID`, `ID+abc`)
+      // while preserving unrelated 40-char SHA hashes
+      await adapter.sendGroupMessage('FAKE_GROUP_1', {
+        passiveToken: 'MSG_ALICE_NO_IDX',
+        segments: [
+          { type: 'text', text: '看看 <qqbot-at-user id="' },
+          { type: 'text', text: `${hexTarget}" /> 还有 A${hexTarget.slice(0, 16)}` },
+          { type: 'text', text: `${hexTarget.slice(16)}abc @${hexIdEqualsNick.toLowerCase()}xyz` },
+          { type: 'text', text: ' sha=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b 就这样' },
+        ],
+      });
+      expect(server.messagePosts[4]?.body).toEqual({
+        msg_type: 0,
+        content: '看看 还有 A abc xyz sha=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b 就这样',
+        msg_id: 'MSG_ALICE_NO_IDX',
+        msg_seq: 3,
+      });
+
+      // 5) Text that becomes empty after stripping tags/IDs is rejected cleanly (no empty send, no HTTP)
+      const countBeforeEmpty = server.messagePosts.length;
+      await expect(
+        adapter.sendGroupMessage('FAKE_GROUP_1', {
+          passiveToken: 'MSG_ALICE_NO_IDX',
+          segments: [
+            {
+              type: 'text',
+              text: `<@${hexTarget}> <qqbot-at-user id="${hexIdEqualsNick}" /> ${hexTarget}`,
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
+      expect(server.messagePosts).toHaveLength(countBeforeEmpty);
+
+      // 6) at + image where at is omitted counts as 1 sub-message (image only) and sends only msg_type=7
+      const imgMessage = {
+        passiveToken: 'MSG_IDX_HEX',
+        segments: [
+          { type: 'at' as const, userId: hexIdEqualsNick },
+          { type: 'image' as const, url: 'https://cdn.example.com/ok.png' },
+        ],
+      };
+      expect(adapter.countOutboundSubMessages(imgMessage, 'FAKE_GROUP_1')).toBe(1);
+      await adapter.sendGroupMessage('FAKE_GROUP_1', imgMessage);
+      expect(server.messagePosts.at(-1)?.body).toMatchObject({
+        msg_type: 7,
+        msg_id: 'MSG_IDX_HEX',
+        message_reference: { message_id: 'REFIDX_HEX_1' },
+      });
+    } finally {
+      await adapter.stop();
+      await server.close();
+    }
+  });
+
+  it('b41.104: directed interaction requires verified real same-group member_openid, forbids free Markdown/tag/link/id-fallback & plain-text retry, and rejects platform denial cleanly', async () => {
+    let msgMode: 'ok' | '50055001_once' | 'deny_304036' | 'deny_40034127' = 'ok';
+    const server = await startFakeQqbotServer({
+      onMessagePost: () => {
+        if (msgMode === '50055001_once') {
+          msgMode = 'ok';
+          return { status: 500, body: { err_code: 50055001, message: 'retryable server err' } };
+        }
+        if (msgMode === 'deny_304036') {
+          return { status: 400, body: { err_code: 304036, message: '无Markdown模板权限' } };
+        }
+        if (msgMode === 'deny_40034127') {
+          return { status: 400, body: { err_code: 40034127, message: '无markdown权限' } };
+        }
+        return {
+          status: 200,
+          body: {
+            id: `OUT_MD_${server.messagePosts.length}`,
+            timestamp: '2026-12-13T12:00:00+08:00',
+            ext_info: { ref_idx: `REFIDX_MD_${server.messagePosts.length}` },
+          },
+        };
+      },
+    });
+    const clock = new ManualClock(1_765_000_000_000);
+    const verifiedHexBot = 'AABBCCDDEEFF00112233445566778899';
+    const configuredHexBot = '11223344556677889900AABBCCDDEEFF';
+    const adapter = new QqbotAdapter({
+      appId: 'FAKE_APP_104B',
+      clientSecretForTests: 'FAKE_SEC_104B',
+      allowSend: true,
+      allowedGroups: ['FAKE_GROUP_1'],
+      knownBotIds: [configuredHexBot],
+      clock,
+      unsafeApiBaseUrlForTests: server.apiBaseUrl,
+      info: () => undefined,
+      errorOut: () => undefined,
+    });
+
+    try {
+      await adapter.start();
+
+      // Verified same-group speaker with real author.member_openid
+      server.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'MSG_BOT_SPEAK',
+          group_openid: 'FAKE_GROUP_1',
+          timestamp: '2026-12-13T12:00:00+08:00',
+          content: '今天我值班',
+          author: { member_openid: verifiedHexBot, username: '游戏助手', bot: true },
+        },
+        2,
+      );
+      // Author with ONLY `id` (missing `member_openid`): MUST NEVER be used as member_openid fallback!
+      server.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'MSG_ID_ONLY_SPEAK',
+          group_openid: 'FAKE_GROUP_1',
+          timestamp: '2026-12-13T12:00:01+08:00',
+          content: '我只有 author.id',
+          author: { id: 'ONLY_AUTHOR_ID_1', username: 'NoMemberOpenId' },
+        },
+        3,
+      );
+      // Mention-only user in `mentions[]` who never spoke in group
+      server.pushDispatch(
+        'GROUP_MESSAGE_CREATE',
+        {
+          id: 'MSG_ALICE_TRIG',
+          group_openid: 'FAKE_GROUP_1',
+          timestamp: '2026-12-13T12:00:02+08:00',
+          content: '<@FAKE_BOT_ID> 去签到',
+          author: { member_openid: 'ALICE_OPENID_104', username: 'Alice' },
+          mentions: [
+            { id: 'FAKE_BOT_ID', username: 'FakeBot', is_you: true },
+            { id: 'MENTION_ONLY_UID', member_openid: 'MENTION_ONLY_UID', username: '路人' },
+            {
+              id: 'MENTION_BOT_UID',
+              member_openid: 'MENTION_BOT_UID',
+              username: '路人助手',
+              bot: true,
+            },
+          ],
+        },
+        4,
+      );
+      await waitForCondition(
+        () => adapter.getPassiveTokenPool().size('FAKE_GROUP_1') >= 3,
+        'b41.104b events registered',
+      );
+
+      // 1) author.id-only fallback MUST return null in getMemberInfo and reject interaction without HTTP call
+      expect(await adapter.getMemberInfo('FAKE_GROUP_1', 'ONLY_AUTHOR_ID_1')).toBeNull();
+      expect(await adapter.getMemberInfo('FAKE_GROUP_1', 'MENTION_ONLY_UID')).toBeNull();
+      expect(await adapter.getMemberInfo('FAKE_GROUP_1', 'MENTION_BOT_UID')).toBeNull();
+
+      // 1b) Direct outbound @ targeting non-trigger known bots (author.bot=true / knownBotIds / mention.bot=true)
+      //     WITHOUT interaction=true MUST reject cleanly without HTTP calls or @nickname fallback
+      for (const nonTriggerBotUid of [verifiedHexBot, configuredHexBot, 'MENTION_BOT_UID']) {
+        for (const nonIntFlag of [undefined, false] as const) {
+          await expect(
+            adapter.sendGroupMessage('FAKE_GROUP_1', {
+              passiveToken: 'MSG_ALICE_TRIG',
+              ...(nonIntFlag !== undefined ? { interaction: nonIntFlag } : {}),
+              segments: [
+                { type: 'at', userId: nonTriggerBotUid, name: '游戏助手' },
+                { type: 'text', text: '签到' },
+              ],
+            }),
+          ).rejects.toMatchObject({ reason: 'invalid_message', retryable: false });
+        }
+      }
+
+      for (const badOutgoing of [
+        // author.id fallback target
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: 'ONLY_AUTHOR_ID_1' },
+            { type: 'text' as const, text: '签到' },
+          ],
+        },
+        // mention-only unverified stranger
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: 'MENTION_ONLY_UID' },
+            { type: 'text' as const, text: '签到' },
+          ],
+        },
+        // numeric QQ number
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: '123456789' },
+            { type: 'text' as const, text: '签到' },
+          ],
+        },
+        // missing target at segment
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [{ type: 'text' as const, text: '签到' }],
+        },
+        // multiple targets
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: verifiedHexBot },
+            { type: 'at' as const, userId: 'ALICE_OPENID_104' },
+            { type: 'text' as const, text: '签到' },
+          ],
+        },
+        // image mixed into interaction
+        {
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: verifiedHexBot },
+            { type: 'text' as const, text: '签到' },
+            { type: 'image' as const, url: 'https://cdn.example.com/a.png' },
+          ],
+        },
+        // free Markdown / tags / links / newlines / raw IDs injected into interaction command text
+        ...[
+          '**签到**',
+          '*签到*',
+          '# 标题',
+          '> 引用',
+          '`签到`',
+          '[点我](https://evil.com)',
+          'https://evil.com',
+          '![pic](qqbot-media://x)',
+          '签到 <qqbot-at-user id="ALICE_OPENID_104" />',
+          '签到 <qqbot-at-everyone />',
+          '签到\n下一行',
+          `签到 ${verifiedHexBot}`,
+        ].map((badText) => ({
+          passiveToken: 'MSG_ALICE_TRIG',
+          interaction: true,
+          segments: [
+            { type: 'at' as const, userId: verifiedHexBot },
+            { type: 'text' as const, text: badText },
+          ],
+        })),
+      ]) {
+        await expect(adapter.sendGroupMessage('FAKE_GROUP_1', badOutgoing)).rejects.toMatchObject({
+          reason: 'invalid_message',
+          retryable: false,
+        });
+      }
+      expect(server.messagePosts).toHaveLength(0);
+      expect(
+        adapter.getSendPolicy('FAKE_GROUP_1', { passiveToken: 'MSG_ALICE_TRIG' }).passiveToken
+          ?.remainingUses,
+      ).toBe(5);
+
+      // 2) Valid verified same-group member_openid interaction sends msg_type=2 with markdown.content and NO top-level content!
+      const scheduler = new SendScheduler({
+        adapter,
+        config: { ...createDefaultSendConfig(), accountPerMinute: 100, groupPerMinute: 100 },
+        clock,
+      });
+      try {
+        msgMode = '50055001_once';
+        const sleepsBefore = clock.sleepHistory.filter((d) => d === 50).length;
+        const h1 = scheduler.submitPlan({
+          planId: 'plan-md-retry',
+          groupId: 'FAKE_GROUP_1',
+          passiveToken: 'MSG_ALICE_TRIG',
+          retryDelayMs: 50,
+          segments: [
+            {
+              message: {
+                interaction: true,
+                segments: [
+                  { type: 'at', userId: verifiedHexBot },
+                  { type: 'text', text: '签到！抽卡？' },
+                ],
+              },
+            },
+          ],
+        });
+        await waitForCondition(
+          () => clock.sleepHistory.filter((d) => d === 50).length > sleepsBefore,
+          '50055001 retry scheduled for markdown',
+        );
+        await clock.advanceBy(50);
+        const r1 = await h1.done;
+        expect(r1.status).toBe('confirmed');
+        // Retry kept EXACT same msg_type=2 & (msg_id, msg_seq=1) - NEVER fell back to msg_type=0 plain text!
+        expect(server.messagePosts).toHaveLength(2);
+        for (const post of server.messagePosts) {
+          expect(post.body).toEqual({
+            msg_type: 2,
+            markdown: {
+              content: `<qqbot-at-user id="${verifiedHexBot}" /> 签到！抽卡？`,
+            },
+            msg_id: 'MSG_ALICE_TRIG',
+            msg_seq: 1,
+          });
+          expect('content' in (post.body ?? {})).toBe(false);
+        }
+
+        // 3) Platform rejects Markdown (304036 / 40034127) -> MUST fail explicitly with capability_unsupported,
+        //    NO plain-text retry!
+        for (const denyMode of ['deny_304036', 'deny_40034127'] as const) {
+          msgMode = denyMode;
+          const postsBeforeDeny = server.messagePosts.length;
+          const resDeny = await scheduler.submitPlan({
+            groupId: 'FAKE_GROUP_1',
+            passiveToken: 'MSG_ALICE_TRIG',
+            segments: [
+              {
+                message: {
+                  interaction: true,
+                  segments: [
+                    { type: 'at', userId: verifiedHexBot },
+                    { type: 'text', text: '签到' },
+                  ],
+                },
+              },
+            ],
+          }).done;
+          expect(resDeny.status).toBe('rejected');
+          expect(resDeny.failureReason).toBe('capability_unsupported');
+          expect(server.messagePosts).toHaveLength(postsBeforeDeny + 1);
+          expect(server.messagePosts.at(-1)?.body?.['msg_type']).toBe(2);
+        }
+
+        // 4) Control: ordinary reply to the bot that sent MSG_BOT_SPEAK (trigger sender itself) without interaction=true succeeds
+        msgMode = 'ok';
+        const triggerBotReply = await scheduler.submitPlan({
+          groupId: 'FAKE_GROUP_1',
+          passiveToken: 'MSG_BOT_SPEAK',
+          segments: [
+            {
+              message: {
+                segments: [
+                  { type: 'at', userId: verifiedHexBot, name: '游戏助手' },
+                  { type: 'text', text: '辛苦了' },
+                ],
+              },
+            },
+          ],
+        }).done;
+        expect(triggerBotReply.status).toBe('confirmed');
+        expect(server.messagePosts.at(-1)?.body).toEqual({
+          msg_type: 0,
+          content: '@游戏助手 辛苦了',
+          msg_id: 'MSG_BOT_SPEAK',
+          msg_seq: 1,
+        });
+      } finally {
+        scheduler.stop();
+      }
+    } finally {
+      await adapter.stop();
+      await server.close();
     }
   });
 });

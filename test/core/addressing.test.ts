@@ -4,6 +4,7 @@ import {
   detectAddressing,
   detectAddressingSync,
   matchAliasWithBoundary,
+  mergeBotAliases,
 } from '../../src/core/addressing.js';
 import type { ChatMessage } from '../../src/core/events.js';
 import { SqliteStore } from '../../src/store/index.js';
@@ -287,5 +288,86 @@ describe('addressing detection', () => {
     expect(matchAliasWithBoundary('王，刚进群', '王')).toBe(true);
     expect(matchAliasWithBoundary('𠮷，在吗', '𠮷')).toBe(true);
     expect(matchAliasWithBoundary('小𠮷子', '𠮷')).toBe(false);
+  });
+
+  it('b41.103: filters generic placeholders only on personaAliases while preserving verified QQ display names like AI/助手 and ignoring URL substrings', () => {
+    const merged = mergeBotAliases({
+      manualAliases: ['Bot', 'kiri'],
+      personaAliases: ['XiaoYuan', 'KIRI', 'persona', 'AI', '助手'],
+      selfDisplayName: 'AI',
+      verifiedDisplayNames: ['助手', '小鸢', 'XIAOYUAN'],
+    });
+    // Preserves manual alias even if generic ('Bot'), drops generic personaAliases ('persona', 'AI', '助手'),
+    // and keeps verified QQ display names/cards ('AI', '助手', '小鸢') while deduplicating case-insensitively.
+    expect(merged).toEqual(['Bot', 'kiri', 'XiaoYuan', 'AI', '助手', '小鸢']);
+
+    // Verified QQ name 'AI' matches case-insensitively on word boundary without matching inside 'openai'
+    const aiBoundaryMiss = detectAddressingSync({
+      message: makeMessage({
+        messageId: 'm-alias-openai',
+        segments: [{ type: 'text', text: 'openai 新模型效果如何' }],
+      }),
+      selfUserId: 'bot-1',
+      aliases: merged,
+    });
+    expect(aiBoundaryMiss.strength).toBe('none');
+    expect(aiBoundaryMiss.hasWeakSignal).toBe(false);
+
+    const aiBoundaryHit = detectAddressingSync({
+      message: makeMessage({
+        messageId: 'm-alias-ai-hit',
+        segments: [{ type: 'text', text: 'ai 过来帮忙看一下' }],
+      }),
+      selfUserId: 'bot-1',
+      aliases: merged,
+    });
+    expect(aiBoundaryHit.strength).toBe('weak');
+    expect(aiBoundaryHit.hasWeakSignal).toBe(true);
+    expect(aiBoundaryHit.signals.map((s) => s.detail)).toEqual(['AI']);
+
+    // Persona-only generic names without verified display names stay excluded
+    const personaOnly = mergeBotAliases({
+      personaAliases: ['AI', '助手', 'persona', '小鸢'],
+    });
+    expect(personaOnly).toEqual(['小鸢']);
+
+    // Case-insensitive match with boundary safety
+    const caseHit = detectAddressingSync({
+      message: makeMessage({
+        messageId: 'm-alias-case',
+        segments: [{ type: 'text', text: 'hey XIAOYUAN, can you check this?' }],
+      }),
+      selfUserId: 'bot-1',
+      aliases: merged,
+    });
+    expect(caseHit.strength).toBe('weak');
+    expect(caseHit.hasWeakSignal).toBe(true);
+    expect(caseHit.signals.map((s) => s.detail)).toEqual(['XiaoYuan']);
+
+    // Word-boundary protection: substring inside word or Han compound does not trigger
+    const substringMiss = detectAddressingSync({
+      message: makeMessage({
+        messageId: 'm-alias-sub',
+        segments: [{ type: 'text', text: 'myxiaoyuanapp / kirigamine / 小鸢妹' }],
+      }),
+      selfUserId: 'bot-1',
+      aliases: merged,
+    });
+    expect(substringMiss.strength).toBe('none');
+    expect(substringMiss.hasWeakSignal).toBe(false);
+    expect(substringMiss.signals).toEqual([]);
+
+    // URL containing alias must NOT count as calling the bot
+    const urlMiss = detectAddressingSync({
+      message: makeMessage({
+        messageId: 'm-alias-url',
+        segments: [{ type: 'text', text: '文档在这里 https://example.com/xiaoyuan/docs?k=kiri' }],
+      }),
+      selfUserId: 'bot-1',
+      aliases: merged,
+    });
+    expect(urlMiss.strength).toBe('none');
+    expect(urlMiss.hasWeakSignal).toBe(false);
+    expect(urlMiss.signals).toEqual([]);
   });
 });

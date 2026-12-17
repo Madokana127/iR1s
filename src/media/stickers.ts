@@ -745,6 +745,7 @@ export interface StickerLibraryServiceOptions {
   readonly collectionPolicy?: StickerCollectionPolicy;
   readonly replacementPolicy?: StickerReplacementPolicy;
   readonly allowedGroups?: ReadonlySet<string> | readonly string[];
+  readonly isGroupAllowed?: (groupId: string) => boolean;
   readonly knownBotIds?: ReadonlySet<string> | readonly string[];
   readonly selfUserId?: string | (() => string);
   readonly clock?: SimClock;
@@ -799,6 +800,7 @@ export class StickerLibraryService implements StickerSelector {
   private readonly replacementPolicy: StickerReplacementPolicy;
   private readonly selector: DefaultStickerSelector;
   private readonly allowedGroupsSet: ReadonlySet<string> | null;
+  private readonly isGroupAllowedFn: ((groupId: string) => boolean) | undefined;
   private readonly knownBotIdsSet: ReadonlySet<string>;
   private readonly selfUserId: string | (() => string) | undefined;
   private readonly clock: SimClock;
@@ -835,6 +837,7 @@ export class StickerLibraryService implements StickerSelector {
     this.replacementPolicy = options.replacementPolicy ?? new DefaultStickerReplacementPolicy();
     this.allowedGroupsSet =
       options.allowedGroups !== undefined ? new Set(options.allowedGroups) : null;
+    this.isGroupAllowedFn = options.isGroupAllowed;
     this.knownBotIdsSet =
       options.knownBotIds !== undefined ? new Set(options.knownBotIds) : new Set();
     this.selfUserId = options.selfUserId;
@@ -1184,7 +1187,9 @@ export class StickerLibraryService implements StickerSelector {
       }
 
       const inAllowedGroups =
-        this.allowedGroupsSet === null || this.allowedGroupsSet.has(event.groupId);
+        this.isGroupAllowedFn !== undefined
+          ? this.isGroupAllowedFn(event.groupId)
+          : this.allowedGroupsSet === null || this.allowedGroupsSet.has(event.groupId);
       const currentSelfId = this.resolveCurrentSelfUserId();
       const isSelf =
         event.isSelf === true ||

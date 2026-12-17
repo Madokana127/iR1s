@@ -937,4 +937,160 @@ describe('MemoryService', () => {
       },
     );
   });
+
+  it('honors persisted summary minIntervalMinutes after restart without blocking other groups or empty cleared tombstones', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-memory-restart-interval-`));
+    const dbPath = path.join(dir, 'bot.db');
+    const groupOther: MemoryGroupRef = { platform: 'onebot11', groupId: 'group-other' };
+    const config = memoryConfig({ summary: { minNewMessages: 3, minIntervalMinutes: 30 } });
+
+    const createService = (
+      store: SqliteStore,
+      clock: ManualClock,
+      chat: (request: LlmChatRequest) => Promise<LlmChatResponse>,
+    ): {
+      readonly ledger: BudgetLedger;
+      readonly logs: MemoryLogEntry[];
+      readonly requests: LlmChatRequest[];
+      readonly service: MemoryService;
+    } => {
+      const ledger = new BudgetLedger({ config: createDefaultBudgetConfig(), store, clock });
+      const logs: MemoryLogEntry[] = [];
+      const requests: LlmChatRequest[] = [];
+      const llmClient: LlmClient = {
+        provider: 'fake-memory-restart',
+        kind: 'openai',
+        model: 'fake-model',
+        chat: (request) => {
+          requests.push(request);
+          return chat(request);
+        },
+      };
+      const service = new MemoryService({
+        config,
+        store,
+        llmClient,
+        budgetLedger: ledger,
+        clock,
+        groups: [GROUP, groupOther],
+        onLog: (entry) => logs.push(entry),
+      });
+      return { ledger, logs, requests, service };
+    };
+
+    try {
+      const clock = new ManualClock(NOW);
+      const store1 = await SqliteStore.open({ path: dbPath });
+      try {
+        const run1 = createService(store1, clock, () =>
+          Promise.resolve(jsonResponse({ summary: '第一轮摘要' })),
+        );
+        await insertMessages(store1, 3, { prefix: 'restart-seed', groupId: GROUP.groupId });
+        expect(await run1.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect(run1.requests).toHaveLength(1);
+
+        // New messages arrive only 5 minutes after the first summary (within minIntervalMinutes=30).
+        await clock.advanceBy(5 * MINUTE_MS);
+        await insertMessages(store1, 3, { prefix: 'restart-early', groupId: GROUP.groupId });
+      } finally {
+        await store1.close();
+      }
+
+      // Reopen DB on a brand new MemoryService instance (simulating process restart).
+      const store2 = await SqliteStore.open({ path: dbPath });
+      try {
+        const budgetBeforeRestart = await store2.getBudgetUsage(
+          new BudgetLedger({
+            config: createDefaultBudgetConfig(),
+            store: store2,
+            clock,
+          }).getDayKey(),
+          MEMORY_BUDGET_GROUP_KEY,
+        );
+        const run2 = createService(store2, clock, (request) => {
+          const content =
+            typeof request.messages[0]?.content === 'string' ? request.messages[0].content : '';
+          if (content.includes('other-group')) {
+            return Promise.resolve(jsonResponse({ summary: '其他群摘要' }));
+          }
+          return Promise.resolve(jsonResponse({ summary: '第二轮合并摘要' }));
+        });
+
+        // Must skip GROUP because only 5 min elapsed since persisted summary.updatedAt.
+        expect(await run2.service.runDueOnce()).toEqual({ ran: false, outcome: 'nothing_due' });
+        expect(run2.requests).toHaveLength(0);
+        expect(
+          run2.logs.some(
+            (entry) => entry.event === 'skipped_interval' && entry.groupId === GROUP.groupId,
+          ),
+        ).toBe(true);
+        const budgetAfterSkip = await store2.getBudgetUsage(
+          run2.ledger.getDayKey(),
+          MEMORY_BUDGET_GROUP_KEY,
+        );
+        expect(budgetAfterSkip.globalUsedTokens).toBe(budgetBeforeRestart.globalUsedTokens);
+        expect(budgetAfterSkip.globalReservedTokens).toBe(0);
+
+        // Other group is unaffected and can summarize immediately.
+        await insertMessages(store2, 3, { prefix: 'other-group', groupId: groupOther.groupId });
+        expect(await run2.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect(run2.requests).toHaveLength(1);
+        expect((await store2.getGroupSummary(groupOther))?.summary).toBe('其他群摘要');
+
+        // Once the remaining 25 minutes pass (30 min total), GROUP resumes normally.
+        await clock.advanceBy(25 * MINUTE_MS);
+        expect(await run2.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect(run2.requests).toHaveLength(2);
+        const mergedContent = run2.requests[1]?.messages[0]?.content;
+        const mergedPrompt = typeof mergedContent === 'string' ? mergedContent : '';
+        expect(mergedPrompt).toContain('第一轮摘要');
+        expect(mergedPrompt).toContain('restart-early-0');
+        expect((await store2.getGroupSummary(GROUP))?.summary).toBe('第二轮合并摘要');
+
+        // Clear GROUP (writes empty tombstone summary with current updatedAt) and restart again.
+        await run2.service.clearGroup(GROUP.platform, GROUP.groupId);
+      } finally {
+        await store2.close();
+      }
+
+      await clock.advanceBy(1 * MINUTE_MS);
+      const store3 = await SqliteStore.open({ path: dbPath });
+      try {
+        const run3 = createService(store3, clock, () =>
+          Promise.resolve(jsonResponse({ summary: '清空后新摘要' })),
+        );
+
+        // Tombstone watermark prevents re-summarizing cleared history.
+        expect(await run3.service.runDueOnce()).toEqual({ ran: false, outcome: 'nothing_due' });
+        expect(run3.requests).toHaveLength(0);
+
+        // Fresh messages arriving after clear are NOT blocked by the empty tombstone's updatedAt.
+        await insertMessages(store3, 3, { prefix: 'after-clear-restart', groupId: GROUP.groupId });
+        expect(await run3.service.runDueOnce()).toEqual({
+          ran: true,
+          outcome: 'summary_written',
+        });
+        expect(run3.requests).toHaveLength(1);
+        const afterClearContent = run3.requests[0]?.messages[0]?.content;
+        const afterClearPrompt = typeof afterClearContent === 'string' ? afterClearContent : '';
+        expect(afterClearPrompt).toContain('after-clear-restart-0');
+        expect(afterClearPrompt).not.toContain('restart-early-0');
+        expect(afterClearPrompt).not.toContain('第二轮合并摘要');
+        expect((await store3.getGroupSummary(GROUP))?.summary).toBe('清空后新摘要');
+      } finally {
+        await store3.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

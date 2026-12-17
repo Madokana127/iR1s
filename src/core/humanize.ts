@@ -7,9 +7,13 @@ import { resolveReplyTargetMessageId } from './addressing.js';
 import type { ChatMessage, OutgoingMessage, Platform, Segment } from './events.js';
 import {
   buildOutgoingMessageFromReply,
+  collectKnownOtherBotIds,
+  collectKnownRawIdsForContext,
   getResolvedReplyTarget,
   isValidAtUserId,
   markResolvedReplyTarget,
+  sanitizeQqbotPlainText,
+  validateQqbotInteractionText,
   validateReplyMessages,
   type PlannedReplyItem,
   type RealMessageId,
@@ -881,6 +885,9 @@ export type AddressingPolicyConfig = Pick<
 
 export interface ApplyAddressingPolicyOptions {
   readonly items: readonly PlannedReplyItem[];
+  readonly platform?: Platform;
+  readonly triggerSenderUserId?: string;
+  readonly knownBotIds?: ReadonlySet<string> | readonly string[];
   readonly contextMessages?: readonly ChatMessage[];
   readonly triggerMessage?: ChatMessage;
   readonly isDirectMention?: boolean;
@@ -933,6 +940,33 @@ export function applyReplyAndAtPolicy(options: ApplyAddressingPolicyOptions): Pl
   const random = options.random ?? Math.random;
   const contextMessages = options.contextMessages ?? [];
   const isDirectMention = options.isDirectMention ?? false;
+  const effectivePlatform = options.platform ?? options.triggerMessage?.platform;
+  const effectiveTriggerSender = (
+    options.triggerSenderUserId ?? options.triggerMessage?.sender.userId
+  )?.trim();
+  const knownOtherBotIds =
+    effectivePlatform === 'qqbot'
+      ? collectKnownOtherBotIds({
+          contextMessages,
+          platform: 'qqbot',
+          ...(options.triggerMessage?.groupId !== undefined
+            ? { groupId: options.triggerMessage.groupId }
+            : {}),
+          selfUserId: '',
+          ...(options.knownBotIds !== undefined ? { knownBotIds: options.knownBotIds } : {}),
+        })
+      : new Set<string>();
+  const isQqbotNonTriggerKnownBot = (uid: string | undefined): boolean => {
+    if (effectivePlatform !== 'qqbot' || uid === undefined || uid.length === 0) {
+      return false;
+    }
+    return (
+      knownOtherBotIds.has(uid) &&
+      (effectiveTriggerSender === undefined ||
+        effectiveTriggerSender.length === 0 ||
+        uid !== effectiveTriggerSender)
+    );
+  };
 
   const allowedAtSet =
     options.allowedAtUserIds !== undefined && options.groupMemberIds !== undefined
@@ -954,14 +988,40 @@ export function applyReplyAndAtPolicy(options: ApplyAddressingPolicyOptions): Pl
   }
 
   return options.items.map((item, index) => {
+    const isInteraction = item.interaction === true;
     if (index > 0) {
-      // Strictly strip any non-anchor quote/@ so a burst has at most 1 anchor quote and 1 anchor @.
-      return { text: item.text };
+      // Strictly strip any non-anchor quote/@ on ordinary items so a burst has at most 1 anchor quote and 1 anchor @.
+      // Preserve interaction flag (and raw atUserId if present), and preserve qqbot non-trigger bot targets
+      // so validation explicitly rejects omitted/false interaction instead of silently stripping @.
+      const nonAnchorAt = item.atUserId?.trim();
+      const preserveNonAnchorBotTarget = !isInteraction && isQqbotNonTriggerKnownBot(nonAnchorAt);
+      return isInteraction
+        ? {
+            text: item.text,
+            interaction: true,
+            ...(item.atUserId !== undefined ? { atUserId: item.atUserId } : {}),
+          }
+        : preserveNonAnchorBotTarget
+          ? {
+              text: item.text,
+              atUserId: item.atUserId!,
+            }
+          : { text: item.text };
     }
+
+    const rawExplicitAt = item.atUserId?.trim();
+    const explicitAtId =
+      rawExplicitAt !== undefined && rawExplicitAt.length > 0 ? rawExplicitAt : undefined;
+    const explicitAtOtherThanTrigger =
+      explicitAtId !== undefined &&
+      options.triggerMessage !== undefined &&
+      explicitAtId !== options.triggerMessage.sender.userId;
 
     const candidateReplyId =
       item.replyToMessageId ??
-      (isDirectMention || options.triggerMessage !== undefined
+      (!isInteraction &&
+      !explicitAtOtherThanTrigger &&
+      (isDirectMention || options.triggerMessage !== undefined)
         ? options.triggerMessage?.messageId
         : undefined);
     const alreadyResolvedReply =
@@ -988,8 +1048,6 @@ export function applyReplyAndAtPolicy(options: ApplyAddressingPolicyOptions): Pl
       item.replyToMessageId !== undefined
         ? (targetAuthorId ?? options.triggerMessage?.sender.userId)
         : (options.triggerMessage?.sender.userId ?? targetAuthorId);
-    const candidateAtId =
-      item.atUserId ?? (isDirectMention || targetIsOlder ? fallbackAtId : undefined);
 
     const atProb = targetIsOlder
       ? cfg.atProbabilityWhenOlder
@@ -1006,14 +1064,22 @@ export function applyReplyAndAtPolicy(options: ApplyAddressingPolicyOptions): Pl
       }
     }
 
-    if (
-      candidateAtId !== undefined &&
-      candidateAtId !== 'all' &&
-      allowedAtSet.has(candidateAtId) &&
+    if (explicitAtId !== undefined) {
+      if (explicitAtId !== 'all' && allowedAtSet.has(explicitAtId)) {
+        finalAtId = explicitAtId;
+      } else if (isInteraction || isQqbotNonTriggerKnownBot(explicitAtId)) {
+        finalAtId = explicitAtId;
+      }
+    } else if (
+      !isInteraction &&
+      fallbackAtId !== undefined &&
+      fallbackAtId !== 'all' &&
+      !isQqbotNonTriggerKnownBot(fallbackAtId) &&
+      allowedAtSet.has(fallbackAtId) &&
       (replyEligible || atProb > 0)
     ) {
       if (rollProbability(atProb, random)) {
-        finalAtId = candidateAtId;
+        finalAtId = fallbackAtId;
       }
     }
 
@@ -1021,6 +1087,7 @@ export function applyReplyAndAtPolicy(options: ApplyAddressingPolicyOptions): Pl
       text: item.text,
       ...(finalReplyId !== undefined ? { replyToMessageId: finalReplyId } : {}),
       ...(finalAtId !== undefined ? { atUserId: finalAtId } : {}),
+      ...(isInteraction ? { interaction: true } : {}),
     };
     if (finalReplyId !== undefined && alreadyResolvedReply !== undefined) {
       markResolvedReplyTarget(resultItem, alreadyResolvedReply);
@@ -1072,6 +1139,7 @@ interface SegmentedUnit {
   readonly replyToMessageId?: string;
   readonly resolvedReplyId?: RealMessageId;
   readonly atUserId?: string;
+  readonly interaction?: boolean;
 }
 
 function coalesceSegmentedUnits(
@@ -1119,6 +1187,7 @@ function coalesceSegmentedUnits(
       ...(left.replyToMessageId !== undefined ? { replyToMessageId: left.replyToMessageId } : {}),
       ...(left.resolvedReplyId !== undefined ? { resolvedReplyId: left.resolvedReplyId } : {}),
       ...(left.atUserId !== undefined ? { atUserId: left.atUserId } : {}),
+      ...(left.interaction === true ? { interaction: true } : {}),
     });
   }
 
@@ -1228,14 +1297,23 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
   );
 
   // 2) Segment each reply item; preserve quote/@ only on the first split piece of that item.
+  // Explicit @ items must not be broken at sentence punctuation (only length-capped if overlong);
+  // interaction commands are kept intact as a single unit so validation enforces length/target atomically.
   const segmentedUnits: SegmentedUnit[] = [];
+  const effectiveMaxSegChars = Math.min(cfg.maxSegmentChars, maxMessageChars);
   preparedItems.forEach(({ item, resolvedId }, sourceIndex) => {
-    const pieces = segmentReplyText(item.text, {
-      enableSplit: cfg.enableSplit,
-      minSplitChars: cfg.minSplitChars,
-      minSegmentChars: cfg.minSegmentChars,
-      maxSegmentChars: Math.min(cfg.maxSegmentChars, maxMessageChars),
-    });
+    const hasExplicitAt = item.atUserId !== undefined && item.atUserId.trim().length > 0;
+    const pieces =
+      item.interaction === true
+        ? [item.text]
+        : hasExplicitAt
+          ? splitLongPieceWithoutSentencePunct(item.text, effectiveMaxSegChars, cfg.minSegmentChars)
+          : segmentReplyText(item.text, {
+              enableSplit: cfg.enableSplit,
+              minSplitChars: cfg.minSplitChars,
+              minSegmentChars: cfg.minSegmentChars,
+              maxSegmentChars: effectiveMaxSegChars,
+            });
 
     pieces.forEach((piece, pieceIdx) => {
       segmentedUnits.push({
@@ -1246,6 +1324,7 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
           : {}),
         ...(pieceIdx === 0 && resolvedId !== undefined ? { resolvedReplyId: resolvedId } : {}),
         ...(pieceIdx === 0 && item.atUserId !== undefined ? { atUserId: item.atUserId } : {}),
+        ...(pieceIdx === 0 && item.interaction === true ? { interaction: true } : {}),
       });
     });
   });
@@ -1275,23 +1354,30 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
   const uniqueItems: PlannedReplyItem[] = [];
   const pendingMetaBySource = new Map<
     number,
-    { replyToMessageId?: string; resolvedReplyId?: RealMessageId; atUserId?: string }
+    { replyToMessageId?: string; resolvedReplyId?: RealMessageId }
   >();
 
   for (const unit of boundedUnits) {
     const inheritedMeta = pendingMetaBySource.get(unit.sourceIndex);
     const effectiveReplyTo = unit.replyToMessageId ?? inheritedMeta?.replyToMessageId;
     const effectiveResolvedReply = unit.resolvedReplyId ?? inheritedMeta?.resolvedReplyId;
-    const effectiveAtUser = unit.atUserId ?? inheritedMeta?.atUserId;
+    const effectiveAtUser = unit.atUserId;
 
-    const historyDup = findSimilarMessage(unit.text, recentEntries, {
-      ngramSize: cfg.dedupNgramSize,
-      threshold: cfg.dedupSimilarityThreshold,
-      ...(targetPlatform !== undefined ? { targetPlatform } : {}),
-      ...(targetGroupId !== undefined ? { targetGroupId } : {}),
-      targetReplyToMessageId: effectiveReplyTo ?? '',
-      targetAtUserId: effectiveAtUser ?? '',
-    });
+    const skipHistoryDedup =
+      (options.isDirectMention === true || unit.interaction === true) &&
+      effectiveAtUser !== undefined &&
+      effectiveAtUser.trim().length > 0;
+
+    const historyDup = skipHistoryDedup
+      ? null
+      : findSimilarMessage(unit.text, recentEntries, {
+          ngramSize: cfg.dedupNgramSize,
+          threshold: cfg.dedupSimilarityThreshold,
+          ...(targetPlatform !== undefined ? { targetPlatform } : {}),
+          ...(targetGroupId !== undefined ? { targetGroupId } : {}),
+          targetReplyToMessageId: effectiveReplyTo ?? '',
+          targetAtUserId: effectiveAtUser ?? '',
+        });
     const inTurnDup =
       historyDup ??
       findSimilarMessage(unit.text, seenInTurn, {
@@ -1301,17 +1387,12 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
 
     if (inTurnDup !== null) {
       droppedDuplicates.push(inTurnDup);
-      if (
-        effectiveReplyTo !== undefined ||
-        effectiveResolvedReply !== undefined ||
-        effectiveAtUser !== undefined
-      ) {
+      if (effectiveReplyTo !== undefined || effectiveResolvedReply !== undefined) {
         pendingMetaBySource.set(unit.sourceIndex, {
           ...(effectiveReplyTo !== undefined ? { replyToMessageId: effectiveReplyTo } : {}),
           ...(effectiveResolvedReply !== undefined
             ? { resolvedReplyId: effectiveResolvedReply }
             : {}),
-          ...(effectiveAtUser !== undefined ? { atUserId: effectiveAtUser } : {}),
         });
       }
       continue;
@@ -1323,6 +1404,7 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
       text: unit.text,
       ...(effectiveReplyTo !== undefined ? { replyToMessageId: effectiveReplyTo } : {}),
       ...(effectiveAtUser !== undefined ? { atUserId: effectiveAtUser } : {}),
+      ...(unit.interaction === true ? { interaction: true } : {}),
     };
     if (effectiveResolvedReply !== undefined) {
       markResolvedReplyTarget(nextItem, effectiveResolvedReply);
@@ -1341,9 +1423,18 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
     };
   }
 
+  const effectiveTriggerSenderId =
+    options.validationContext?.triggerSenderUserId ?? options.triggerMessage?.sender.userId;
+  const effectiveKnownBotIds = options.validationContext?.knownBotIds;
+
   // 5) Apply probabilistic anchor-only quote & @ policy.
   const addressedItems = applyReplyAndAtPolicy({
     items: uniqueItems,
+    ...(targetPlatform !== undefined ? { platform: targetPlatform } : {}),
+    ...(effectiveTriggerSenderId !== undefined
+      ? { triggerSenderUserId: effectiveTriggerSenderId }
+      : {}),
+    ...(effectiveKnownBotIds !== undefined ? { knownBotIds: effectiveKnownBotIds } : {}),
     contextMessages,
     ...(options.triggerMessage !== undefined ? { triggerMessage: options.triggerMessage } : {}),
     ...(options.isDirectMention !== undefined ? { isDirectMention: options.isDirectMention } : {}),
@@ -1365,6 +1456,10 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
           platform: options.validationContext.platform,
           groupId: options.validationContext.groupId,
           selfUserId: options.validationContext.selfUserId,
+          ...(effectiveTriggerSenderId !== undefined
+            ? { triggerSenderUserId: effectiveTriggerSenderId }
+            : {}),
+          ...(effectiveKnownBotIds !== undefined ? { knownBotIds: effectiveKnownBotIds } : {}),
           contextMessages,
           ...(options.validationContext.allowedAtUserIds !== undefined
             ? { allowedAtUserIds: options.validationContext.allowedAtUserIds }
@@ -1385,6 +1480,10 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
           platform: targetPlatform ?? 'sim',
           groupId: targetGroupId ?? '',
           selfUserId: '',
+          ...(effectiveTriggerSenderId !== undefined
+            ? { triggerSenderUserId: effectiveTriggerSenderId }
+            : {}),
+          ...(effectiveKnownBotIds !== undefined ? { knownBotIds: effectiveKnownBotIds } : {}),
           contextMessages,
           maxMessages,
           maxMessageChars,
@@ -1409,7 +1508,10 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
         offendingIndices.add(v.messageIndex);
       }
     }
-    if (offendingIndices.size === 0) {
+    if (
+      offendingIndices.size === 0 ||
+      [...offendingIndices].some((idx) => workingItems[idx]?.interaction === true)
+    ) {
       break;
     }
     workingItems = workingItems.map((item, idx) => {
@@ -1446,7 +1548,94 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
     };
   }
 
-  const finalItems = validation.messages;
+  let finalItems: readonly ValidatedReplyItem[] = validation.messages;
+  if (validationContext.platform === 'qqbot') {
+    const knownRawIds = collectKnownRawIdsForContext({
+      selfUserId: validationContext.selfUserId,
+      groupId: validationContext.groupId,
+      ...(effectiveTriggerSenderId !== undefined
+        ? { triggerSenderUserId: effectiveTriggerSenderId }
+        : {}),
+      contextMessages,
+      ...(validationContext.allowedAtUserIds !== undefined
+        ? { allowedAtUserIds: validationContext.allowedAtUserIds }
+        : {}),
+      ...(validationContext.groupMemberIds !== undefined
+        ? { groupMemberIds: validationContext.groupMemberIds }
+        : {}),
+      ...(effectiveKnownBotIds !== undefined ? { knownBotIds: effectiveKnownBotIds } : {}),
+    });
+
+    const sanitizedFinal: ValidatedReplyItem[] = [];
+    for (let idx = 0; idx < finalItems.length; idx += 1) {
+      const item = finalItems[idx]!;
+      if (item.interaction === true) {
+        const check = validateQqbotInteractionText(item.text, { knownRawIds });
+        if (!check.ok) {
+          return {
+            segments: [],
+            plannedItems: [],
+            droppedDuplicates,
+            totalDelayMs: 0,
+            policyRejected: true,
+            policyViolations: [
+              {
+                kind: 'protocol_tag_forbidden',
+                messageIndex: idx,
+                detail: check.detail,
+              },
+            ],
+          };
+        }
+        sanitizedFinal.push(item);
+        continue;
+      }
+
+      const plain = sanitizeQqbotPlainText(item.text, { knownRawIds });
+      if (plain.sawAtAll) {
+        return {
+          segments: [],
+          plannedItems: [],
+          droppedDuplicates,
+          totalDelayMs: 0,
+          policyRejected: true,
+          policyViolations: [
+            {
+              kind: 'at_all_forbidden',
+              messageIndex: idx,
+              detail: `Message[${idx}] attempts to mention everyone (@all / @全体)`,
+            },
+          ],
+        };
+      }
+      if (plain.text.length === 0) {
+        return {
+          segments: [],
+          plannedItems: [],
+          droppedDuplicates,
+          totalDelayMs: 0,
+          policyRejected: true,
+          policyViolations: [
+            {
+              kind: 'empty_message_text',
+              messageIndex: idx,
+              detail: `Message[${idx}] became empty after stripping disallowed raw IDs or control tags`,
+            },
+          ],
+        };
+      }
+      const nextItem: ValidatedReplyItem = {
+        text: plain.text,
+        ...(item.replyToMessageId !== undefined ? { replyToMessageId: item.replyToMessageId } : {}),
+        ...(item.atUserId !== undefined ? { atUserId: item.atUserId } : {}),
+      };
+      if (item.replyToMessageId !== undefined) {
+        markResolvedReplyTarget(nextItem, item.replyToMessageId);
+      }
+      sanitizedFinal.push(nextItem);
+    }
+    finalItems = sanitizedFinal;
+  }
 
   // 7) Compute typing delays and build OutgoingMessage segments.
   let totalDelayMs = 0;

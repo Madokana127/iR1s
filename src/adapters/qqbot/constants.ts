@@ -44,6 +44,34 @@ export function buildQqbotGroupFilesPath(groupOpenId: string): string {
 
 const QQBOT_GROUP_MESSAGES_PATH_PATTERN = /^\/v2\/groups\/([^/?#]+)\/messages$/;
 const QQBOT_GROUP_FILES_PATH_PATTERN = /^\/v2\/groups\/([^/?#]+)\/files$/;
+const QQBOT_GROUP_OPENID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const QQBOT_MEMBER_OPENID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const QQBOT_FORBIDDEN_AT_ALL_MEMBER_IDS = new Set([
+  'all',
+  'everyone',
+  '全体',
+  '全体成员',
+  '所有人',
+]);
+
+export function isValidQqbotGroupOpenId(value: unknown): value is string {
+  return typeof value === 'string' && QQBOT_GROUP_OPENID_PATTERN.test(value);
+}
+
+/**
+ * Validates that `value` matches an official QQ Bot `member_openid` shape (non-empty
+ * alphanumeric/underscore/hyphen up to 128 chars, excluding numeric QQ numbers unless 32-char hex
+ * and excluding `@all` tokens).
+ */
+export function isValidQqbotMemberOpenId(value: unknown): value is string {
+  if (typeof value !== 'string' || !QQBOT_MEMBER_OPENID_PATTERN.test(value)) {
+    return false;
+  }
+  if (/^\d+$/.test(value) && value.length !== 32) {
+    return false;
+  }
+  return !QQBOT_FORBIDDEN_AT_ALL_MEMBER_IDS.has(value.trim().toLowerCase());
+}
 
 /**
  * Validates HTTP endpoint calls against strict read-only lock or allowlisted outbound group endpoints.
@@ -51,7 +79,11 @@ const QQBOT_GROUP_FILES_PATH_PATTERN = /^\/v2\/groups\/([^/?#]+)\/files$/;
 export function isAllowedQqbotHttpCall(
   method: 'GET' | 'POST' | 'DELETE',
   endpointPath: string,
-  options: { readonly allowSend: boolean; readonly allowedGroups?: ReadonlySet<string> },
+  options: {
+    readonly allowSend: boolean;
+    readonly allowedGroups?: ReadonlySet<string>;
+    readonly allowAllGroups?: boolean;
+  },
 ): boolean {
   const callKey = `${method} ${endpointPath}`;
   if (ALLOWED_QQBOT_READONLY_HTTP_CALLS.has(callKey)) {
@@ -73,6 +105,12 @@ export function isAllowedQqbotHttpCall(
     return false;
   }
   if (decodedGroupId.length === 0) {
+    return false;
+  }
+  if (
+    options.allowAllGroups === true &&
+    (!isValidQqbotGroupOpenId(decodedGroupId) || decodedGroupId !== rawGroupId)
+  ) {
     return false;
   }
   if (options.allowedGroups !== undefined && !options.allowedGroups.has(decodedGroupId)) {
@@ -167,6 +205,7 @@ export const DEFAULT_QQBOT_BINARY_UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_QQBOT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export const QQBOT_MSG_TYPE_TEXT = 0;
+export const QQBOT_MSG_TYPE_MARKDOWN = 2;
 export const QQBOT_MSG_TYPE_MEDIA = 7;
 export const QQBOT_MEDIA_FILE_TYPE_IMAGE = 1;
 
