@@ -63,7 +63,7 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 `AGENTS.md` 与 `CLAUDE.md` 的本节手动同步。先读[协作与验收](docs/agent-workflow.md)，开发与打包见[开发指南](DEVELOP.md)，阶段结论见[项目计划](docs/qq-bot-plan.md#4-里程碑)。
 
 - **架构**：独立 TypeScript / Node.js 工具。`sim` 和官方 `qqbot`（默认只读）接入统一事件模型，经群会话、门控、应答器和发送调度处理。`Store` 封装 `node:sqlite`；`src/llm` 封装 OpenAI 兼容与 Anthropic 提供方。LLBot / OneBot 无限期暂停。
-- **分工**：`conductor` 规划、派工、验收和关单；`executant` 写代码与测试；`critic` 只读复审冻结快照；`tuner` 仅在独立副本执行门禁、变异与还原。通过 Herdr 协作时先独立检查环境，再独立查询角色；每条命令分开执行。遇到实际权限拦截立即停工报告，不绕过。
+- **分工**：`conductor` 规划、派工、验收和关单（模型与客户端不固定）；`executant` 写代码与测试；`critic` 只读复审冻结快照；`tuner` 仅在独立副本执行门禁、变异与还原。通过 Herdr 协作时先独立检查环境，再独立查询角色；每条命令分开执行。遇到实际权限拦截立即停工报告，不绕过。
 - **工程**：严格 TypeScript、ESM、精简依赖。代码、注释、标识符与提交信息用英文，文档与用户提示用中文。兼容 Windows 和 macOS，路径用 `node:path`，npm scripts 不依赖特定 Shell。禁止复制 GPL/AGPL 源码。
 - **验证**：Node `^24.0.0 || >=26.0.0`。Herdr 中使用 fnm 时先执行 `export PATH="$FNM_MULTISHELL_PATH/bin:$PATH"`。安装依赖后运行 `npm run typecheck`、`npm run lint`、`npm run format:check`、`npm run build`、`npm test`。自动测试仅用合成数据、假模型和本地假服务。真实群聊长测由用户另行启动。
 - **边界**：禁止读取、搜索、打印或暂存 `config.local.yaml`、密钥及真实群数据。不得修改 `.beads`、`.claude`、`.codex`、`.cursor`、`.agents` 等工具配置。提交、推送和 Dolt 远端同步各需用户明确授权；子角色不得关单、提交、推送或执行 `rm -rf`。
