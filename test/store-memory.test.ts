@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,8 +73,8 @@ describe('migration 14 (memory tables)', () => {
       const first = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(first).toEqual({
         previousVersion: 13,
-        currentVersion: 17,
-        appliedVersions: [14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [14, 15, 16, 17, 18],
       });
 
       const tables = db
@@ -87,8 +88,8 @@ describe('migration 14 (memory tables)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 17,
-        currentVersion: 17,
+        previousVersion: 18,
+        currentVersion: 18,
         appliedVersions: [],
       });
     } finally {
@@ -114,8 +115,8 @@ describe('migration 14 (memory tables)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 14,
-        currentVersion: 17,
-        appliedVersions: [15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [15, 16, 17, 18],
       });
 
       const columns = db
@@ -394,6 +395,27 @@ describe('forget / remember', () => {
         note: '喜欢猫',
         updatedAt: 1_000,
       });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g1',
+        content: '叫小明',
+        vector: new Float32Array([0.1, 0.2]),
+        updatedAt: 1_000,
+      });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g1',
+        content: '喜欢猫',
+        vector: new Float32Array([0.3, 0.4]),
+        updatedAt: 1_000,
+      });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g2',
+        content: '叫小明',
+        vector: new Float32Array([0.5, 0.6]),
+        updatedAt: 1_000,
+      });
 
       expect(
         await store.isMemoryOptedOut!({ platform: 'onebot11', groupId: 'g1', userId: 'u1' }),
@@ -405,6 +427,29 @@ describe('forget / remember', () => {
         userId: 'u1',
       });
       expect(forgotten).toEqual({ deletedNotes: 1 });
+      const forgottenNoteHash = createHash('sha256').update('叫小明', 'utf8').digest('hex');
+      const keptNoteHash = createHash('sha256').update('喜欢猫', 'utf8').digest('hex');
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          contentHash: forgottenNoteHash,
+        }),
+      ).toBeNull();
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          contentHash: keptNoteHash,
+        }),
+      ).not.toBeNull();
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g2',
+          contentHash: forgottenNoteHash,
+        }),
+      ).not.toBeNull();
       expect(
         await store.isMemoryOptedOut!({ platform: 'onebot11', groupId: 'g1', userId: 'u1' }),
       ).toBe(true);
@@ -488,9 +533,38 @@ describe('clearGroupMemory', () => {
         updatedAt: 1_000,
       });
       await store.forgetMemberMemory!({ platform: 'onebot11', groupId: 'g1', userId: 'u1' });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g1',
+        content: 'A 群摘要',
+        vector: new Float32Array([1, 2]),
+        updatedAt: 1_000,
+      });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g2',
+        content: 'A 群摘要',
+        vector: new Float32Array([3, 4]),
+        updatedAt: 1_000,
+      });
 
       const cleared = await store.clearGroupMemory!({ platform: 'onebot11', groupId: 'g1' });
       expect(cleared).toEqual({ deletedSummary: 1, deletedNotes: 1 });
+      const clearedEmbeddingHash = createHash('sha256').update('A 群摘要', 'utf8').digest('hex');
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          contentHash: clearedEmbeddingHash,
+        }),
+      ).toBeNull();
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g2',
+          contentHash: clearedEmbeddingHash,
+        }),
+      ).not.toBeNull();
 
       expect(await store.getGroupSummary!({ platform: 'onebot11', groupId: 'g1' })).toBeNull();
       expect(await store.listMemberNotes!({ platform: 'onebot11', groupId: 'g1' })).toEqual([]);

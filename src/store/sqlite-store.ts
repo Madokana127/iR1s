@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue, type SQLOutputValue } from 'node:sqlite';
@@ -27,9 +28,11 @@ import {
   type ClearGroupMemoryParams,
   type ClearGroupMemoryResult,
   type CountMessagesAfterOptions,
+  type EmbeddingRecord,
   type EnrichStickerMetadataInput,
   type ExtensionApprovalRecord,
   type ForgetMemberMemoryResult,
+  type GetEmbeddingParams,
   type GetGroupSessionGenerationParams,
   type GetGroupStateParams,
   type GetGroupSummaryParams,
@@ -66,6 +69,7 @@ import {
   type ReserveBudgetResult,
   type ResetGroupSessionParams,
   type ResetGroupSessionResult,
+  type SearchEmbeddingsParams,
   type SearchTextOptions,
   type SettleBudgetParams,
   type StickerLibraryStats,
@@ -75,6 +79,7 @@ import {
   type TryConsumeDailySendSlotResult,
   type UpdateMessageParams,
   type UpdateMessageResult,
+  type UpsertEmbeddingParams,
   type UpsertGroupSummaryParams,
   type UpsertMediaInput,
   type UpsertMemberNoteParams,
@@ -125,6 +130,23 @@ function requireMemoryKey(value: string, field: string): string {
   }
   if (value.length === 0) {
     throw new RangeError(`${field} must not be empty`);
+  }
+  return value;
+}
+
+function requirePlatformValue(value: Platform, field: string): Platform {
+  if (!isPlatform(value)) {
+    throw new TypeError(`${field} must be a valid platform`);
+  }
+  return value;
+}
+
+function requireEmbeddingContentHash(value: string): string {
+  if (typeof value !== 'string') {
+    throw new TypeError('contentHash must be a string');
+  }
+  if (!/^[0-9a-f]{64}$/.test(value)) {
+    throw new RangeError('contentHash must be a 64-character lowercase SHA-256 hex digest');
   }
   return value;
 }
@@ -473,6 +495,55 @@ function rowToMessageMediaRecord(row: Record<string, SQLOutputValue>): MessageMe
     hash: requireString(row, 'hash'),
     createdAt: requireNumber(row, 'created_at'),
     media,
+  };
+}
+
+const FLOAT32_BYTE_LENGTH = Float32Array.BYTES_PER_ELEMENT;
+
+function encodeEmbeddingVector(vector: Float32Array): Buffer {
+  const buffer = Buffer.allocUnsafe(vector.length * FLOAT32_BYTE_LENGTH);
+  let offset = 0;
+  for (const value of vector) {
+    buffer.writeFloatLE(value, offset);
+    offset += FLOAT32_BYTE_LENGTH;
+  }
+  return buffer;
+}
+
+function decodeEmbeddingVector(raw: SQLOutputValue | undefined): Float32Array | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (!(raw instanceof Uint8Array)) {
+    throw new Error(`Expected BLOB column "vector_blob", got ${typeof raw}`);
+  }
+  if (raw.byteLength % FLOAT32_BYTE_LENGTH !== 0) {
+    throw new Error(`Invalid embeddings.vector_blob byte length: ${raw.byteLength}`);
+  }
+  const buffer = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+  const vector = new Float32Array(raw.byteLength / FLOAT32_BYTE_LENGTH);
+  for (let index = 0; index < vector.length; index += 1) {
+    vector[index] = buffer.readFloatLE(index * FLOAT32_BYTE_LENGTH);
+  }
+  return vector;
+}
+
+function rowToEmbeddingRecord(row: Record<string, SQLOutputValue>): EmbeddingRecord {
+  const rawDimensions = row['dimensions'];
+  return {
+    id: requireNumber(row, 'id'),
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    contentHash: requireString(row, 'content_hash'),
+    content: requireString(row, 'content'),
+    vector: decodeEmbeddingVector(row['vector_blob']),
+    model: optionalString(row, 'model'),
+    dimensions:
+      rawDimensions === null || rawDimensions === undefined
+        ? null
+        : requireNumber(row, 'dimensions'),
+    createdAt: requireNumber(row, 'created_at'),
+    updatedAt: requireNumber(row, 'updated_at'),
   };
 }
 
@@ -1468,6 +1539,110 @@ export class SqliteStore implements Store {
         .get(hash);
 
       return row !== undefined ? rowToMediaRecord(row) : null;
+    });
+  }
+
+  upsertEmbedding(params: UpsertEmbeddingParams): Promise<EmbeddingRecord> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = requirePlatformValue(params.platform, 'platform');
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const content = requireMemoryKey(params.content, 'content');
+        if (!(params.vector instanceof Float32Array)) {
+          throw new TypeError('vector must be a Float32Array');
+        }
+        const contentHash = createHash('sha256').update(content, 'utf8').digest('hex');
+        const vectorBlob = encodeEmbeddingVector(params.vector);
+        const now = Date.now();
+        const createdAt =
+          params.createdAt === undefined
+            ? now
+            : requireSafeNonNegativeInteger(params.createdAt, 'createdAt');
+        const updatedAt =
+          params.updatedAt === undefined
+            ? now
+            : requireSafeNonNegativeInteger(params.updatedAt, 'updatedAt');
+
+        this.db
+          .prepare(
+            `
+            INSERT INTO embeddings (
+              platform, group_id, content_hash, content, vector_blob, model, dimensions,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(platform, group_id, content_hash) DO UPDATE SET
+              content = excluded.content,
+              vector_blob = excluded.vector_blob,
+              model = excluded.model,
+              dimensions = excluded.dimensions,
+              updated_at = excluded.updated_at
+          `,
+          )
+          .run(
+            platform,
+            groupId,
+            contentHash,
+            content,
+            vectorBlob,
+            params.model ?? null,
+            params.vector.length,
+            createdAt,
+            updatedAt,
+          );
+
+        const row = this.db
+          .prepare(
+            `
+            SELECT
+              id, platform, group_id, content_hash, content, vector_blob, model, dimensions,
+              created_at, updated_at
+            FROM embeddings
+            WHERE platform = ? AND group_id = ? AND content_hash = ?
+          `,
+          )
+          .get(platform, groupId, contentHash);
+        if (row === undefined) {
+          throw new Error(`Failed to read back upserted embedding record: ${contentHash}`);
+        }
+        return rowToEmbeddingRecord(row);
+      }),
+    );
+  }
+
+  getEmbedding(params: GetEmbeddingParams): Promise<EmbeddingRecord | null> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const contentHash = requireEmbeddingContentHash(params.contentHash);
+      const row = this.db
+        .prepare(
+          `
+          SELECT
+            id, platform, group_id, content_hash, content, vector_blob, model, dimensions,
+            created_at, updated_at
+          FROM embeddings
+          WHERE platform = ? AND group_id = ? AND content_hash = ?
+        `,
+        )
+        .get(platform, groupId, contentHash);
+      return row !== undefined ? rowToEmbeddingRecord(row) : null;
+    });
+  }
+
+  searchEmbeddings(params: SearchEmbeddingsParams): Promise<readonly EmbeddingRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      requirePlatformValue(params.platform, 'platform');
+      requireMemoryKey(params.groupId, 'groupId');
+      if (!(params.queryVector instanceof Float32Array)) {
+        throw new TypeError('queryVector must be a Float32Array');
+      }
+      if (params.limit !== undefined && (!Number.isInteger(params.limit) || params.limit < 0)) {
+        throw new RangeError(`limit must be a non-negative integer, got: ${params.limit}`);
+      }
+      // Reserved for M9-2 semantic ranking; parameters are validated now to freeze the API.
+      return [];
     });
   }
 
@@ -2991,9 +3166,25 @@ export class SqliteStore implements Store {
         const groupId = requireMemoryKey(params.groupId, 'groupId');
         const userId = requireMemoryKey(params.userId, 'userId');
 
+        const noteRow = this.db
+          .prepare(
+            'SELECT note FROM member_notes WHERE platform = ? AND group_id = ? AND user_id = ?',
+          )
+          .get(platform, groupId, userId);
+        const noteText = noteRow === undefined ? null : requireString(noteRow, 'note');
+
         const deleted = this.db
           .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ? AND user_id = ?')
           .run(platform, groupId, userId);
+
+        if (noteText !== null && noteText.length > 0) {
+          const noteContentHash = createHash('sha256').update(noteText, 'utf8').digest('hex');
+          this.db
+            .prepare(
+              'DELETE FROM embeddings WHERE platform = ? AND group_id = ? AND content_hash = ?',
+            )
+            .run(platform, groupId, noteContentHash);
+        }
 
         this.db
           .prepare(
@@ -3050,6 +3241,10 @@ export class SqliteStore implements Store {
 
         const notes = this.db
           .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ?')
+          .run(platform, groupId);
+
+        this.db
+          .prepare('DELETE FROM embeddings WHERE platform = ? AND group_id = ?')
           .run(platform, groupId);
 
         const maxRow = this.db

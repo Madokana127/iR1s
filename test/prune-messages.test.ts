@@ -375,7 +375,7 @@ describe('pruneMessages', () => {
         pruneMessages(missingTriggerPath, CUTOFF, () => Promise.resolve(true)),
       ).rejects.toMatchObject({ reason: 'unsupported_database' });
 
-      for (const badVersion of [15, 16, PRUNE_MESSAGES_SUPPORTED_USER_VERSION + 1]) {
+      for (const badVersion of [15, 16, 17, PRUNE_MESSAGES_SUPPORTED_USER_VERSION + 1]) {
         const wrongVerDir = path.join(temp.dir, `bad-ver-${badVersion}`);
         mkdirSync(wrongVerDir, { recursive: true });
         const wrongVerPath = createMigratedDb(wrongVerDir);

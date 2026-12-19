@@ -38,7 +38,13 @@ export type ReadOnlyMemorySnapshotResult =
 const DEFAULT_READONLY_BUSY_TIMEOUT_MS = 500;
 const SQLITE_HEADER_MAGIC = 'SQLite format 3\0';
 const SQLITE_HEADER_PROBE_BYTES = 20;
-const MEMORY_TABLES = ['group_summaries', 'member_notes', 'memory_optout', 'memory_usage'] as const;
+const MEMORY_TABLES = [
+  'group_summaries',
+  'member_notes',
+  'memory_optout',
+  'memory_usage',
+  'embeddings',
+] as const;
 
 function getErrnoCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
@@ -212,8 +218,11 @@ export async function readMemorySnapshotReadOnly(
     db = new DatabaseSync(openTarget, { readOnly: true, timeout: busyTimeoutMs });
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 
+    const tablePlaceholders = MEMORY_TABLES.map(() => '?').join(', ');
     const tableRows = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?, ?)")
+      .prepare(
+        `SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (${tablePlaceholders})`,
+      )
       .all(...MEMORY_TABLES);
     const presentTables = new Set(tableRows.map((row) => requireString(row, 'name')));
     if (MEMORY_TABLES.some((table) => !presentTables.has(table))) {

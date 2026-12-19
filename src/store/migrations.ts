@@ -389,6 +389,27 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 18,
+    name: 'create_embeddings',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS embeddings (
+          id INTEGER PRIMARY KEY,
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          content TEXT NOT NULL,
+          vector_blob BLOB,
+          model TEXT,
+          dimensions INTEGER,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          UNIQUE(platform, group_id, content_hash)
+        );
+      `);
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

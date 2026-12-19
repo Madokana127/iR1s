@@ -465,6 +465,52 @@ export interface MessageWithId extends ChatMessage {
   readonly id: number;
 }
 
+export interface EmbeddingRecord {
+  /** `embeddings.id` (monotonic auto-increment). */
+  readonly id: number;
+  readonly platform: Platform;
+  readonly groupId: string;
+  /** Lowercase hex SHA-256 digest of `content`. */
+  readonly contentHash: string;
+  readonly content: string;
+  /** Decoded float32 vector, or null when the stored row has no vector blob. */
+  readonly vector: Float32Array | null;
+  readonly model: string | null;
+  readonly dimensions: number | null;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly createdAt: number;
+  /** Unix epoch timestamp in milliseconds. */
+  readonly updatedAt: number;
+}
+
+export interface UpsertEmbeddingParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly content: string;
+  /** Vector encoded as little-endian float32 values into `vector_blob`. */
+  readonly vector: Float32Array;
+  readonly model?: string | null;
+  /** Unix epoch timestamp in milliseconds. Defaults to current time on initial insert. */
+  readonly createdAt?: number;
+  /** Unix epoch timestamp in milliseconds. Defaults to current time. */
+  readonly updatedAt?: number;
+}
+
+export interface GetEmbeddingParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  /** Lowercase hex SHA-256 digest of the embedded content. */
+  readonly contentHash: string;
+}
+
+export interface SearchEmbeddingsParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly queryVector: Float32Array;
+  readonly limit?: number;
+  readonly model?: string | null;
+}
+
 export interface Store {
   /** Idempotently inserts a chat message keyed by (platform, groupId, messageId). */
   insertMessage(message: ChatMessage): Promise<InsertMessageResult>;
@@ -630,16 +676,20 @@ export interface Store {
   /** Lists opt-out records for one group ordered by user ID, optionally filtered by `userIds`. */
   listMemoryOptOuts?(params: MemoryGroupQueryParams): Promise<readonly MemoryOptOutRecord[]>;
 
-  /** Deletes the member's note and records the opt-out in one transaction. */
+  /**
+   * Deletes the member's note and any group-scoped embedding for that note content, and
+   * records the opt-out in one transaction.
+   */
   forgetMemberMemory?(params: MemoryMemberParams): Promise<ForgetMemberMemoryResult>;
 
   /** Clears an opt-out record (the deleted note is not restored). Returns true when one existed. */
   rememberMember?(params: MemoryMemberParams): Promise<boolean>;
 
   /**
-   * Deletes the group summary and all member notes of the group in one transaction (opt-outs
-   * stay). When the group still has messages an empty tombstone summary keeps the covered
-   * watermark at the newest message ID so cleared history cannot be summarized again.
+   * Deletes the group summary, all member notes and cached embeddings of the group in one
+   * transaction (opt-outs stay). When the group still has messages an empty tombstone summary
+   * keeps the covered watermark at the newest message ID so cleared history cannot be
+   * summarized again.
    */
   clearGroupMemory?(params: ClearGroupMemoryParams): Promise<ClearGroupMemoryResult>;
 
@@ -670,6 +720,15 @@ export interface Store {
     afterId: number,
     limit: number,
   ): Promise<readonly MessageWithId[]>;
+
+  /** Inserts or updates a group-scoped cached embedding keyed by the SHA-256 hash of `content`. */
+  upsertEmbedding?(params: UpsertEmbeddingParams): Promise<EmbeddingRecord>;
+
+  /** Fetches a group-scoped cached embedding by its SHA-256 content hash, or null when absent. */
+  getEmbedding?(params: GetEmbeddingParams): Promise<EmbeddingRecord | null>;
+
+  /** Semantic search placeholder for M9-2; currently always returns an empty list. */
+  searchEmbeddings?(params: SearchEmbeddingsParams): Promise<readonly EmbeddingRecord[]>;
 
   /** Closes underlying storage resources. */
   close(): Promise<void>;

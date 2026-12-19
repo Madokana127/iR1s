@@ -1517,7 +1517,7 @@ describe('M8-2 persona version history isolation across two groups and restart',
 
         const checkUpgradeDb = new DatabaseSync(dbPath, { readOnly: true });
         try {
-          expect(readUserVersion(checkUpgradeDb)).toBe(17);
+          expect(readUserVersion(checkUpgradeDb)).toBe(18);
         } finally {
           checkUpgradeDb.close();
         }

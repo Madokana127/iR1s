@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -83,10 +84,10 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 0,
-        currentVersion: 17,
-        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
       });
-      expect(readUserVersion(db)).toBe(17);
+      expect(readUserVersion(db)).toBe(18);
 
       const tables = db
         .prepare("SELECT name FROM sqlite_master WHERE type IN ('table') ORDER BY name")
@@ -106,6 +107,29 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       expect(tables).toContain('group_session_resets');
       expect(tables).toContain('daily_send_counts');
       expect(tables).toContain('extension_approvals');
+      expect(tables).toContain('embeddings');
+
+      const embeddingColumns = db
+        .prepare('PRAGMA table_info(embeddings)')
+        .all()
+        .map((row) => ({
+          name: row['name'],
+          type: row['type'],
+          notnull: row['notnull'],
+          pk: row['pk'],
+        }));
+      expect(embeddingColumns).toEqual([
+        { name: 'id', type: 'INTEGER', notnull: 0, pk: 1 },
+        { name: 'platform', type: 'TEXT', notnull: 1, pk: 0 },
+        { name: 'group_id', type: 'TEXT', notnull: 1, pk: 0 },
+        { name: 'content_hash', type: 'TEXT', notnull: 1, pk: 0 },
+        { name: 'content', type: 'TEXT', notnull: 1, pk: 0 },
+        { name: 'vector_blob', type: 'BLOB', notnull: 0, pk: 0 },
+        { name: 'model', type: 'TEXT', notnull: 0, pk: 0 },
+        { name: 'dimensions', type: 'INTEGER', notnull: 0, pk: 0 },
+        { name: 'created_at', type: 'INTEGER', notnull: 1, pk: 0 },
+        { name: 'updated_at', type: 'INTEGER', notnull: 1, pk: 0 },
+      ]);
     } finally {
       db.close();
     }
@@ -126,8 +150,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 17,
-        currentVersion: 17,
+        previousVersion: 18,
+        currentVersion: 18,
         appliedVersions: [],
       });
 
@@ -163,8 +187,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const upgradeResult = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgradeResult).toEqual({
         previousVersion: 1,
-        currentVersion: 17,
-        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
       });
 
       const ftsHit = db
@@ -211,8 +235,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
       const upgraded = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(upgraded).toEqual({
         previousVersion: 2,
-        currentVersion: 17,
-        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
       });
       const row = db
         .prepare(
@@ -241,8 +265,8 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const upgraded = runMigrations(v3Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 3,
-          currentVersion: 17,
-          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+          currentVersion: 18,
+          appliedVersions: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
         });
 
         const tables = v3Db
@@ -383,13 +407,13 @@ describe('SQLite migrations (PRAGMA user_version)', () => {
         const olderResult = runMigrations(older, DEFAULT_MIGRATIONS.slice(0, 1));
         expect(newerResult).toEqual({
           previousVersion: 0,
-          currentVersion: 17,
-          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+          currentVersion: 18,
+          appliedVersions: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
         });
         expect(olderResult.appliedVersions).toEqual([]);
-        expect(olderResult.currentVersion).toBe(17);
-        expect(readUserVersion(newer)).toBe(17);
-        expect(readUserVersion(older)).toBe(17);
+        expect(olderResult.currentVersion).toBe(18);
+        expect(readUserVersion(newer)).toBe(18);
+        expect(readUserVersion(older)).toBe(18);
       } finally {
         older.close();
         newer.close();
@@ -568,6 +592,123 @@ describe('SqliteStore on :memory:', () => {
 
       expect(await api.getMedia('sha256-cat')).toEqual(reupserted);
       expect(await api.getMedia('missing')).toBeNull();
+
+      // Embedding cache: SHA-256 content hash, little-endian float32 round-trip, upsert, stub search
+      const embeddingContent = '向量检索测试内容';
+      const expectedEmbeddingHash = createHash('sha256')
+        .update(embeddingContent, 'utf8')
+        .digest('hex');
+      const firstEmbedding = await api.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'group-100',
+        content: embeddingContent,
+        vector: new Float32Array([0.5, -1.25, 3.75, 0]),
+        model: 'text-embedding-3-small',
+        createdAt: 1765000011000,
+        updatedAt: 1765000011000,
+      });
+      expect(firstEmbedding).toEqual({
+        id: 1,
+        platform: 'onebot11',
+        groupId: 'group-100',
+        contentHash: expectedEmbeddingHash,
+        content: embeddingContent,
+        vector: new Float32Array([0.5, -1.25, 3.75, 0]),
+        model: 'text-embedding-3-small',
+        dimensions: 4,
+        createdAt: 1765000011000,
+        updatedAt: 1765000011000,
+      });
+      expect(typeof firstEmbedding.createdAt).toBe('number');
+      expect(firstEmbedding.vector).toBeInstanceOf(Float32Array);
+      expect(Array.from(firstEmbedding.vector ?? [])).toEqual([0.5, -1.25, 3.75, 0]);
+      expect(
+        await api.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          contentHash: expectedEmbeddingHash,
+        }),
+      ).toEqual(firstEmbedding);
+      expect(
+        await api.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-200',
+          contentHash: expectedEmbeddingHash,
+        }),
+      ).toBeNull();
+      expect(
+        await api.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          contentHash: '0'.repeat(64),
+        }),
+      ).toBeNull();
+      expect(
+        await api.searchEmbeddings!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          queryVector: new Float32Array([1, 2, 3, 4]),
+          limit: 5,
+        }),
+      ).toEqual([]);
+
+      const updatedEmbedding = await api.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'group-100',
+        content: embeddingContent,
+        vector: new Float32Array([1.5, -2.5]),
+        model: null,
+        createdAt: 1765000099999,
+        updatedAt: 1765000012000,
+      });
+      expect(updatedEmbedding).toEqual({
+        id: firstEmbedding.id,
+        platform: 'onebot11',
+        groupId: 'group-100',
+        contentHash: expectedEmbeddingHash,
+        content: embeddingContent,
+        vector: new Float32Array([1.5, -2.5]),
+        model: null,
+        dimensions: 2,
+        createdAt: 1765000011000,
+        updatedAt: 1765000012000,
+      });
+
+      // Same content in another group is stored independently and cannot be read across groups.
+      const otherGroupEmbedding = await api.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'group-200',
+        content: embeddingContent,
+        vector: new Float32Array([8.5]),
+        model: 'text-embedding-3-small',
+        createdAt: 1765000013000,
+        updatedAt: 1765000013000,
+      });
+      expect(otherGroupEmbedding.id).not.toBe(firstEmbedding.id);
+      expect(otherGroupEmbedding.groupId).toBe('group-200');
+      expect(
+        await api.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          contentHash: expectedEmbeddingHash,
+        }),
+      ).toEqual(updatedEmbedding);
+
+      await expect(
+        api.upsertEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          content: '',
+          vector: new Float32Array([1]),
+        }),
+      ).rejects.toThrow(/content/);
+      await expect(
+        api.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          contentHash: 'short',
+        }),
+      ).rejects.toThrow(/contentHash/);
 
       // Official QQ Bot message with omitted sender.nickname must insert and round-trip consistently
       const qqBotWithoutNickname: ChatMessage = {
@@ -1517,10 +1658,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res8 = runMigrations(dupDb, DEFAULT_MIGRATIONS);
         expect(res8).toEqual({
           previousVersion: 7,
-          currentVersion: 17,
-          appliedVersions: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17],
+          currentVersion: 18,
+          appliedVersions: [8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
         });
-        expect(readUserVersion(dupDb)).toBe(17);
+        expect(readUserVersion(dupDb)).toBe(18);
         const preserved = dupDb
           .prepare('SELECT sender_is_bot FROM messages WHERE message_id = ?')
           .get('m-dup-1') as { sender_is_bot: number } | undefined;
@@ -1541,8 +1682,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res9 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res9).toEqual({
         previousVersion: 8,
-        currentVersion: 17,
-        appliedVersions: [9, 10, 11, 12, 13, 14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
       });
       // Idempotent re-run
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
@@ -1628,8 +1769,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       const res10 = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(res10).toEqual({
         previousVersion: 9,
-        currentVersion: 17,
-        appliedVersions: [10, 11, 12, 13, 14, 15, 16, 17],
+        currentVersion: 18,
+        appliedVersions: [10, 11, 12, 13, 14, 15, 16, 17, 18],
       });
       expect(runMigrations(db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
     } finally {
@@ -1864,10 +2005,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const res13 = runMigrations(v12Db, DEFAULT_MIGRATIONS);
         expect(res13).toEqual({
           previousVersion: 12,
-          currentVersion: 17,
-          appliedVersions: [13, 14, 15, 16, 17],
+          currentVersion: 18,
+          appliedVersions: [13, 14, 15, 16, 17, 18],
         });
-        expect(readUserVersion(v12Db)).toBe(17);
+        expect(readUserVersion(v12Db)).toBe(18);
         expect(runMigrations(v12Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
       } finally {
         v12Db.close();
@@ -2019,10 +2160,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const upgraded = runMigrations(v15Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 15,
-          currentVersion: 17,
-          appliedVersions: [16, 17],
+          currentVersion: 18,
+          appliedVersions: [16, 17, 18],
         });
-        expect(readUserVersion(v15Db)).toBe(17);
+        expect(readUserVersion(v15Db)).toBe(18);
         expect(runMigrations(v15Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
 
         const columns = v15Db
@@ -2051,8 +2192,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const idemRes = runMigrations(idempotentDb, DEFAULT_MIGRATIONS);
         expect(idemRes).toEqual({
           previousVersion: 15,
-          currentVersion: 17,
-          appliedVersions: [16, 17],
+          currentVersion: 18,
+          appliedVersions: [16, 17, 18],
         });
       } finally {
         idempotentDb.close();
@@ -2456,10 +2597,10 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const upgraded = runMigrations(v16Db, DEFAULT_MIGRATIONS);
         expect(upgraded).toEqual({
           previousVersion: 16,
-          currentVersion: 17,
-          appliedVersions: [17],
+          currentVersion: 18,
+          appliedVersions: [17, 18],
         });
-        expect(readUserVersion(v16Db)).toBe(17);
+        expect(readUserVersion(v16Db)).toBe(18);
         expect(runMigrations(v16Db, DEFAULT_MIGRATIONS).appliedVersions).toEqual([]);
 
         const legacyRows = v16Db
@@ -2483,8 +2624,8 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
         const partialRes = runMigrations(partialDb, DEFAULT_MIGRATIONS);
         expect(partialRes).toEqual({
           previousVersion: 16,
-          currentVersion: 17,
-          appliedVersions: [17],
+          currentVersion: 18,
+          appliedVersions: [17, 18],
         });
       } finally {
         partialDb.close();
