@@ -580,6 +580,49 @@ export const SemanticRetrievalSchema = z
   .default({ ...DEFAULT_SEMANTIC_RETRIEVAL });
 export type SemanticRetrievalConfig = z.infer<typeof SemanticRetrievalSchema>;
 
+export const DEFAULT_SOCIAL_DECISION = {
+  enabled: false,
+  maxContextMessages: 10,
+  maxContextChars: 2_000,
+  maxOutputTokens: 192,
+  timeoutMs: 3_000,
+} as const;
+
+export const SocialDecisionSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_SOCIAL_DECISION.enabled),
+    maxContextMessages: boundedIntSchema({
+      label: 'behavior.socialDecision.maxContextMessages',
+      min: 2,
+      max: 30,
+      defaultValue: DEFAULT_SOCIAL_DECISION.maxContextMessages,
+      unitHint: '条',
+    }),
+    maxContextChars: boundedIntSchema({
+      label: 'behavior.socialDecision.maxContextChars',
+      min: 200,
+      max: 8_000,
+      defaultValue: DEFAULT_SOCIAL_DECISION.maxContextChars,
+      unitHint: '字符',
+    }),
+    maxOutputTokens: boundedIntSchema({
+      label: 'behavior.socialDecision.maxOutputTokens',
+      min: 64,
+      max: 512,
+      defaultValue: DEFAULT_SOCIAL_DECISION.maxOutputTokens,
+      unitHint: 'token',
+    }),
+    timeoutMs: boundedIntSchema({
+      label: 'behavior.socialDecision.timeoutMs',
+      min: 100,
+      max: 30_000,
+      defaultValue: DEFAULT_SOCIAL_DECISION.timeoutMs,
+      unitHint: '毫秒',
+    }),
+  })
+  .default({ ...DEFAULT_SOCIAL_DECISION });
+export type SocialDecisionConfig = z.infer<typeof SocialDecisionSchema>;
+
 export const DEFAULT_DYNAMIC_TIMING = {
   enabled: false,
   directMentionWaitMs: 800,
@@ -719,6 +762,7 @@ export const DEFAULT_BEHAVIOR_CONFIG = {
   conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
   semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
   semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
+  socialDecision: { ...DEFAULT_SOCIAL_DECISION },
   dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
   repeatWindowMs: 60_000,
   repeatThreshold: 3,
@@ -768,6 +812,7 @@ export function createDefaultBehaviorConfig(): BehaviorConfig {
     conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
     semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
     semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
+    socialDecision: { ...DEFAULT_SOCIAL_DECISION },
     dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
     repeatWindowMs: DEFAULT_BEHAVIOR_CONFIG.repeatWindowMs,
     repeatThreshold: DEFAULT_BEHAVIOR_CONFIG.repeatThreshold,
@@ -923,6 +968,7 @@ export const BehaviorConfigSchema = z
     conversationContinuation: ConversationContinuationSchema,
     semanticJudgment: SemanticJudgmentSchema,
     semanticRetrieval: SemanticRetrievalSchema,
+    socialDecision: SocialDecisionSchema,
     dynamicTiming: DynamicTimingSchema,
     repeatWindowMs: z
       .number()
@@ -2269,6 +2315,7 @@ export type BehaviorConfigOverrides = Omit<
   | 'conversationContinuation'
   | 'semanticJudgment'
   | 'semanticRetrieval'
+  | 'socialDecision'
   | 'dynamicTiming'
   | 'personaParticipation'
 > & {
@@ -2276,6 +2323,7 @@ export type BehaviorConfigOverrides = Omit<
   conversationContinuation?: Partial<ConversationContinuationConfig>;
   semanticJudgment?: Partial<SemanticJudgmentConfig>;
   semanticRetrieval?: Partial<SemanticRetrievalConfig>;
+  socialDecision?: Partial<SocialDecisionConfig>;
   dynamicTiming?: Partial<DynamicTimingConfig>;
 };
 
@@ -2406,6 +2454,12 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
             ...options.behavior.semanticRetrieval,
           }
         : defaultBehavior.semanticRetrieval,
+      socialDecision: options.behavior?.socialDecision
+        ? {
+            ...defaultBehavior.socialDecision,
+            ...options.behavior.socialDecision,
+          }
+        : defaultBehavior.socialDecision,
       dynamicTiming: options.behavior?.dynamicTiming
         ? {
             ...defaultBehavior.dynamicTiming,

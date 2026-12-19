@@ -56,6 +56,7 @@ import {
 } from '../core/responder.js';
 import { DailySendLedger, SendScheduler } from '../core/send.js';
 import { createSemanticJudgeFromConfig } from '../core/semantic-judge.js';
+import { createSocialDecisionFromConfig } from '../core/social-decision.js';
 import {
   GroupSessionManager,
   type PreGateExitReason,
@@ -1532,14 +1533,15 @@ export class BotRuntime {
           ? options.llmClient
           : createLlmClientForSlot(config, 'vision'));
       const gateSlot = config.llm.slots.gate;
-      const gateLlmClient = config.behavior.semanticJudgment.enabled
-        ? (options.gateLlmClient ??
-          (options.llmClient !== undefined
-            ? options.llmClient
-            : gateSlot !== undefined
-              ? createLlmClientForSlot(config, 'gate')
-              : llmClient))
-        : undefined;
+      const gateLlmClient =
+        config.behavior.semanticJudgment.enabled || config.behavior.socialDecision.enabled
+          ? (options.gateLlmClient ??
+            (options.llmClient !== undefined
+              ? options.llmClient
+              : gateSlot !== undefined
+                ? createLlmClientForSlot(config, 'gate')
+                : llmClient))
+          : undefined;
       const stickersDir = path.join(config.store.dataDir, 'stickers');
       const stickerSendEnabled = config.stickers.enabled && config.stickers.send.enabled;
       const qqbotAllowedMediaRoots = stickerSendEnabled
@@ -1815,6 +1817,12 @@ export class BotRuntime {
             },
           })
         : undefined;
+      const socialDecision = config.behavior.socialDecision.enabled
+        ? createSocialDecisionFromConfig({
+            config,
+            ...(gateLlmClient !== undefined ? { llmClient: gateLlmClient } : {}),
+          })
+        : undefined;
       const speakGate = new SpeakGate({
         selfUserId: () => adapter.selfUserId,
         behavior: config.behavior,
@@ -1823,6 +1831,7 @@ export class BotRuntime {
         ...(semanticRetrievalService !== undefined
           ? { semanticRetrieval: semanticRetrievalService }
           : {}),
+        ...(socialDecision !== undefined ? { socialDecision } : {}),
         extraAliases: () => {
           const name = adapter.selfDisplayName?.trim();
           if (name === undefined || name.length === 0) {
@@ -1844,7 +1853,7 @@ export class BotRuntime {
         ...(options.random !== undefined ? { random: options.random } : {}),
       });
       const semanticJudge =
-        gateLlmClient !== undefined
+        config.behavior.semanticJudgment.enabled && gateLlmClient !== undefined
           ? createSemanticJudgeFromConfig({
               config,
               llmClient: gateLlmClient,

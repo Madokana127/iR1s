@@ -74,6 +74,13 @@ import {
   type SemanticJudgeResult,
 } from './semantic-judge.js';
 import {
+  applySocialDecisionToSemanticOutcome,
+  createSocialDecisionFromConfig,
+  socialDecisionTriggerForSemanticOutput,
+  type SocialDecisionResult,
+  type SocialDecisionTrigger,
+} from './social-decision.js';
+import {
   PreSendJudge,
   classifyInboundRelativeToTurn,
   detectDeterministicPeerAnswer,
@@ -4099,6 +4106,8 @@ export class GroupSession {
     }
 
     this.activeJudgment = null;
+    let socialTrigger: SocialDecisionTrigger | null = null;
+    let socialResult: SocialDecisionResult | null = null;
 
     const logSemanticResult = (
       action: 'respond_now' | 'skip',
@@ -4127,6 +4136,23 @@ export class GroupSession {
                 semanticDecision: result.output.decision,
               }
             : {}),
+          ...(socialTrigger !== null ? { socialDecisionTrigger: socialTrigger } : {}),
+          ...(socialResult !== null
+            ? {
+                socialDecisionOk: socialResult.ok,
+                socialDecisionLlmCalled: socialResult.llmCalled,
+                socialDecisionCached: socialResult.cached,
+                ...(socialResult.output !== undefined
+                  ? {
+                      socialDecisionShouldParticipate: socialResult.output.shouldParticipate,
+                      socialDecisionAction: socialResult.output.action,
+                    }
+                  : {}),
+                ...(socialResult.failureReason !== undefined
+                  ? { socialDecisionFailureReason: socialResult.failureReason }
+                  : {}),
+              }
+            : {}),
           ...(triggerMessageId !== undefined ? { triggerMessageId } : {}),
         },
       });
@@ -4137,12 +4163,41 @@ export class GroupSession {
       await this.drainAndScheduleRemaining();
     };
 
-    if (
-      this.behavior.dynamicTiming.enabled &&
-      result.ok &&
-      result.shouldWait === true &&
-      result.output?.decision === 'wait'
-    ) {
+    if (this.behavior.socialDecision.enabled && result.ok && result.output !== undefined) {
+      const trigger = socialDecisionTriggerForSemanticOutput(result.output);
+      if (trigger !== null) {
+        socialTrigger = trigger;
+        const triggerMessage = result.resolvedTriggerMessage ?? judgment.primaryTriggerMessage;
+        try {
+          socialResult = await this.speakGate.evaluateSocialDecision({
+            platform: this.platform,
+            groupId: this.groupId,
+            messageId: triggerMessage.messageId,
+            selfUserId: this.selfUserId,
+            botName: this.resolveSelfDisplayName() ?? this.resolveBotNickname(),
+            trigger,
+            triggerMessage,
+            contextMessages: [...judgment.windowMessages, ...judgment.sameTopicMessagesArrived],
+            semanticOutput: result.output,
+            signal: this.stopAbortController.signal,
+          });
+        } catch {
+          socialResult = null;
+        }
+        if (this.stopped || judgment.sessionGeneration !== this.sessionGeneration) {
+          return;
+        }
+      }
+    }
+    const effectiveOutcome = applySocialDecisionToSemanticOutcome(result, socialResult);
+
+    if (effectiveOutcome.action === 'silent') {
+      logSemanticResult('skip', 'social_silent', judgment.primaryTriggerMessage.messageId);
+      await finishIdle('social_silent');
+      return;
+    }
+
+    if (this.behavior.dynamicTiming.enabled && effectiveOutcome.shouldWait) {
       const waitTarget = result.resolvedTriggerMessage ?? judgment.primaryTriggerMessage;
       const topicKey =
         judgment.topicKey ??
@@ -4212,6 +4267,23 @@ export class GroupSession {
                 ? { settledTokens: result.settledTokens }
                 : {}),
               ...(result.usage !== undefined ? { usage: result.usage } : {}),
+              ...(socialTrigger !== null ? { socialDecisionTrigger: socialTrigger } : {}),
+              ...(socialResult !== null
+                ? {
+                    socialDecisionOk: socialResult.ok,
+                    socialDecisionLlmCalled: socialResult.llmCalled,
+                    socialDecisionCached: socialResult.cached,
+                    ...(socialResult.output !== undefined
+                      ? {
+                          socialDecisionShouldParticipate: socialResult.output.shouldParticipate,
+                          socialDecisionAction: socialResult.output.action,
+                        }
+                      : {}),
+                    ...(socialResult.failureReason !== undefined
+                      ? { socialDecisionFailureReason: socialResult.failureReason }
+                      : {}),
+                  }
+                : {}),
             },
           });
           this.transitionState('idle', 'semantic_wait_scheduled');
@@ -4237,7 +4309,10 @@ export class GroupSession {
       return;
     }
 
-    if (!result.ok || !result.shouldRespondNow || result.resolvedTriggerMessage === undefined) {
+    const effectiveTriggerMessage =
+      result.resolvedTriggerMessage ??
+      (effectiveOutcome.action === 'respond' ? judgment.primaryTriggerMessage : undefined);
+    if (!result.ok || !effectiveOutcome.shouldRespondNow || effectiveTriggerMessage === undefined) {
       const skipReason =
         result.failureReason !== undefined
           ? `semantic_${result.failureReason}`
@@ -4279,7 +4354,7 @@ export class GroupSession {
       return;
     }
 
-    let triggerMsg = result.resolvedTriggerMessage;
+    let triggerMsg = effectiveTriggerMessage;
     if (this.isMessageKnownRecalled(triggerMsg.messageId) || triggerMsg.recalled === true) {
       logSemanticResult('skip', 'semantic_evidence_recalled', triggerMsg.messageId);
       await finishIdle('semantic_evidence_recalled');
@@ -4433,7 +4508,11 @@ export class GroupSession {
       this.speakGate.resolveContinuationThread(this.platform, this.groupId, matchedThread.threadId);
     }
 
-    logSemanticResult('respond_now', 'semantic_respond_now', triggerMsg.messageId);
+    logSemanticResult(
+      'respond_now',
+      effectiveOutcome.action === 'respond' ? 'social_respond' : 'semantic_respond_now',
+      triggerMsg.messageId,
+    );
 
     const judgmentTopicKey =
       judgment.topicKey ??
@@ -9578,11 +9657,19 @@ export function createGroupSessionManagerFromConfig(params: {
       : undefined;
 
   const personaAliases = extractPersonaAliases(params.persona);
+  const socialDecision = params.config.behavior.socialDecision.enabled
+    ? createSocialDecisionFromConfig({
+        config: params.config,
+        llmClient: params.gateLlmClient ?? params.llmClient,
+        clock,
+      })
+    : undefined;
   const speakGate = new SpeakGate({
     selfUserId: params.adapter.selfUserId,
     behavior: params.config.behavior,
     personaAliases,
     personaInterests: params.persona?.interests ?? [],
+    ...(socialDecision !== undefined ? { socialDecision } : {}),
     extraAliases: () => {
       const name = params.adapter.selfDisplayName?.trim();
       if (name === undefined || name.length === 0) {

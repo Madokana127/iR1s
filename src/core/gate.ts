@@ -6,6 +6,11 @@ import type {
 } from '../config/index.js';
 import type { SemanticRetrievalService } from '../memory/semantic-retrieval.js';
 import type { Store } from '../store/index.js';
+import type {
+  SocialDecisionRequest,
+  SocialDecisionResult,
+  SocialDecisionService,
+} from './social-decision.js';
 import {
   detectAddressing,
   detectAddressingSync,
@@ -1117,6 +1122,7 @@ export interface SpeakGateOptions {
   personaAliases?: readonly string[] | (() => readonly string[]);
   personaInterests?: readonly PersonaInterest[] | (() => readonly PersonaInterest[]);
   semanticRetrieval?: SemanticRetrievalService;
+  socialDecision?: SocialDecisionService;
   extraAliases?: readonly string[] | (() => readonly string[]);
   allowedGroups?: readonly string[];
   isGroupAllowed?: (groupId: string) => boolean;
@@ -1225,6 +1231,7 @@ export class SpeakGate {
   private readonly personaInterestsSource:
     readonly PersonaInterest[] | (() => readonly PersonaInterest[]) | undefined;
   private readonly semanticRetrieval: SemanticRetrievalService | undefined;
+  private readonly socialDecision: SocialDecisionService | undefined;
   private readonly extraAliasesSource: readonly string[] | (() => readonly string[]) | undefined;
   private readonly allowedGroups: ReadonlySet<string>;
   private readonly isGroupAllowedFn: ((groupId: string) => boolean) | undefined;
@@ -1258,6 +1265,7 @@ export class SpeakGate {
     this.personaAliasesSource = options.personaAliases;
     this.personaInterestsSource = options.personaInterests;
     this.semanticRetrieval = options.semanticRetrieval;
+    this.socialDecision = options.socialDecision;
     this.extraAliasesSource = options.extraAliases;
     this.allowedGroups = new Set(options.allowedGroups ?? []);
     this.isGroupAllowedFn = options.isGroupAllowed;
@@ -2007,6 +2015,19 @@ export class SpeakGate {
       await this.prepareSemanticInterestMatches(input);
     }
     return this.evaluateWithAddressing(input, addressing);
+  }
+
+  /**
+   * Runs the optional M9-3 social decision helper for an ambiguous M7 outcome.
+   * Returns null when disabled/unavailable so callers keep the baseline gate decision.
+   */
+  async evaluateSocialDecision(
+    params: SocialDecisionRequest,
+  ): Promise<SocialDecisionResult | null> {
+    if (!this.behavior.socialDecision.enabled || this.socialDecision === undefined) {
+      return null;
+    }
+    return this.socialDecision.decide(params);
   }
 
   private async prepareSemanticInterestMatches(input: GateMessageInput): Promise<void> {
