@@ -43,3 +43,18 @@ export {
   type MemoryInjectionNote,
   type RenderMemoryBlockOptions,
 } from './inject.js';
+export {
+  SEMANTIC_TOPIC_RECALL_HEADER,
+  SEMANTIC_TOPIC_RECALL_MAX_CHARS,
+  SemanticRetrievalService,
+  type IndexEmbeddingContentParams,
+  type MatchInterestsParams,
+  type RecallMemoryNotesParams,
+  type RecallTopicParams,
+  type SemanticRetrievalFeature,
+  type SemanticRetrievalLogEntry,
+  type SemanticRetrievalLogEvent,
+  type SemanticRetrievalMetrics,
+  type SemanticRetrievalServiceOptions,
+  type TopicRecallResult,
+} from './semantic-retrieval.js';

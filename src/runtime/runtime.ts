@@ -69,8 +69,10 @@ import {
 import { loadExtensionProviders, type BuiltinProviderFactories } from '../extensions/index.js';
 import {
   collectProviderSecrets,
+  createEmbeddingClientForSlot,
   createLlmClientForSlot,
   resolveSlotProtocolMode,
+  type EmbeddingClient,
   type LlmClient,
 } from '../llm/index.js';
 import {
@@ -82,7 +84,7 @@ import {
   type MediaDnsLookupFn,
   type StickerSelector,
 } from '../media/index.js';
-import { MemoryService, type MemoryGroupRef } from '../memory/index.js';
+import { MemoryService, SemanticRetrievalService, type MemoryGroupRef } from '../memory/index.js';
 import {
   acquireDataDirLock,
   SqliteStore,
@@ -173,6 +175,7 @@ export interface CreateRuntimeOptions {
   readonly llmClient?: LlmClient;
   readonly visionLlmClient?: LlmClient;
   readonly gateLlmClient?: LlmClient;
+  readonly embeddingClient?: EmbeddingClient;
   readonly persona?: Persona;
   readonly clock?: SimClock;
   readonly random?: GateRandomSource;
@@ -1764,11 +1767,62 @@ export class BotRuntime {
             })
           : null,
       };
+      let embeddingClient: EmbeddingClient | undefined = options.embeddingClient;
+      if (
+        embeddingClient === undefined &&
+        config.behavior.semanticRetrieval.enabled &&
+        config.llm.slots.embedding !== undefined
+      ) {
+        try {
+          embeddingClient = createEmbeddingClientForSlot(config, {
+            timeoutMs: 3_000,
+            retry: { maxRetries: 0 },
+          });
+        } catch {
+          embeddingClient = undefined;
+        }
+      }
+      if (config.behavior.semanticRetrieval.enabled && embeddingClient === undefined) {
+        emitStructuredLog({
+          level: 'warn',
+          component: 'semantic',
+          prettyLine: '[runtime][semantic] 嵌入模型不可用，语义检索将回退到基础路径',
+          jsonMessage: '嵌入模型不可用，语义检索将回退到基础路径',
+          data: { event: 'semantic_embedding_unavailable' },
+        });
+      }
+      const semanticRetrievalService = config.behavior.semanticRetrieval.enabled
+        ? new SemanticRetrievalService({
+            config: config.behavior.semanticRetrieval,
+            store,
+            ...(embeddingClient !== undefined ? { embeddingClient } : {}),
+            onLog: (entry) => {
+              const safeGroupId =
+                entry.groupId !== undefined && entry.platform !== undefined
+                  ? redactGroupIdForLog(entry.platform, entry.groupId, showContent)
+                  : undefined;
+              emitStructuredLog({
+                level: entry.level,
+                component: 'semantic',
+                prettyLine:
+                  safeGroupId !== undefined
+                    ? `[semantic][${safeGroupId}] ${entry.message}`
+                    : `[semantic] ${entry.message}`,
+                jsonMessage: entry.message,
+                ...(safeGroupId !== undefined ? { groupId: safeGroupId } : {}),
+                data: { event: entry.event },
+              });
+            },
+          })
+        : undefined;
       const speakGate = new SpeakGate({
         selfUserId: () => adapter.selfUserId,
         behavior: config.behavior,
         personaAliases: () => extractPersonaAliases(personaState.persona),
         personaInterests: () => personaState.persona.interests ?? [],
+        ...(semanticRetrievalService !== undefined
+          ? { semanticRetrieval: semanticRetrievalService }
+          : {}),
         extraAliases: () => {
           const name = adapter.selfDisplayName?.trim();
           if (name === undefined || name.length === 0) {
@@ -2124,6 +2178,9 @@ export class BotRuntime {
               maxOutputTokens: memoryMaxOutputTokens,
               secrets,
               knownBotIds: config.behavior.knownBotIds,
+              ...(semanticRetrievalService !== undefined
+                ? { semanticRetrieval: semanticRetrievalService }
+                : {}),
               onLog: (entry) => {
                 const safeGroupId =
                   entry.groupId !== undefined
@@ -2180,6 +2237,9 @@ export class BotRuntime {
         budgetLedger,
         dailySendLedger,
         ...(semanticJudge !== undefined ? { semanticJudge } : {}),
+        ...(semanticRetrievalService !== undefined
+          ? { semanticRetrieval: semanticRetrievalService }
+          : {}),
         behavior: config.behavior,
         humanize: config.humanize,
         allowedGroups,

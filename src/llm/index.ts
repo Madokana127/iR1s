@@ -3,6 +3,7 @@ export {
   DEFAULT_ANTHROPIC_MAX_TOKENS,
   DEFAULT_ANTHROPIC_VERSION,
 } from './anthropic-client.js';
+export { OpenAiEmbeddingClient } from './embedding-client.js';
 export {
   LlmError,
   classifyHttpStatus,
@@ -10,6 +11,7 @@ export {
   type LlmErrorOptions,
 } from './errors.js';
 export {
+  createEmbeddingClientForSlot,
   createLlmClient,
   createLlmClientForSlot,
   createSlotClients,

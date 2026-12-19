@@ -50,6 +50,7 @@ import {
 } from './context-selection.js';
 import {
   abbreviateUserId,
+  extractPlainText,
   formatSenderDisplayName,
   isReliableDisplayName,
   type ChatMessage,
@@ -64,6 +65,62 @@ import {
   type Persona,
 } from './persona.js';
 import { computePersonaVersion } from './persona-state.js';
+
+function combineUntrustedContextBlocks(
+  chatMemory: string | undefined,
+  semanticRecall: string | undefined,
+): string | undefined {
+  const blocks: string[] = [];
+  if (chatMemory !== undefined && chatMemory.trim().length > 0) {
+    blocks.push(chatMemory);
+  }
+  if (semanticRecall !== undefined && semanticRecall.trim().length > 0) {
+    blocks.push(semanticRecall);
+  }
+  return blocks.length > 0 ? blocks.join('\n\n') : undefined;
+}
+
+/**
+ * Trims an untrusted semantic-recall block to a token budget without breaking its
+ * `<untrusted_data>` wrapper. Complete snippet lines are kept from the top; when even the
+ * wrapper plus zero snippets cannot fit, the block is dropped entirely.
+ */
+function trimSemanticRecallToBudget(
+  semanticRecall: string | undefined,
+  maxTokens: number,
+  estimator?: TokenEstimator,
+): string | undefined {
+  if (semanticRecall === undefined || semanticRecall.trim().length === 0 || maxTokens <= 0) {
+    return undefined;
+  }
+  if (estimateTextTokens(semanticRecall, estimator) <= maxTokens) {
+    return semanticRecall;
+  }
+  const lines = semanticRecall.split('\n');
+  const openIndex = lines.findIndex((line) => line.trim() === '<untrusted_data>');
+  let closeIndex = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (lines[index]?.trim() === '</untrusted_data>') {
+      closeIndex = index;
+      break;
+    }
+  }
+  if (openIndex < 0 || closeIndex <= openIndex) {
+    return undefined;
+  }
+  const prefix = lines.slice(0, openIndex + 1);
+  const body = lines.slice(openIndex + 1, closeIndex);
+  const suffix = lines.slice(closeIndex);
+  const kept = [...body];
+  while (kept.length > 0) {
+    const candidate = [...prefix, ...kept, ...suffix].join('\n');
+    if (estimateTextTokens(candidate, estimator) <= maxTokens) {
+      return candidate;
+    }
+    kept.pop();
+  }
+  return undefined;
+}
 
 export const RESPONDER_TOOL_NAMES = {
   sendMessages: 'send_messages',
@@ -412,6 +469,8 @@ export interface ResponderMemoryRequest {
   readonly platform: Platform;
   readonly groupId: string;
   readonly participants: readonly { readonly userId: string; readonly displayName: string }[];
+  /** Trigger message plain text used for optional semantic memory recall. */
+  readonly queryText?: string;
 }
 
 /** Hard cap on participants handed to the memory provider (mirrors the injection design). */
@@ -481,6 +540,8 @@ export interface RespondTurnInput {
   readonly personaVersion?: string;
   readonly groupRules?: string;
   readonly memory?: string;
+  /** Optional pre-rendered semantic recall block for this turn (untrusted data). */
+  readonly semanticRecall?: string;
   readonly botLabel?: string;
   readonly knownBotIds?: readonly string[];
   readonly mediaDescriptions?: ReadonlyMap<string, string>;
@@ -3298,6 +3359,7 @@ export class Responder {
     platform: Platform,
     groupId: string,
     signal: AbortSignal | undefined,
+    queryText?: string,
   ): Promise<string | undefined> {
     const provider = this.memoryProvider;
     if (provider === undefined) {
@@ -3312,7 +3374,12 @@ export class Responder {
 
     const pending = (async (): Promise<string | undefined> => {
       try {
-        return await provider({ platform, groupId, participants });
+        return await provider({
+          platform,
+          groupId,
+          participants,
+          ...(queryText !== undefined && queryText.length > 0 ? { queryText } : {}),
+        });
       } catch {
         // The only rejection site: a late provider rejection is swallowed here, so it can
         // never surface as an unhandled rejection after the timeout/abort path has won.
@@ -3579,12 +3646,16 @@ export class Responder {
         ...(knownBotIdsForMemory !== undefined ? { knownBotIds: knownBotIdsForMemory } : {}),
       });
     const initialMemoryParticipants = collectParticipants(effectiveMessages);
-    const firstChatMemory = await this.requestChatMemory(
+    const triggerQueryText = extractPlainText(input.triggerMessage.segments).trim();
+    const semanticRecall = input.semanticRecall;
+    const baseFirstChatMemory = await this.requestChatMemory(
       initialMemoryParticipants,
       input.platform,
       input.groupId,
       input.signal,
+      triggerQueryText.length > 0 ? triggerQueryText : undefined,
     );
+    let firstChatMemory = baseFirstChatMemory;
 
     const allowedStickerEmotions = normalizeAllowedStickerEmotions(
       input.allowedStickerEmotions !== undefined ? [...input.allowedStickerEmotions] : undefined,
@@ -3628,33 +3699,12 @@ export class Responder {
           }
         : undefined;
 
-    const draftPrompts = buildResponderPrompts({
-      persona,
-      groupRules,
-      protocolMode: this.protocolMode,
-      maxMessages: this.maxMessages,
-      maxMessageChars: this.maxMessageChars,
-      triggerMessage: input.triggerMessage,
-      triggerShortId: '999',
-      isDirectMention,
-      ...(isPostResponse ? { isPostResponse: true } : {}),
-      ...(preSendFocus !== undefined ? { preSendFocus } : {}),
-      includeInteraction,
-      allowedAtParticipants,
-      ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
-      ...(memory !== undefined ? { memory } : {}),
-      ...(firstChatMemory !== undefined ? { chatMemory: firstChatMemory } : {}),
-      ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
-      ...(infoToolsGuide !== undefined ? { infoToolsGuide } : {}),
-    });
-
     const tools =
       terminalTools !== undefined
         ? openInfoToolDefs.length > 0
           ? [...terminalTools, ...openInfoToolDefs]
           : terminalTools
         : undefined;
-    const metadataOverheadTokens = estimateTextTokens(draftPrompts.metadataBlock, this.estimator);
 
     const mergedPriorityIds: string[] = [];
     const seenPriorityIds = new Set<string>();
@@ -3700,18 +3750,85 @@ export class Responder {
         : {}),
     };
 
+    const buildDraftPrompts = (chatMemory: string | undefined) =>
+      buildResponderPrompts({
+        persona,
+        groupRules,
+        protocolMode: this.protocolMode,
+        maxMessages: this.maxMessages,
+        maxMessageChars: this.maxMessageChars,
+        triggerMessage: input.triggerMessage,
+        triggerShortId: '999',
+        isDirectMention,
+        ...(isPostResponse ? { isPostResponse: true } : {}),
+        ...(preSendFocus !== undefined ? { preSendFocus } : {}),
+        includeInteraction,
+        allowedAtParticipants,
+        ...(allowedStickerEmotions.length > 0 ? { allowedStickerEmotions } : {}),
+        ...(memory !== undefined ? { memory } : {}),
+        ...(chatMemory !== undefined ? { chatMemory } : {}),
+        ...(effectiveDisplayName !== undefined ? { selfDisplayName: effectiveDisplayName } : {}),
+        ...(infoToolsGuide !== undefined ? { infoToolsGuide } : {}),
+      });
+
+    const baseDraftPrompts = buildDraftPrompts(firstChatMemory);
+    let semanticRecallForPrompt: string | undefined;
+    if (semanticRecall !== undefined && semanticRecall.trim().length > 0) {
+      const baselineTrim = trimContextHistory(effectiveMessages, {
+        contextWindow: this.contextWindow,
+        maxOutputTokens: this.maxOutputTokens,
+        systemPrompt: baseDraftPrompts.systemPrompt,
+        ...(tools !== undefined ? { tools } : {}),
+        overheadTokens: 32 + estimateTextTokens(baseDraftPrompts.metadataBlock, this.estimator),
+        triggerMessageId: input.triggerMessage.messageId,
+        ...(mergedPriorityIds.length > 0 ? { priorityMessageIds: mergedPriorityIds } : {}),
+        ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
+        renderOptions,
+      });
+      if (baselineTrim.fits) {
+        const remainingInputTokens = Math.max(
+          0,
+          baselineTrim.availableInputTokens - baselineTrim.estimatedContextTokens - 4,
+        );
+        semanticRecallForPrompt = trimSemanticRecallToBudget(
+          semanticRecall,
+          remainingInputTokens,
+          this.estimator,
+        );
+      }
+    }
+    firstChatMemory = combineUntrustedContextBlocks(baseFirstChatMemory, semanticRecallForPrompt);
+    const draftPrompts =
+      semanticRecallForPrompt !== undefined ? buildDraftPrompts(firstChatMemory) : baseDraftPrompts;
     let initialForcedTerminal = false;
     let trimmed = trimContextHistory(effectiveMessages, {
       contextWindow: this.contextWindow,
       maxOutputTokens: this.maxOutputTokens,
       systemPrompt: draftPrompts.systemPrompt,
       ...(tools !== undefined ? { tools } : {}),
-      overheadTokens: 32 + metadataOverheadTokens,
+      overheadTokens: 32 + estimateTextTokens(draftPrompts.metadataBlock, this.estimator),
       triggerMessageId: input.triggerMessage.messageId,
       ...(mergedPriorityIds.length > 0 ? { priorityMessageIds: mergedPriorityIds } : {}),
       ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
       renderOptions,
     });
+    if (!trimmed.fits && semanticRecallForPrompt !== undefined) {
+      // The semantic block must never cause the main turn to exceed the context window:
+      // drop it and retry with the base prompt before any terminal-tool fallback.
+      semanticRecallForPrompt = undefined;
+      firstChatMemory = baseFirstChatMemory;
+      trimmed = trimContextHistory(effectiveMessages, {
+        contextWindow: this.contextWindow,
+        maxOutputTokens: this.maxOutputTokens,
+        systemPrompt: baseDraftPrompts.systemPrompt,
+        ...(tools !== undefined ? { tools } : {}),
+        overheadTokens: 32 + estimateTextTokens(baseDraftPrompts.metadataBlock, this.estimator),
+        triggerMessageId: input.triggerMessage.messageId,
+        ...(mergedPriorityIds.length > 0 ? { priorityMessageIds: mergedPriorityIds } : {}),
+        ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
+        renderOptions,
+      });
+    }
 
     if (
       !trimmed.fits &&
@@ -3787,21 +3904,27 @@ export class Responder {
     if (!sameParticipants) {
       // The abort guard lives inside `requestChatMemory`, so an aborted turn never calls the
       // provider twice.
-      const secondChatMemory = await this.requestChatMemory(
+      const secondBaseChatMemory = await this.requestChatMemory(
         keptMemoryParticipants,
         input.platform,
         input.groupId,
         input.signal,
+        triggerQueryText.length > 0 ? triggerQueryText : undefined,
       );
       // Only adopt it when it cannot push the prompt past the reserved overhead.
       const firstTokens =
-        firstChatMemory !== undefined ? estimateTextTokens(firstChatMemory, this.estimator) : 0;
+        baseFirstChatMemory !== undefined
+          ? estimateTextTokens(baseFirstChatMemory, this.estimator)
+          : 0;
       const secondTokens =
-        secondChatMemory !== undefined ? estimateTextTokens(secondChatMemory, this.estimator) : 0;
-      chatMemory =
-        secondChatMemory !== undefined && secondTokens <= firstTokens
-          ? secondChatMemory
+        secondBaseChatMemory !== undefined
+          ? estimateTextTokens(secondBaseChatMemory, this.estimator)
+          : 0;
+      const chosenBaseChatMemory =
+        secondBaseChatMemory !== undefined && secondTokens <= firstTokens
+          ? secondBaseChatMemory
           : undefined;
+      chatMemory = combineUntrustedContextBlocks(chosenBaseChatMemory, semanticRecallForPrompt);
     }
 
     const triggerShortId = trimmed.rendered.messageIdToShortId.get(input.triggerMessage.messageId);

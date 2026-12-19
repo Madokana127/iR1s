@@ -553,6 +553,33 @@ export const SemanticJudgmentSchema = z
   .default({ ...DEFAULT_SEMANTIC_JUDGMENT });
 export type SemanticJudgmentConfig = z.infer<typeof SemanticJudgmentSchema>;
 
+export const DEFAULT_SEMANTIC_RETRIEVAL = {
+  enabled: false,
+  topicRecall: false,
+  memoryRecall: false,
+  interestMatching: false,
+  topK: 5,
+  minSimilarity: 0.35,
+} as const;
+
+export const SemanticRetrievalSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_SEMANTIC_RETRIEVAL.enabled),
+    topicRecall: z.boolean().default(DEFAULT_SEMANTIC_RETRIEVAL.topicRecall),
+    memoryRecall: z.boolean().default(DEFAULT_SEMANTIC_RETRIEVAL.memoryRecall),
+    interestMatching: z.boolean().default(DEFAULT_SEMANTIC_RETRIEVAL.interestMatching),
+    topK: boundedIntSchema({
+      label: 'behavior.semanticRetrieval.topK',
+      min: 1,
+      max: 50,
+      defaultValue: DEFAULT_SEMANTIC_RETRIEVAL.topK,
+      unitHint: '条',
+    }),
+    minSimilarity: z.number().min(-1).max(1).default(DEFAULT_SEMANTIC_RETRIEVAL.minSimilarity),
+  })
+  .default({ ...DEFAULT_SEMANTIC_RETRIEVAL });
+export type SemanticRetrievalConfig = z.infer<typeof SemanticRetrievalSchema>;
+
 export const DEFAULT_DYNAMIC_TIMING = {
   enabled: false,
   directMentionWaitMs: 800,
@@ -691,6 +718,7 @@ export const DEFAULT_BEHAVIOR_CONFIG = {
   personaParticipation: { ...DEFAULT_PERSONA_PARTICIPATION },
   conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
   semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
+  semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
   dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
   repeatWindowMs: 60_000,
   repeatThreshold: 3,
@@ -739,6 +767,7 @@ export function createDefaultBehaviorConfig(): BehaviorConfig {
     personaParticipation: { ...DEFAULT_PERSONA_PARTICIPATION },
     conversationContinuation: { ...DEFAULT_CONVERSATION_CONTINUATION },
     semanticJudgment: { ...DEFAULT_SEMANTIC_JUDGMENT },
+    semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
     dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
     repeatWindowMs: DEFAULT_BEHAVIOR_CONFIG.repeatWindowMs,
     repeatThreshold: DEFAULT_BEHAVIOR_CONFIG.repeatThreshold,
@@ -893,6 +922,7 @@ export const BehaviorConfigSchema = z
     personaParticipation: PersonaParticipationSchema,
     conversationContinuation: ConversationContinuationSchema,
     semanticJudgment: SemanticJudgmentSchema,
+    semanticRetrieval: SemanticRetrievalSchema,
     dynamicTiming: DynamicTimingSchema,
     repeatWindowMs: z
       .number()
@@ -2236,11 +2266,16 @@ export interface CreateAppConfigOptions {
 /** Nested overrides accepted when building a config without going through YAML. */
 export type BehaviorConfigOverrides = Omit<
   Partial<BehaviorConfig>,
-  'conversationContinuation' | 'semanticJudgment' | 'dynamicTiming' | 'personaParticipation'
+  | 'conversationContinuation'
+  | 'semanticJudgment'
+  | 'semanticRetrieval'
+  | 'dynamicTiming'
+  | 'personaParticipation'
 > & {
   personaParticipation?: Partial<PersonaParticipationConfig>;
   conversationContinuation?: Partial<ConversationContinuationConfig>;
   semanticJudgment?: Partial<SemanticJudgmentConfig>;
+  semanticRetrieval?: Partial<SemanticRetrievalConfig>;
   dynamicTiming?: Partial<DynamicTimingConfig>;
 };
 
@@ -2365,6 +2400,12 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
             ...options.behavior.semanticJudgment,
           }
         : defaultBehavior.semanticJudgment,
+      semanticRetrieval: options.behavior?.semanticRetrieval
+        ? {
+            ...defaultBehavior.semanticRetrieval,
+            ...options.behavior.semanticRetrieval,
+          }
+        : defaultBehavior.semanticRetrieval,
       dynamicTiming: options.behavior?.dynamicTiming
         ? {
             ...defaultBehavior.dynamicTiming,

@@ -5,9 +5,10 @@ import {
   type LlmProviderConfig,
 } from '../config/index.js';
 import { AnthropicClient } from './anthropic-client.js';
+import { OpenAiEmbeddingClient } from './embedding-client.js';
 import { LlmError } from './errors.js';
 import { OpenAiCompatibleClient } from './openai-client.js';
-import type { LlmClient, LlmClientOptions } from './types.js';
+import type { EmbeddingClient, LlmClient, LlmClientOptions } from './types.js';
 
 export type ChatSlotName = 'chat' | 'vision' | 'gate' | 'translate' | 'memory';
 export type LlmSlotName = ChatSlotName | 'embedding';
@@ -81,6 +82,39 @@ export function createLlmClientForSlot(
   };
 
   return createLlmClient(provider, slotConfig.model, resolvedOptions);
+}
+
+export function createEmbeddingClientForSlot(
+  config: AppConfig,
+  options?: LlmClientOptions,
+): EmbeddingClient {
+  const slotConfig = config.llm.slots.embedding;
+  if (slotConfig === undefined) {
+    throw new LlmError({
+      category: 'invalid_request',
+      provider: 'config',
+      message: 'LLM slot "embedding" is not configured',
+      retryable: false,
+    });
+  }
+  const provider = config.llm.providers.find((item) => item.name === slotConfig.provider);
+  if (provider === undefined) {
+    throw new LlmError({
+      category: 'invalid_request',
+      provider: slotConfig.provider,
+      message: `Provider "${slotConfig.provider}" referenced by slot "embedding" was not found`,
+      retryable: false,
+    });
+  }
+  if (provider.kind !== 'openai') {
+    throw new LlmError({
+      category: 'invalid_request',
+      provider: provider.name,
+      message: 'LLM slot "embedding" requires an OpenAI-compatible provider',
+      retryable: false,
+    });
+  }
+  return new OpenAiEmbeddingClient(provider, slotConfig.model, options);
 }
 
 export function createSlotClients(config: AppConfig, options?: LlmClientOptions): SlotClientBundle {

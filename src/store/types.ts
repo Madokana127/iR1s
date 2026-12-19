@@ -507,7 +507,14 @@ export interface SearchEmbeddingsParams {
   readonly platform: Platform;
   readonly groupId: string;
   readonly queryVector: Float32Array;
+  /** Maximum number of matches returned after cosine-similarity ranking (defaults to 20). */
   readonly limit?: number;
+  /** Minimum cosine similarity in [-1, 1] (defaults to -1: no threshold). */
+  readonly minSimilarity?: number;
+  /**
+   * Model filter: `undefined` disables filtering; `null` matches only rows with a NULL model;
+   * a string matches only rows stored with that exact model.
+   */
   readonly model?: string | null;
 }
 
@@ -727,7 +734,7 @@ export interface Store {
   /** Fetches a group-scoped cached embedding by its SHA-256 content hash, or null when absent. */
   getEmbedding?(params: GetEmbeddingParams): Promise<EmbeddingRecord | null>;
 
-  /** Semantic search placeholder for M9-2; currently always returns an empty list. */
+  /** Ranks group-scoped embeddings by cosine similarity to `queryVector` and returns top-K. */
   searchEmbeddings?(params: SearchEmbeddingsParams): Promise<readonly EmbeddingRecord[]>;
 
   /** Closes underlying storage resources. */

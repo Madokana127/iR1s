@@ -689,7 +689,38 @@ describe('pruneExpiredMemberNotes', () => {
         updatedAt: 900_000,
       });
 
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g1',
+        content: 'note-u2',
+        vector: new Float32Array([1, 0]),
+        model: 'fake-embed',
+      });
+      await store.upsertEmbedding!({
+        platform: 'onebot11',
+        groupId: 'g1',
+        content: 'note-u1',
+        vector: new Float32Array([0, 1]),
+        model: 'fake-embed',
+      });
+
       expect(await store.pruneExpiredMemberNotes!(cutoff)).toBe(3);
+      const prunedEmbeddingHash = createHash('sha256').update('note-u2', 'utf8').digest('hex');
+      const keptEmbeddingHash = createHash('sha256').update('note-u1', 'utf8').digest('hex');
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          contentHash: prunedEmbeddingHash,
+        }),
+      ).toBeNull();
+      expect(
+        await store.getEmbedding!({
+          platform: 'onebot11',
+          groupId: 'g1',
+          contentHash: keptEmbeddingHash,
+        }),
+      ).not.toBeNull();
 
       expect(await store.listMemberNotes!({ platform: 'onebot11', groupId: 'g1' })).toEqual([
         { platform: 'onebot11', groupId: 'g1', userId: 'u1', note: 'note-u1', updatedAt: 900_000 },

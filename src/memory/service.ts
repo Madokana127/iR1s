@@ -24,6 +24,7 @@ import {
 } from './inject.js';
 import { buildMemoryJobInput, type MemoryJobInput } from './job-input.js';
 import { parseMemoryJobOutput } from './job-output.js';
+import type { SemanticRetrievalService } from './semantic-retrieval.js';
 
 /** Budget ledger scope key for background memory jobs (never occupies a group quota). */
 export const MEMORY_BUDGET_GROUP_KEY = '__memory__';
@@ -146,6 +147,8 @@ export interface MemoryServiceOptions {
   readonly secrets?: readonly string[];
   /** Bot accounts configured via `behavior.knownBotIds`; kept out of aliases and notes. */
   readonly knownBotIds?: ReadonlySet<string> | readonly string[];
+  /** Optional M9-2 semantic retrieval layer; absent/disabled keeps the baseline path. */
+  readonly semanticRetrieval?: SemanticRetrievalService;
   readonly onLog?: (entry: MemoryLogEntry) => void;
 }
 
@@ -190,6 +193,7 @@ export class MemoryService {
   private readonly maxOutputTokens: number;
   private readonly secrets: readonly string[];
   private readonly knownBotIds: ReadonlySet<string>;
+  private readonly semanticRetrieval: SemanticRetrievalService | undefined;
   private readonly onLog: ((entry: MemoryLogEntry) => void) | undefined;
 
   private readonly lastRunAtByGroup = new Map<string, number>();
@@ -233,6 +237,7 @@ export class MemoryService {
         : options.knownBotIds instanceof Set
           ? options.knownBotIds
           : new Set(options.knownBotIds);
+    this.semanticRetrieval = options.semanticRetrieval;
     this.onLog = options.onLog;
   }
 
@@ -407,6 +412,7 @@ export class MemoryService {
     readonly platform: Platform;
     readonly groupId: string;
     readonly participants: readonly { readonly userId: string; readonly displayName: string }[];
+    readonly queryText?: string;
   }): Promise<string | undefined> {
     if (!this.config.enabled) {
       return undefined;
@@ -485,9 +491,31 @@ export class MemoryService {
         }
       }
 
+      let injectedNotes = notes;
+      if (
+        this.semanticRetrieval !== undefined &&
+        params.queryText !== undefined &&
+        params.queryText.trim().length > 0 &&
+        notes.length > 0
+      ) {
+        try {
+          const recalled = await this.semanticRetrieval.recallMemoryNotes({
+            platform: params.platform,
+            groupId: params.groupId,
+            queryText: params.queryText,
+            notes,
+          });
+          if (recalled !== null) {
+            injectedNotes = [...recalled];
+          }
+        } catch {
+          // Semantic recall failures degrade to the baseline participant notes.
+        }
+      }
+
       return renderMemoryBlock({
         ...(summary !== undefined ? { summary } : {}),
-        notes,
+        notes: injectedNotes,
         maxMembers: this.config.profiles.maxMembersInjected,
         maxCharsPerMember: this.config.profiles.maxCharsPerMember,
         maxSummaryChars: this.config.summary.maxChars,
@@ -1196,6 +1224,19 @@ export class MemoryService {
           rejectedNotes += 1;
         } else {
           writtenNotes += 1;
+          if (this.semanticRetrieval !== undefined) {
+            try {
+              await this.semanticRetrieval.indexContent({
+                platform: group.platform,
+                groupId: group.groupId,
+                content: written.note,
+                feature: 'memoryRecall',
+                signal,
+              });
+            } catch {
+              // Embedding index failures must not fail the memory job or block other notes.
+            }
+          }
         }
       }
     }

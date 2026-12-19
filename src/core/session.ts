@@ -13,6 +13,7 @@ import {
   type StickersConfig,
 } from '../config/index.js';
 import type { LlmClient } from '../llm/index.js';
+import type { SemanticRetrievalService } from '../memory/semantic-retrieval.js';
 import type { SelectedSticker, StickerSelector, SupportedImageMime } from '../media/index.js';
 import {
   STICKER_EMOTION_VOCABULARY,
@@ -180,6 +181,7 @@ export interface GroupSessionOptions {
   readonly dailySendLedger?: DailySendLedger;
   readonly semanticJudge?: SemanticJudge;
   readonly preSendJudge?: PreSendJudge;
+  readonly semanticRetrieval?: SemanticRetrievalService;
   readonly behavior?: BehaviorConfig;
   readonly humanize?: HumanizeConfig;
   readonly clock?: SimClock;
@@ -629,6 +631,7 @@ export class GroupSession {
   private readonly budgetLedger: BudgetLedger | undefined;
   private readonly dailySendLedger: DailySendLedger | undefined;
   private readonly semanticJudge: SemanticJudge | undefined;
+  private readonly semanticRetrieval: SemanticRetrievalService | undefined;
   private readonly preSendJudge: PreSendJudge | undefined;
   private readonly behavior: BehaviorConfig;
   private readonly humanizeConfig: HumanizeConfig;
@@ -731,6 +734,7 @@ export class GroupSession {
     this.budgetLedger = options.budgetLedger;
     this.dailySendLedger = options.dailySendLedger ?? options.sendScheduler.getDailySendLedger();
     this.semanticJudge = options.semanticJudge;
+    this.semanticRetrieval = options.semanticRetrieval;
     this.behavior = options.behavior ?? DEFAULT_BEHAVIOR_CONFIG;
     if (options.preSendJudge !== undefined) {
       this.preSendJudge = options.preSendJudge;
@@ -5543,6 +5547,20 @@ export class GroupSession {
         excludedStalePersonaMessages: selectedContext.excludedStalePersonaMessages,
       };
 
+      let semanticRecall: string | undefined;
+      if (this.semanticRetrieval !== undefined && !modelController.signal.aborted) {
+        try {
+          semanticRecall = await this.semanticRetrieval.buildTopicRecallBlock({
+            platform: this.platform,
+            groupId: this.groupId,
+            queryText: extractPlainText(turn.triggerMessage.segments),
+            signal: modelController.signal,
+          });
+        } catch {
+          semanticRecall = undefined;
+        }
+      }
+
       return this.responder.respond({
         platform: this.platform,
         groupId: this.groupId,
@@ -5578,6 +5596,7 @@ export class GroupSession {
           ? { quotedTargets: selectedContext.quotedTargets }
           : {}),
         ...(senderDisplayNames !== undefined ? { senderDisplayNames } : {}),
+        ...(semanticRecall !== undefined ? { semanticRecall } : {}),
         signal: modelController.signal,
         onToolCall: (record) => {
           this.emitLog({
@@ -8992,6 +9011,7 @@ export interface GroupSessionManagerOptions {
   readonly dailySendLedger?: DailySendLedger;
   readonly semanticJudge?: SemanticJudge;
   readonly preSendJudge?: PreSendJudge;
+  readonly semanticRetrieval?: SemanticRetrievalService;
   readonly behavior?: BehaviorConfig;
   readonly humanize?: HumanizeConfig;
   readonly allowedGroups?: readonly string[];
@@ -9330,6 +9350,9 @@ export class GroupSessionManager {
         : {}),
       ...(this.options.preSendJudge !== undefined
         ? { preSendJudge: this.options.preSendJudge }
+        : {}),
+      ...(this.options.semanticRetrieval !== undefined
+        ? { semanticRetrieval: this.options.semanticRetrieval }
         : {}),
       ...(this.options.behavior !== undefined ? { behavior: this.options.behavior } : {}),
       ...(this.options.humanize !== undefined ? { humanize: this.options.humanize } : {}),

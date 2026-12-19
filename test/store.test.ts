@@ -650,6 +650,14 @@ describe('SqliteStore on :memory:', () => {
           queryVector: new Float32Array([1, 2, 3, 4]),
           limit: 5,
         }),
+      ).toEqual([firstEmbedding]);
+      expect(
+        await api.searchEmbeddings!({
+          platform: 'onebot11',
+          groupId: 'group-100',
+          queryVector: new Float32Array([1, 2, 3, 4]),
+          minSimilarity: 0.9,
+        }),
       ).toEqual([]);
 
       const updatedEmbedding = await api.upsertEmbedding!({

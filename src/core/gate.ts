@@ -4,6 +4,7 @@ import type {
   BehaviorConfig,
   BehaviorMentionQuotaConfig,
 } from '../config/index.js';
+import type { SemanticRetrievalService } from '../memory/semantic-retrieval.js';
 import type { Store } from '../store/index.js';
 import {
   detectAddressing,
@@ -27,6 +28,7 @@ import {
 import { extractPlainText, type ChatMessage, type Platform } from './events.js';
 import type { PersonaInterest } from './persona.js';
 import {
+  computeInterestMultiplier,
   computeOptionalParticipationAdjustment,
   normalizeConditionalRoll,
   type OptionalParticipationAdjustment,
@@ -1114,6 +1116,7 @@ export interface SpeakGateOptions {
   behavior: BehaviorConfig;
   personaAliases?: readonly string[] | (() => readonly string[]);
   personaInterests?: readonly PersonaInterest[] | (() => readonly PersonaInterest[]);
+  semanticRetrieval?: SemanticRetrievalService;
   extraAliases?: readonly string[] | (() => readonly string[]);
   allowedGroups?: readonly string[];
   isGroupAllowed?: (groupId: string) => boolean;
@@ -1221,6 +1224,7 @@ export class SpeakGate {
   private readonly personaAliasesSource: readonly string[] | (() => readonly string[]) | undefined;
   private readonly personaInterestsSource:
     readonly PersonaInterest[] | (() => readonly PersonaInterest[]) | undefined;
+  private readonly semanticRetrieval: SemanticRetrievalService | undefined;
   private readonly extraAliasesSource: readonly string[] | (() => readonly string[]) | undefined;
   private readonly allowedGroups: ReadonlySet<string>;
   private readonly isGroupAllowedFn: ((groupId: string) => boolean) | undefined;
@@ -1246,12 +1250,14 @@ export class SpeakGate {
   private readonly botReplyGlobalTimestamps: number[] = [];
   private readonly speakerReplyTimestampsByKey = new Map<string, number[]>();
   private readonly recentBotInteractionsByKey = new Map<string, RecentBotInteraction[]>();
+  private readonly semanticInterestLabelsByMessageKey = new Map<string, readonly string[]>();
 
   constructor(options: SpeakGateOptions) {
     this.selfUserIdSource = options.selfUserId;
     this.behavior = options.behavior;
     this.personaAliasesSource = options.personaAliases;
     this.personaInterestsSource = options.personaInterests;
+    this.semanticRetrieval = options.semanticRetrieval;
     this.extraAliasesSource = options.extraAliases;
     this.allowedGroups = new Set(options.allowedGroups ?? []);
     this.isGroupAllowedFn = options.isGroupAllowed;
@@ -1997,7 +2003,60 @@ export class SpeakGate {
       ...(addressingStore !== undefined ? { store: addressingStore } : {}),
     });
 
+    if (!addressing.isDirectMention) {
+      await this.prepareSemanticInterestMatches(input);
+    }
     return this.evaluateWithAddressing(input, addressing);
+  }
+
+  private async prepareSemanticInterestMatches(input: GateMessageInput): Promise<void> {
+    const semanticRetrieval = this.semanticRetrieval;
+    if (
+      semanticRetrieval === undefined ||
+      !semanticRetrieval.isFeatureEnabled('interestMatching') ||
+      !this.behavior.personaParticipation.enabled ||
+      input.signal?.aborted === true ||
+      input.inserted !== true ||
+      input.message.isHistoryBackfill === true ||
+      input.message.isSelf ||
+      input.message.sender.userId === this.getSelfUserId() ||
+      input.groupSendable === false ||
+      !this.isGroupAllowed(input.message.groupId) ||
+      this.blacklistSet.has(input.message.sender.userId)
+    ) {
+      return;
+    }
+    const interests = this.resolvePersonaInterests();
+    if (interests.length === 0) {
+      return;
+    }
+    try {
+      const labels = await semanticRetrieval.matchInterestLabels({
+        messageText: extractPlainText(input.message.segments),
+        interests,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
+      });
+      if (labels.length > 0) {
+        const messageKey = this.semanticInterestMessageKey(input.message);
+        this.semanticInterestLabelsByMessageKey.set(messageKey, labels);
+        if (this.semanticInterestLabelsByMessageKey.size > 1000) {
+          const oldest = this.semanticInterestLabelsByMessageKey.keys().next().value;
+          if (oldest !== undefined) {
+            this.semanticInterestLabelsByMessageKey.delete(oldest);
+          }
+        }
+      }
+    } catch {
+      // Semantic interest matching failures degrade to keyword matching.
+    }
+  }
+
+  private semanticInterestMessageKey(message: {
+    readonly platform: Platform;
+    readonly groupId: string;
+    readonly messageId: string;
+  }): string {
+    return `${message.platform}:${message.groupId}:${message.messageId}`;
   }
 
   evaluateMessageSync(input: GateMessageInput): GateDecision {
@@ -3316,6 +3375,29 @@ export class SpeakGate {
         humanRecentMessages,
         config: participationConfig,
       });
+    }
+
+    const semanticMessageKey = this.semanticInterestMessageKey(params.triggerMessage);
+    const semanticLabels = this.semanticInterestLabelsByMessageKey.get(semanticMessageKey);
+    if (semanticLabels !== undefined) {
+      this.semanticInterestLabelsByMessageKey.delete(semanticMessageKey);
+    }
+    if (participation !== undefined && semanticLabels !== undefined && semanticLabels.length > 0) {
+      const seen = new Set(participation.matchedInterests);
+      const merged = [...participation.matchedInterests];
+      for (const label of semanticLabels) {
+        if (!seen.has(label)) {
+          seen.add(label);
+          merged.push(label);
+        }
+      }
+      if (merged.length > participation.matchedInterests.length) {
+        participation = {
+          ...participation,
+          matchedInterests: merged,
+          interestMultiplier: computeInterestMultiplier(merged.length, participationConfig),
+        };
+      }
     }
 
     const { probability } = computeNonMentionProbability({

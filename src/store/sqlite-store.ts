@@ -109,6 +109,8 @@ export interface SqliteStoreOptions {
 
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 const DEFAULT_SEARCH_LIMIT = 20;
+const DEFAULT_EMBEDDING_SEARCH_LIMIT = 20;
+const DEFAULT_EMBEDDING_MIN_SIMILARITY = -1;
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
@@ -508,6 +510,26 @@ function encodeEmbeddingVector(vector: Float32Array): Buffer {
     offset += FLOAT32_BYTE_LENGTH;
   }
   return buffer;
+}
+
+function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  if (a.length === 0 || a.length !== b.length) {
+    return Number.NaN;
+  }
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let index = 0; index < a.length; index += 1) {
+    const av = a[index] ?? 0;
+    const bv = b[index] ?? 0;
+    dot += av * bv;
+    normA += av * av;
+    normB += bv * bv;
+  }
+  if (normA === 0 || normB === 0) {
+    return Number.NaN;
+  }
+  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
 }
 
 function decodeEmbeddingVector(raw: SQLOutputValue | undefined): Float32Array | null {
@@ -1633,16 +1655,70 @@ export class SqliteStore implements Store {
   searchEmbeddings(params: SearchEmbeddingsParams): Promise<readonly EmbeddingRecord[]> {
     return asPromise(() => {
       this.assertOpen();
-      requirePlatformValue(params.platform, 'platform');
-      requireMemoryKey(params.groupId, 'groupId');
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
       if (!(params.queryVector instanceof Float32Array)) {
         throw new TypeError('queryVector must be a Float32Array');
       }
-      if (params.limit !== undefined && (!Number.isInteger(params.limit) || params.limit < 0)) {
-        throw new RangeError(`limit must be a non-negative integer, got: ${params.limit}`);
+      const limit = params.limit ?? DEFAULT_EMBEDDING_SEARCH_LIMIT;
+      if (!Number.isInteger(limit) || limit < 0) {
+        throw new RangeError(`limit must be a non-negative integer, got: ${limit}`);
       }
-      // Reserved for M9-2 semantic ranking; parameters are validated now to freeze the API.
-      return [];
+      const minSimilarity = params.minSimilarity ?? DEFAULT_EMBEDDING_MIN_SIMILARITY;
+      if (
+        typeof minSimilarity !== 'number' ||
+        !Number.isFinite(minSimilarity) ||
+        minSimilarity < -1 ||
+        minSimilarity > 1
+      ) {
+        throw new RangeError(
+          `minSimilarity must be a finite number in [-1, 1], got: ${String(minSimilarity)}`,
+        );
+      }
+      if (params.model !== undefined && params.model !== null && typeof params.model !== 'string') {
+        throw new TypeError('model must be a string or null when provided');
+      }
+      if (limit === 0 || params.queryVector.length === 0) {
+        return [];
+      }
+
+      const hasModelFilter = params.model !== undefined;
+      const modelFilterSql =
+        params.model === null ? ' AND model IS NULL' : hasModelFilter ? ' AND model = ?' : '';
+      const modelFilterParams = hasModelFilter && params.model !== null ? [params.model] : [];
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            id, platform, group_id, content_hash, content, vector_blob, model, dimensions,
+            created_at, updated_at
+          FROM embeddings
+          WHERE platform = ? AND group_id = ?${modelFilterSql}
+          ORDER BY updated_at DESC, id DESC
+        `,
+        )
+        .all(platform, groupId, ...modelFilterParams);
+
+      const scored: { readonly record: EmbeddingRecord; readonly similarity: number }[] = [];
+      for (const row of rows) {
+        const record = rowToEmbeddingRecord(row);
+        const vector = record.vector;
+        if (vector === null || vector.length !== params.queryVector.length) {
+          continue;
+        }
+        const similarity = cosineSimilarity(params.queryVector, vector);
+        if (!Number.isFinite(similarity) || similarity < minSimilarity) {
+          continue;
+        }
+        scored.push({ record, similarity });
+      }
+      scored.sort(
+        (left, right) =>
+          right.similarity - left.similarity ||
+          right.record.updatedAt - left.record.updatedAt ||
+          right.record.id - left.record.id,
+      );
+      return scored.slice(0, limit).map((entry) => entry.record);
     });
   }
 
@@ -3289,35 +3365,51 @@ export class SqliteStore implements Store {
     return asPromise(() =>
       this.withWriteTransaction(() => {
         const cutoff = requireSafeNonNegativeInteger(cutoffMs, 'cutoffMs');
-        const res = this.db
+        const expiredRows = this.db
           .prepare(
             `
-            DELETE FROM member_notes
-            WHERE rowid IN (
-              SELECT n.rowid
-              FROM member_notes n
-              LEFT JOIN (
-                SELECT platform, group_id, sender_id, MAX(timestamp) AS latest_message_at
-                FROM messages
-                GROUP BY platform, group_id, sender_id
-              ) m
-                ON m.platform = n.platform
-               AND m.group_id = n.group_id
-               AND m.sender_id = n.user_id
-              WHERE COALESCE(
-                CASE
-                  WHEN m.latest_message_at IS NULL THEN n.pruned_last_activity_at
-                  WHEN n.pruned_last_activity_at IS NULL THEN m.latest_message_at
-                  ELSE MAX(m.latest_message_at, n.pruned_last_activity_at)
-                END,
-                n.updated_at
-              ) < ?
-            )
+            SELECT
+              n.rowid AS note_rowid,
+              n.platform AS platform,
+              n.group_id AS group_id,
+              n.note AS note
+            FROM member_notes n
+            LEFT JOIN (
+              SELECT platform, group_id, sender_id, MAX(timestamp) AS latest_message_at
+              FROM messages
+              GROUP BY platform, group_id, sender_id
+            ) m
+              ON m.platform = n.platform
+             AND m.group_id = n.group_id
+             AND m.sender_id = n.user_id
+            WHERE COALESCE(
+              CASE
+                WHEN m.latest_message_at IS NULL THEN n.pruned_last_activity_at
+                WHEN n.pruned_last_activity_at IS NULL THEN m.latest_message_at
+                ELSE MAX(m.latest_message_at, n.pruned_last_activity_at)
+              END,
+              n.updated_at
+            ) < ?
           `,
           )
-          .run(cutoff);
+          .all(cutoff);
 
-        return Number(res.changes);
+        const deleteNote = this.db.prepare('DELETE FROM member_notes WHERE rowid = ?');
+        const deleteEmbedding = this.db.prepare(
+          'DELETE FROM embeddings WHERE platform = ? AND group_id = ? AND content_hash = ?',
+        );
+        for (const row of expiredRows) {
+          const rowId = requireNumber(row, 'note_rowid');
+          const platform = requirePlatformColumn(row);
+          const groupId = requireString(row, 'group_id');
+          const note = requireString(row, 'note');
+          deleteNote.run(rowId);
+          if (note.length > 0) {
+            const noteHash = createHash('sha256').update(note, 'utf8').digest('hex');
+            deleteEmbedding.run(platform, groupId, noteHash);
+          }
+        }
+        return expiredRows.length;
       }),
     );
   }
