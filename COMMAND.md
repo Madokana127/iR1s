@@ -187,6 +187,35 @@ node --import tsx scripts/qqbot-marathon.ts --m7-gentle --allow-send
 - **门控前退出诊断**：当有实时入站但主 `gate_decision` 为 0 时，长测心跳行与结束摘要会独立输出 `门控前退出`，`marathon-summary.json` 的 `groups.preGateExits`（及 `perGroup.<alias>.preGateExits`、`ambiguousAttribution.preGateExits`）与 `--m7-gentle` 的 `events.jsonl` 中的 `preGateExits` 仅记录固定匿名枚举计数（不计入 `gate_decision`，不含群号、用户、正文或原始字段）。常见原因为持久静音或不可发（`admin_muted`、`platform_muted`、`platform_removed`、`admin_muted_and_unsendable`）、重复写入（`duplicate_message`）、管理指令处理（`admin_command_handled`）、未许可群（`group_not_allowed`），以及 `updated_existing`、`recalled_before_gate`、`session_stopped`、`session_unavailable`（未列举值归入 `unknown`）。复测排查可直接只读运行 `node --import tsx scripts/qqbot-marathon.ts --m7-gentle`（不传 `--allow-send`）观察首个心跳与汇总定位原因，不会自动解除静音、清理历史数据库或放宽发送限制。
 - **历史 `platform_removed` 安全恢复**：本项目不主动查询离线重入历史或群成员状态，也不会仅凭普通群消息、`@` 或通知开关事件（`GROUP_MSG_RECEIVE`/`GROUP_MSG_REJECT`）自动清除持久 `removed` 状态；同时严格要求同群 `GROUP_ADD_ROBOT` 携带有效且时间严格更新的时间戳（同时间/更早，或缺失/无效/超漂移回退的时间戳均不恢复），且不会解除 `admin_muted` 或平台禁言（含先 `muted` 后移出再添加）。单群安全核对与恢复路径：先以只读方式启动 `node --import tsx scripts/qqbot-marathon.ts --m7-gentle`（不传 `--allow-send`）确认 `门控前退出` 仅含 `platform_removed`；仅在目标群管理员愿意且可将机器人重新邀请入群时，保持该只读进程在线，由管理员移出机器人并隔开数秒后再重新邀请，使网关推送严格更新的同群 `GROUP_ADD_ROBOT`（零发言、不改动其他群与历史数据、保留静音与平台禁言）；重加后再在群内发新消息，比较新消息前后的 `入站`、`门控` 与 `门控前退出` 计数增量以确认 `platform_removed` 不再增加。禁止清空/删除数据库、批量重置 `group_states`、发送主动探测消息或放宽默认只读限制。
 
+### `scripts/marathon-viewer.html`：长测报告查看器（本地离线 WebUI）
+
+纯前端单文件 HTML，拖入或选择 `marathon-summary.json` 即可查看脱敏汇总数据，无需服务端、不上传数据、不读取配置/数据库/日志原文。
+
+**使用方式**：
+
+1. 在浏览器中打开 `scripts/marathon-viewer.html`（本地 `file://` 协议）
+2. 拖入或点击选择 M7+M8 长测生成的 `marathon-summary.json`（位于 `data/qqbot-marathon/data/` 或 `data/qqbot-marathon/runs/<安全时间戳-随机后缀>/`）
+3. 自动渲染以下 7 类监控数据：
+   - **运行状态**：schemaVersion、模式、status、退出原因/码、开始/结束时间、实际运行时长、心跳计数
+   - **网关健康**：Gateway Ready 状态、重连次数、心跳超时、运行时错误计数
+   - **群覆盖**：活跃群数、总入站/门控决策、各群入站/提及/门控/实际发送表格
+   - **预算与模型**：每日预算、已用/剩余 Token、LLM 回合数
+   - **M8 生命周期**：人格刷新成功/版本变化、会话重置/代次推进、管理员指令处理计数
+   - **M7 影子对照**（启用时）：status、额外模型调用/Token、对齐统计（双方回复/沉默/分歧）
+   - **缺失样本或未正常终结**（若存在）：missingSamples、missingSampleNotes
+
+**数据边界**：
+
+- ✅ 仅消费用户选择的 `marathon-summary.json` 脱敏汇总
+- ✅ 本地打开无网络请求（除 CDN 加载图表库，或全部内联）
+- ✅ 按白名单展示，未知键值不透传
+- ✅ `unavailable`、`undecided`、未正常终结不误显示为 0
+- ❌ 不读取配置文件（`config.yaml`、`config.local.yaml`）
+- ❌ 不读取数据库（`ir1s.db`）或日志原文（`events.jsonl` 仅读取已脱敏的固定字段）
+- ❌ 不启停机器人、不发送消息、不调整配额
+
+**适用场景**：复盘对比、多群分析、影子对照详细查看、非技术协作者参与评审。不承诺实时刷新（需手动重新拖入最新报告）。
+
 ## 4. 群内管理与记忆指令
 
 群内指令由确定性入口直接处理（不经模型门控），前缀取 `admin.commandPrefix`（默认 `/`），指令词不区分大小写；正文可省略 `@bot`，裸 `/status` 等同样按指令解析。消息正文仅允许纯文本或单个前置 `@bot`（不能含其他 `@`、`@全体` 或图片/引用段）。忽略来源：平台 `sender.isBot` 或 `behavior.knownBotIds` 的机器人管理指令形消息由管理指令入口拦截并记为 `admin_command_handled`，不执行、不回复、不回落普通门控或模型；机器人自身与 `isHistoryBackfill` 的消息在运行时进入管理指令入口前即被排除，不经过该入口，也不会记为 `admin_command_handled`。重复投递（未入库）同样不执行、不回复，非忽略来源按 `isAuthorized` 返回。非白名单群一律忽略；普通成员记忆指令（`/memory me` 等）保持原有处理。

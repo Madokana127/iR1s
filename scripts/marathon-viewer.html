@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>iR1s 长测报告查看器</title>
+    <style>
+      :root {
+        --bg: #ffffff;
+        --surface: #f5f5f5;
+        --border: #e0e0e0;
+        --text: #212121;
+        --text-secondary: #757575;
+        --accent: #1976d2;
+        --success: #388e3c;
+        --warning: #f57c00;
+        --error: #d32f2f;
+        --radius: 8px;
+        --shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme='light']) {
+          --bg: #121212;
+          --surface: #1e1e1e;
+          --border: #333;
+          --text: #e0e0e0;
+          --text-secondary: #9e9e9e;
+          --accent: #64b5f6;
+          --success: #81c784;
+          --warning: #ffb74d;
+          --error: #e57373;
+          --shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+        }
+      }
+      :root[data-theme='dark'] {
+        --bg: #121212;
+        --surface: #1e1e1e;
+        --border: #333;
+        --text: #e0e0e0;
+        --text-secondary: #9e9e9e;
+        --accent: #64b5f6;
+        --success: #81c784;
+        --warning: #ffb74d;
+        --error: #e57373;
+        --shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
+      }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        font-family:
+          system-ui,
+          -apple-system,
+          sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+        padding: 16px;
+        min-height: 100vh;
+      }
+      .container {
+        max-width: 1200px;
+        margin: 0 auto;
+      }
+      header {
+        text-align: center;
+        margin-bottom: 24px;
+      }
+      h1 {
+        font-size: 24px;
+        font-weight: 600;
+        margin-bottom: 8px;
+      }
+      .upload-zone {
+        background: var(--surface);
+        border: 2px dashed var(--border);
+        border-radius: var(--radius);
+        padding: 32px;
+        text-align: center;
+        cursor: pointer;
+        transition: all 0.2s;
+        margin-bottom: 24px;
+      }
+      .upload-zone:hover,
+      .upload-zone.drag-over {
+        border-color: var(--accent);
+        background: var(--bg);
+      }
+      .upload-zone input {
+        display: none;
+      }
+      .card {
+        background: var(--surface);
+        border-radius: var(--radius);
+        padding: 20px;
+        margin-bottom: 20px;
+        box-shadow: var(--shadow);
+      }
+      .card h2 {
+        font-size: 18px;
+        font-weight: 600;
+        margin-bottom: 12px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .badge {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .badge.success {
+        background: var(--success);
+        color: white;
+      }
+      .badge.warning {
+        background: var(--warning);
+        color: white;
+      }
+      .badge.error {
+        background: var(--error);
+        color: white;
+      }
+      .badge.neutral {
+        background: var(--border);
+        color: var(--text);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+      .metric {
+        padding: 12px;
+        background: var(--bg);
+        border-radius: 6px;
+      }
+      .metric-label {
+        font-size: 12px;
+        color: var(--text-secondary);
+        margin-bottom: 4px;
+      }
+      .metric-value {
+        font-size: 20px;
+        font-weight: 600;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 12px;
+      }
+      th,
+      td {
+        text-align: left;
+        padding: 8px;
+        border-bottom: 1px solid var(--border);
+      }
+      th {
+        font-weight: 600;
+        color: var(--text-secondary);
+        font-size: 14px;
+      }
+      .error-message {
+        background: var(--error);
+        color: white;
+        padding: 16px;
+        border-radius: var(--radius);
+        margin-bottom: 20px;
+      }
+      .hidden {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <h1>iR1s 长测报告查看器</h1>
+        <p style="color: var(--text-secondary); font-size: 14px">
+          仅展示脱敏汇总数据，不读取配置/数据库/日志原文
+        </p>
+      </header>
+
+      <div class="upload-zone" id="uploadZone">
+        <input type="file" id="fileInput" accept=".json" />
+        <p style="font-size: 16px; margin-bottom: 8px">📁 拖入或点击选择 marathon-summary.json</p>
+        <p style="color: var(--text-secondary); font-size: 14px">
+          支持 M7+M8 长测报告（schemaVersion 1）
+        </p>
+      </div>
+
+      <div id="errorContainer" class="hidden"></div>
+      <div id="reportContainer" class="hidden"></div>
+    </div>
+
+    <script>
+      const uploadZone = document.getElementById('uploadZone');
+      const fileInput = document.getElementById('fileInput');
+      const errorContainer = document.getElementById('errorContainer');
+      const reportContainer = document.getElementById('reportContainer');
+
+      uploadZone.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', (e) => {
+        if (e.target.files[0]) loadFile(e.target.files[0]);
+      });
+
+      uploadZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        uploadZone.classList.add('drag-over');
+      });
+      uploadZone.addEventListener('dragleave', () => {
+        uploadZone.classList.remove('drag-over');
+      });
+      uploadZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        uploadZone.classList.remove('drag-over');
+        if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+      });
+
+      function loadFile(file) {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          try {
+            const data = JSON.parse(e.target.result);
+            renderReport(data);
+            errorContainer.classList.add('hidden');
+            reportContainer.classList.remove('hidden');
+          } catch (err) {
+            showError('JSON 解析失败：' + err.message);
+          }
+        };
+        reader.onerror = () => showError('文件读取失败');
+        reader.readAsText(file);
+      }
+
+      function showError(msg) {
+        errorContainer.innerHTML = `<div class="error-message">${escapeHtml(msg)}</div>`;
+        errorContainer.classList.remove('hidden');
+        reportContainer.classList.add('hidden');
+      }
+
+      function escapeHtml(text) {
+        const div = document.createElement('div');
+        div.textContent = text;
+        return div.innerHTML;
+      }
+
+      function formatDuration(ms) {
+        if (typeof ms !== 'number' || ms < 0) return 'N/A';
+        const h = Math.floor(ms / 3600000);
+        const m = Math.floor((ms % 3600000) / 60000);
+        const s = Math.floor((ms % 60000) / 1000);
+        return `${h}h ${m}m ${s}s`;
+      }
+
+      function formatTimestamp(iso) {
+        if (!iso) return 'N/A';
+        try {
+          return new Date(iso).toLocaleString('zh-CN', { hour12: false });
+        } catch {
+          return iso;
+        }
+      }
+
+      function formatNumber(n) {
+        return typeof n === 'number' ? n.toLocaleString('zh-CN') : 'N/A';
+      }
+
+      function renderReport(data) {
+        const schema = data.schemaVersion;
+        const mode = data.mode || 'unknown';
+        const status = data.status || 'unknown';
+        const timing = data.timing || {};
+        const exit = data.exit || {};
+        const groups = data.groups || {};
+        const send = data.send || {};
+        const modelAndBudget = data.modelAndBudget || {};
+        const reconnects = data.reconnectsAndErrors || {};
+        const m8 = data.m8 || {};
+        const shadow = data.shadowComparison || {};
+        const missingSamples = data.missingSamples || [];
+        const missingSampleNotes = data.missingSampleNotes || [];
+
+        let html = '';
+
+        // 1. 顶部状态卡片
+        html += `<div class="card">
+        <h2>运行状态</h2>
+        <div class="grid">
+          <div class="metric">
+            <div class="metric-label">Schema 版本</div>
+            <div class="metric-value">${schema ?? 'N/A'}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">模式</div>
+            <div class="metric-value">${escapeHtml(mode)}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">状态</div>
+            <div class="metric-value">
+              <span class="badge ${status === 'completed' ? 'success' : status === 'running' ? 'warning' : 'neutral'}">${escapeHtml(status)}</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">退出原因</div>
+            <div class="metric-value">${escapeHtml(exit.reason || 'N/A')}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">退出码</div>
+            <div class="metric-value ${exit.code !== 0 ? 'error' : ''}" style="color: ${exit.code !== 0 ? 'var(--error)' : 'inherit'};">${exit.code ?? 'N/A'}</div>
+          </div>
+        </div>
+        <div class="grid">
+          <div class="metric">
+            <div class="metric-label">开始时间</div>
+            <div class="metric-value" style="font-size: 14px;">${formatTimestamp(timing.startedAtIso)}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">结束时间</div>
+            <div class="metric-value" style="font-size: 14px;">${formatTimestamp(timing.endedAtIso)}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">实际运行时长</div>
+            <div class="metric-value" style="font-size: 16px;">${formatDuration(timing.actualDurationMs)}</div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">心跳计数</div>
+            <div class="metric-value">${formatNumber(timing.heartbeatCount)}</div>
+          </div>
+        </div>
+      </div>`;
+
+        // 2. 网关与错误
+        html += `<div class="card">
+        <h2>网关健康</h2>
+        <div class="grid">
+          <div class="metric">
+            <div class="metric-label">Gateway Ready</div>
+            <div class="metric-value">
+              <span class="badge ${timing.gatewayReady ? 'success' : 'error'}">${timing.gatewayReady ? '是' : '否'}</span>
+            </div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">重连次数</div>
+            <div class="metric-value" style="color: ${(reconnects.gatewayReconnectCount || 0) > 0 ? 'var(--warning)' : 'inherit'};">
+              ${formatNumber(reconnects.gatewayReconnectCount)}
+            </div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">心跳超时</div>
+            <div class="metric-value" style="color: ${(reconnects.gatewayHeartbeatTimeoutCount || 0) > 0 ? 'var(--error)' : 'inherit'};">
+              ${formatNumber(reconnects.gatewayHeartbeatTimeoutCount)}
+            </div>
+          </div>
+          <div class="metric">
+            <div class="metric-label">运行时错误</div>
+            <div class="metric-value" style="color: ${(reconnects.runtimeErrorCount || 0) > 0 ? 'var(--error)' : 'inherit'};">
+              ${formatNumber(reconnects.runtimeErrorCount)}
+            </div>
+          </div>
+        </div>
+      </div>`;
+
+        reportContainer.innerHTML =
+          html +
+          renderGroupsCard(groups) +
+          renderBudgetCard(modelAndBudget) +
+          renderM8Card(m8) +
+          renderShadowCard(shadow) +
+          renderMissingSamples(missingSamples, missingSampleNotes);
+      }
+
+      function renderGroupsCard(groups) {
+        const perGroup = groups.perGroup || {};
+        let html = `<div class="card"><h2>群覆盖（共 ${groups.activeGroupsCount ?? 0} 个活跃群）</h2>`;
+        html += `<div class="grid">
+        <div class="metric"><div class="metric-label">总入站消息</div><div class="metric-value">${formatNumber(groups.totalInboundMessages)}</div></div>
+        <div class="metric"><div class="metric-label">总门控决策</div><div class="metric-value">${formatNumber(groups.totalGateDecisions)}</div></div>
+      </div>`;
+
+        html += `<table><thead><tr><th>群别名</th><th>入站</th><th>提及</th><th>门控决策</th><th>实际发送</th></tr></thead><tbody>`;
+        for (const [alias, g] of Object.entries(perGroup)) {
+          html += `<tr>
+          <td><code>${escapeHtml(alias)}</code></td>
+          <td>${formatNumber(g.inboundMessages)}</td>
+          <td>${formatNumber(g.inboundMentionMessages)}</td>
+          <td>${formatNumber(g.gate?.totalDecisions)}</td>
+          <td>${formatNumber(g.send?.sentCount)}</td>
+        </tr>`;
+        }
+        html += `</tbody></table></div>`;
+        return html;
+      }
+
+      function renderBudgetCard(modelAndBudget) {
+        let html = `<div class="card"><h2>预算与模型</h2><div class="grid">`;
+        html += `<div class="metric"><div class="metric-label">每日预算</div><div class="metric-value">${formatNumber(modelAndBudget.dailyTokenBudget)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">已用 Token</div><div class="metric-value">${formatNumber(modelAndBudget.reportedTotalTokens)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">剩余 Token</div><div class="metric-value">${formatNumber(modelAndBudget.latestDayRemainingTokens)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">LLM 回合数</div><div class="metric-value">${formatNumber(modelAndBudget.llmCalledTurns)}</div></div>`;
+        html += `</div></div>`;
+        return html;
+      }
+
+      function renderM8Card(m8) {
+        const persona = m8.persona || {};
+        const session = m8.session || {};
+        const admin = m8.adminCommands || {};
+        let html = `<div class="card"><h2>M8 生命周期</h2>`;
+        html += `<div class="grid">`;
+        html += `<div class="metric"><div class="metric-label">人格刷新成功</div><div class="metric-value">${formatNumber(persona.refreshSuccesses)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">人格版本变化</div><div class="metric-value">${formatNumber(persona.refreshVersionChanges)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">会话重置成功</div><div class="metric-value">${formatNumber(session.resetSuccesses)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">会话代次推进</div><div class="metric-value">${formatNumber(session.generationAdvances)}</div></div>`;
+        html += `</div>`;
+        if (admin.handledByCommand) {
+          html += `<p style="margin-top: 12px; font-size: 14px; color: var(--text-secondary);">管理员指令：`;
+          for (const [cmd, count] of Object.entries(admin.handledByCommand)) {
+            if (count > 0)
+              html += `<span class="badge neutral" style="margin: 2px;">${escapeHtml(cmd)}: ${count}</span> `;
+          }
+          html += `</p>`;
+        }
+        html += `</div>`;
+        return html;
+      }
+
+      function renderShadowCard(shadow) {
+        if (!shadow || shadow.status === 'disabled') return '';
+        let html = `<div class="card"><h2>M7 影子对照</h2><div class="grid">`;
+        html += `<div class="metric"><div class="metric-label">状态</div><div class="metric-value"><span class="badge ${shadow.status === 'stopped' ? 'success' : shadow.status === 'active' ? 'warning' : 'neutral'}">${escapeHtml(shadow.status || 'N/A')}</span></div></div>`;
+        html += `<div class="metric"><div class="metric-label">额外模型调用</div><div class="metric-value" style="color: ${shadow.modelCalls > 0 ? 'var(--warning)' : 'var(--success)'};">${formatNumber(shadow.modelCalls)}</div></div>`;
+        html += `<div class="metric"><div class="metric-label">额外 Token</div><div class="metric-value" style="color: ${shadow.modelTokens > 0 ? 'var(--warning)' : 'var(--success)'};">${formatNumber(shadow.modelTokens)}</div></div>`;
+        html += `</div>`;
+        if (shadow.alignment) {
+          const a = shadow.alignment;
+          html += `<p style="margin-top: 12px; font-size: 14px;">对齐统计：可比对 ${a.comparablePairs ?? 0}，双方回复 ${a.bothReply ?? 0}，双方沉默 ${a.bothSilence ?? 0}，候选回复/主沉默 ${a.candidateReplyMainSilence ?? 0}，候选沉默/主回复 ${a.candidateSilenceMainReply ?? 0}</p>`;
+        }
+        html += `</div>`;
+        return html;
+      }
+
+      function renderMissingSamples(samples, notes) {
+        if ((!samples || samples.length === 0) && (!notes || notes.length === 0)) return '';
+        let html = `<div class="card"><h2 style="color: var(--warning);">⚠️ 缺失样本或未正常终结</h2>`;
+        if (samples && samples.length > 0) {
+          html += `<p style="margin-bottom: 8px;">缺失样本：</p><ul>`;
+          samples.forEach((s) => (html += `<li><code>${escapeHtml(s)}</code></li>`));
+          html += `</ul>`;
+        }
+        if (notes && notes.length > 0) {
+          html += `<p style="margin-top: 12px; margin-bottom: 8px;">说明：</p><ul>`;
+          notes.forEach((n) => (html += `<li>${escapeHtml(n)}</li>`));
+          html += `</ul>`;
+        }
+        html += `</div>`;
+        return html;
+      }
+    </script>
+  </body>
+</html>
+`;
