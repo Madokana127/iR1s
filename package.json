@@ -15,7 +15,10 @@
   "files": [
     "dist",
     "examples",
-    "config.example.yaml"
+    "scripts",
+    "config.example.yaml",
+    "COMMAND.md",
+    "README.md"
   ],
   "type": "module",
   "bin": {
