@@ -138,7 +138,7 @@ examples/      # 模拟群聊剧本（sim-demo.jsonl、sim-eval.jsonl）与人�
 scripts/       # 手动冒烟、协议探测、门控校准、打包安装 smoke、搜索探针与端口测量脚本（不进自动测试）
 test/          # Vitest 离线测试套件与匿名化测试夹具
 docs/          # 架构设计、调研记录与测试说明文档
-.github/       # CI 验证与受限 v0.1.0 发版工作流（workflows/ci.yml）
+.github/       # 跨平台 CI 验证与 v* 标签自动构建发版工作流（workflows/ci.yml）
 ```
 
 ## 5. 本地打包与 Windows / macOS 实机验证

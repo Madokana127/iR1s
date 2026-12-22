@@ -4,11 +4,13 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
   pull_request:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish v0.1.0 GitHub Release (main only)'
+        description: 'Publish GitHub Release for current package.json version (main only)'
         type: boolean
         required: false
         default: false
@@ -86,13 +88,14 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Publish v0.1.0 Release
+    name: Publish GitHub Release
     needs: verify
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      inputs.publish == true &&
-      github.ref == 'refs/heads/main' &&
-      inputs.commit_sha == github.sha
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' &&
+       inputs.publish == true &&
+       github.ref == 'refs/heads/main' &&
+       inputs.commit_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -102,23 +105,58 @@ jobs:
         with:
           name: release-package
           path: release-assets
-      - name: Verify preconditions and create v0.1.0 Release
+      - name: Verify preconditions and create GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          MAIN_HEAD=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
-          test "${MAIN_HEAD}" = "${GITHUB_SHA}"
-          TAG_HITS=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/v0.1.0" --jq '[.[] | select(.ref == "refs/tags/v0.1.0")] | length')
-          test "${TAG_HITS}" -eq 0
-          REL_HITS=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '[.[] | select(.tag_name == "v0.1.0")] | length')
-          test "${REL_HITS}" -eq 0
-          node -e "const f=require('node:fs').readdirSync('release-assets').sort();if(f.length!==2||f[0]!=='SHA256SUMS'||f[1]!=='ir1s-0.1.0.tgz')process.exit(1)"
-          (cd release-assets && grep -Eq '^[0-9a-f]{64}  ir1s-0\.1\.0\.tgz$' SHA256SUMS && test "$(wc -l < SHA256SUMS)" -eq 1 && sha256sum -c SHA256SUMS)
-          tar -xOzf release-assets/ir1s-0.1.0.tgz package/package.json | node -e "const p=JSON.parse(require('node:fs').readFileSync(0,'utf8'));if(p.name!=='ir1s'||p.version!=='0.1.0'||p.private!==true)process.exit(1)"
-          gh release create v0.1.0 release-assets/ir1s-0.1.0.tgz release-assets/SHA256SUMS \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "iR1s v0.1.0" \
-            --notes "iR1s v0.1.0（提交 ${GITHUB_SHA}）。未发布到 npm，请下载 ir1s-0.1.0.tgz 并使用 SHA256SUMS 校验后本地安装，详见 DEVELOP.md 第 5 节。"
+          # The assets directory must contain exactly SHA256SUMS plus the single package tarball.
+          test "$(find release-assets -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 2
+          test -f release-assets/SHA256SUMS
+          test "$(find release-assets -maxdepth 1 -type f -name 'ir1s-*.tgz' | wc -l | tr -d ' ')" -eq 1
+          ARCHIVE=$(basename "$(find release-assets -maxdepth 1 -type f -name 'ir1s-*.tgz')")
+          VER=$(tar -xOzf "release-assets/${ARCHIVE}" package/package.json | node -e "
+            const p = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+            if (p.name !== 'ir1s' || !/^\d+\.\d+\.\d+$/.test(p.version) || p.private !== true) process.exit(1);
+            process.stdout.write(p.version);
+          ")
+          test "${ARCHIVE}" = "ir1s-${VER}.tgz"
+          TAG="v${VER}"
+          VER_ESCAPED=$(printf '%s' "${VER}" | sed 's/\./\\./g')
+          test "$(wc -l < release-assets/SHA256SUMS | tr -d ' ')" -eq 1
+          grep -Eq "^[0-9a-f]{64}  ir1s-${VER_ESCAPED}\.tgz$" release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            test "${GITHUB_REF}" = "refs/tags/${TAG}"
+            COMPARE_STATUS=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${GITHUB_SHA}" --jq .status)
+            if [ "${COMPARE_STATUS}" != "identical" ] && [ "${COMPARE_STATUS}" != "behind" ]; then
+              echo "tag commit is not on main: ${COMPARE_STATUS}"
+              exit 1
+            fi
+          else
+            MAIN_HEAD=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq .object.sha)
+            test "${MAIN_HEAD}" = "${GITHUB_SHA}"
+            TAG_REF="refs/tags/${TAG}"
+            TAG_HITS=$(gh api "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq "[.[] | select(.ref == \"${TAG_REF}\")] | length")
+            test "${TAG_HITS}" -eq 0
+          fi
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "release ${TAG} already exists"
+            exit 1
+          fi
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            gh release create "${TAG}" "release-assets/ir1s-${VER}.tgz" release-assets/SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "iR1s ${TAG}" \
+              --generate-notes \
+              --notes "iR1s ${TAG}（提交 ${GITHUB_SHA}）。未发布到 npm，请下载 ir1s-${VER}.tgz 并使用 SHA256SUMS 校验后本地安装，详见 DEVELOP.md 第 5 节。"
+          else
+            gh release create "${TAG}" "release-assets/ir1s-${VER}.tgz" release-assets/SHA256SUMS \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "iR1s ${TAG}" \
+              --generate-notes \
+              --notes "iR1s ${TAG}（提交 ${GITHUB_SHA}）。未发布到 npm，请下载 ir1s-${VER}.tgz 并使用 SHA256SUMS 校验后本地安装，详见 DEVELOP.md 第 5 节。"
+          fi
