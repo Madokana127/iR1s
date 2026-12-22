@@ -1340,7 +1340,7 @@ describe('set-secret CLI command', () => {
     }
   });
 
-  it('b41.87 regression: handles promptWrite("\\n") errors and non-abort sleep failures without hanging, and leaves zero extra listeners when setRawMode(true) throws', async () => {
+  it('handles promptWrite("\\n") errors and non-abort sleep failures without hanging, and leaves zero extra listeners when setRawMode(true) throws', async () => {
     const temp = createTempDir();
     try {
       const botDir = path.join(temp.dir, 'b41-87-bot');

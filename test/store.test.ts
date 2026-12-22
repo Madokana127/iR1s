@@ -1184,7 +1184,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.25 regressions: ordered vs out-of-order recall/edit convergence, backfill upgrade, reply sync, and MAX_SAFE_INTEGER revision', async () => {
+  it('ordered vs out-of-order recall/edit convergence, backfill upgrade, reply sync, and MAX_SAFE_INTEGER revision', async () => {
     const orderedStore = await SqliteStore.open({ path: ':memory:' });
     const reorderedStore = await SqliteStore.open({ path: ':memory:' });
     try {
@@ -1331,7 +1331,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.32 regression: upgrades v5 DB with orphaned budget reservations and reconciles stale/cross-day while preserving fresh/same-instance', async () => {
+  it('upgrades v5 DB with orphaned budget reservations and reconciles stale/cross-day while preserving fresh/same-instance', async () => {
     const temp = createTempDbPath();
     try {
       mkdirSync(path.dirname(temp.dbPath), { recursive: true });
@@ -1441,7 +1441,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.33 (item 2a & 6): persists group_states and enforces exclusive dataDir lock with stale takeover', async () => {
+  it('persists group_states and enforces exclusive dataDir lock with stale takeover', async () => {
     const temp = createTempDbPath();
     try {
       const store = await SqliteStore.open({ path: temp.dbPath });
@@ -1504,7 +1504,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       expect(onDisk.instanceId).toBe('inst-3');
       await lock3.release();
 
-      // b41.38 #6: PID alive (recycled) + expired mtime -> stale lock reclaimed
+      // PID alive (recycled) + expired mtime -> stale lock reclaimed
       const staleByTimeDir = path.join(temp.dir, 'lock-stale-time');
       mkdirSync(staleByTimeDir, { recursive: true });
       const staleLockPath = path.join(staleByTimeDir, `${APP_SLUG}.lock`);
@@ -1534,7 +1534,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       expect(reclaimedByTime.staleOwner?.instanceId).toBe('recycled-pid-inst');
       await reclaimedByTime.release();
 
-      // b41.38 #6: PID alive + mismatched processStartTag -> reclaimed even when mtime is fresh
+      // PID alive + mismatched processStartTag -> reclaimed even when mtime is fresh
       writeFileSync(
         staleLockPath,
         JSON.stringify({
@@ -1559,7 +1559,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       expect(reclaimedByTag.staleOwner?.instanceId).toBe('tag-mismatch-inst');
       await reclaimedByTag.release();
 
-      // b41.38 #6: PID alive + fresh mtime + matching start tag -> refuses with full path, PID, startedAt, and manual delete hint
+      // PID alive + fresh mtime + matching start tag -> refuses with full path, PID, startedAt, and manual delete hint
       const activeLock = await acquireDataDirLock(staleByTimeDir, {
         instanceId: 'active-inst',
         pid: process.pid,
@@ -1593,7 +1593,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       expect(conflictMsg).toContain('手工删除该锁文件');
       await activeLock.release();
 
-      // b41.38 #8 & #11: leftover .tmp/.reclaim cleanup + symlink realpath canonicalization
+      // leftover .tmp/.reclaim cleanup + symlink realpath canonicalization
       const realTargetDir = path.join(temp.dir, 'real-lock-target');
       mkdirSync(realTargetDir, { recursive: true });
       const leftoverTmp = path.join(realTargetDir, `.${APP_SLUG}.lock.999999.old.tmp`);
@@ -1622,7 +1622,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.61 item 4: migrates cleanly from v7 -> latest and stays idempotent when sender_is_bot already exists at user_version=7', async () => {
+  it('migrates cleanly from v7 -> latest and stays idempotent when sender_is_bot already exists at user_version=7', async () => {
     // Part A: clean upgrade from a database created at version 7
     const temp = createTempDbPath();
     try {
@@ -1682,7 +1682,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.65 final: migrates v8 -> latest idempotently and enforces atomic daily send count slots', async () => {
+  it('migrates v8 -> latest idempotently and enforces atomic daily send count slots', async () => {
     const db = new DatabaseSync(':memory:');
     try {
       const res8 = runMigrations(db, DEFAULT_MIGRATIONS.slice(0, 8));
@@ -1724,7 +1724,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
       await store.refundDailySendSlot?.({ dayKey: '2026-12-08', timestamp: 1003 });
       expect(await store.getDailySendCount?.('2026-12-08')).toBe(1);
 
-      // b41.67 multi-slot atomic reserve, zero-slot no-op, and multi-slot refund
+      // Multi-slot atomic reserve, zero-slot no-op, and multi-slot refund
       const m1 = await store.tryConsumeDailySendSlot?.({
         dayKey: '2026-12-09',
         limit: 4,
@@ -1769,7 +1769,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     ).rejects.toThrow('SqliteStore is already closed');
   });
 
-  it('b41.70: migrates v9 -> latest idempotently, links message_media, and deletes cleaned media records cleanly', async () => {
+  it('migrates v9 -> latest idempotently, links message_media, and deletes cleaned media records cleanly', async () => {
     const db = new DatabaseSync(':memory:');
     try {
       const res9 = runMigrations(db, DEFAULT_MIGRATIONS.slice(0, 9));
@@ -1835,7 +1835,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.75: migrates v10 -> latest idempotently while preserving existing messages, media, and message_media', async () => {
+  it('migrates v10 -> latest idempotently while preserving existing messages, media, and message_media', async () => {
     const temp = createTempDbPath();
     try {
       mkdirSync(path.dirname(temp.dbPath), { recursive: true });
@@ -1917,7 +1917,7 @@ describe('SqliteStore on file-backed DB (WAL, concurrent writes, reopen)', () =>
     }
   });
 
-  it('b41.75: getMediaAppearanceStats excludes self, platform-flagged bots, and excludeSenderIds by default', async () => {
+  it('getMediaAppearanceStats excludes self, platform-flagged bots, and excludeSenderIds by default', async () => {
     const store = await SqliteStore.open({ path: ':memory:' });
     try {
       const h = 'c'.repeat(64);

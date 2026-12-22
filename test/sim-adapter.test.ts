@@ -887,7 +887,7 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
     }
   });
 
-  it('b41.25 regressions: out-of-order recall/edit convergence, reply sync, demo deduplication, passive rotation, UnknownOutcome mapping, and revision validation', async () => {
+  it('out-of-order recall/edit convergence, reply sync, demo deduplication, passive rotation, UnknownOutcome mapping, and revision validation', async () => {
     const clock = new ManualClock(1_000);
 
     // 1) Out-of-order recall/edit + backfill higher revision + reply segment update in SimAdapter
@@ -1102,7 +1102,7 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
     ).toThrow('revision');
   });
 
-  it('b41.32 regression: parses [uid:id] explicit userId, uses sim-nick: prefix for derived IDs, and prevents body spoofing', async () => {
+  it('parses [uid:id] explicit userId, uses sim-nick: prefix for derived IDs, and prevents body spoofing', async () => {
     const explicit = parseSimInputLine('[uid:alice-1] 小明: /usage');
     expect(explicit).toEqual({
       userId: 'alice-1',
@@ -1138,7 +1138,7 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
     }
   });
 
-  it('b41.100: isolates auto IDs per instance with the same fixed clock while keeping explicit IDs and anti-collision', async () => {
+  it('isolates auto IDs per instance with the same fixed clock while keeping explicit IDs and anti-collision', async () => {
     const clock = new ManualClock(1_000);
     const outputsA: string[] = [];
     const adapterA = new SimAdapter({
@@ -1186,7 +1186,7 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
     }
   });
 
-  it('b41.104: keeps sim outbound @ and interaction:true behavior unaffected', async () => {
+  it('keeps sim outbound @ and interaction:true behavior unaffected', async () => {
     const outputs: string[] = [];
     const adapter = new SimAdapter({
       groupId: 'sim-g-104',
@@ -1211,7 +1211,7 @@ describe('SimAdapter M1-0 lifecycle events, 3-state send outcomes, and sendPolic
     }
   });
 
-  it('b41.108.1: resolves dynamic botNickname and extraBotMentions with a pre-parse refresh hook', async () => {
+  it('resolves dynamic botNickname and extraBotMentions with a pre-parse refresh hook', async () => {
     const clock = new ManualClock(1_000);
     const outputs: string[] = [];
     const events: AdapterEvent[] = [];

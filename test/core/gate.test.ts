@@ -745,7 +745,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     expect(denied.exceededScope).toBe('user');
   });
 
-  it('b41.28 regressions: requires explicit inserted=true, keeps valid co-window mentioner on flush, avoids false repeat on distinct replies/@s, retains long signature windows, and counts superseded calibration drops', async () => {
+  it('requires explicit inserted=true, keeps valid co-window mentioner on flush, avoids false repeat on distinct replies/@s, retains long signature windows, and counts superseded calibration drops', async () => {
     // 1) Omitting inserted (even with mentionDebounceMs=0) skips without consuming quota
     {
       const clock = new ManualClock(0);
@@ -1029,7 +1029,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     }
   });
 
-  it('b41.31 regressions: respects abort signal before consuming quota, refreshes/removes pending windows, and tracks send slot reservations', async () => {
+  it('respects abort signal before consuming quota, refreshes/removes pending windows, and tracks send slot reservations', async () => {
     // 1) Aborted signal during async detectAddressing prevents consuming MentionQuotaTracker
     {
       const clock = new ManualClock(1_000);
@@ -1145,7 +1145,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     }
   });
 
-  it('b41.32 regression: empty or omitted allowedGroups denies all groups by default', async () => {
+  it('empty or omitted allowedGroups denies all groups by default', async () => {
     const clock = new ManualClock(1_000);
     const emptyGate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1176,7 +1176,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     );
   });
 
-  it('b41.58: skips sender.isBot=true messages for both spontaneous and direct-mention replies when allowReplyToBots=false', async () => {
+  it('skips sender.isBot=true messages for both spontaneous and direct-mention replies when allowReplyToBots=false', async () => {
     const clock = new ManualClock(1_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1219,7 +1219,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     expect(resMention.reason).toBe('known_bot');
   });
 
-  it('b41.65 (b): allowReplyToBots defaults to true, skips spontaneous bot messages, and allows 30 bot mentions/min by default (old tighter caps off)', async () => {
+  it('allowReplyToBots defaults to true, skips spontaneous bot messages, and allows 30 bot mentions/min by default (old tighter caps off)', async () => {
     const clock = new ManualClock(1_000);
     const defaults = createDefaultBehaviorConfig();
     expect(defaults.allowReplyToBots).toBe(true);
@@ -1310,7 +1310,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     ).toMatchObject({ action: 'respond_now', reason: 'direct_mention' });
   });
 
-  it('b41.58 / b41.65: enforces optional botReplyMaxPerMinute and botReplyMaxPerHour when explicitly configured', async () => {
+  it('enforces optional botReplyMaxPerMinute and botReplyMaxPerHour when explicitly configured', async () => {
     const clock = new ManualClock(1_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1369,7 +1369,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     ).toMatchObject({ action: 'respond_now', reason: 'direct_mention' });
   });
 
-  it('b41.61 item 5 / b41.65: enforces optional global bot-reply ceilings across multiple groups when configured', async () => {
+  it('enforces optional global bot-reply ceilings across multiple groups when configured', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1439,7 +1439,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     ).toMatchObject({ action: 'respond_now' });
   });
 
-  it('b41.65 (a): when speakerReplyLoopBreaker is enabled, exempts human @/quote mentions while keeping loop-breaker active for spontaneous replies', async () => {
+  it('when speakerReplyLoopBreaker is enabled, exempts human @/quote mentions while keeping loop-breaker active for spontaneous replies', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1563,7 +1563,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     });
   });
 
-  it('b41.65 (c): handles clock rollback / out-of-order timestamps conservatively and prunes expired map keys', () => {
+  it('handles clock rollback / out-of-order timestamps conservatively and prunes expired map keys', () => {
     const clock = new ManualClock(1_000_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1755,7 +1755,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
         );
       },
     },
-  ])('b41.65 addendum: adjusting $label changes gate behavior', async ({ override, run }) => {
+  ])('adjusting $label changes gate behavior', async ({ override, run }) => {
     const clock = new ManualClock(1_765_000_000_000);
     const gate = new SpeakGate({
       selfUserId: 'bot-1',
@@ -1779,7 +1779,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     await run(gate, clock);
   });
 
-  it('b41.66 item 5: speakerReplyLoopBreaker is OFF by default on SpeakGate (does not limit repeated replies when using defaults)', async () => {
+  it('speakerReplyLoopBreaker is OFF by default on SpeakGate (does not limit repeated replies when using defaults)', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const defaults = createDefaultBehaviorConfig();
     expect(defaults.speakerReplyLoopBreaker.enabled).toBe(false);
@@ -1816,7 +1816,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     expect(res.action).toBe('respond_now');
   });
 
-  it('b41.103: dynamic aliases boost probability case-insensitively while preserving bot anti-loop constraints', async () => {
+  it('dynamic aliases boost probability case-insensitively while preserving bot anti-loop constraints', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     let currentExtraAliases: string[] = ['XiaoYuan'];
 
@@ -1908,7 +1908,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     expect(plainMiss.action).toBe('skip');
   });
 
-  it('b41.103: detects human questions selectively and applies unansweredQuestionBoost without shrinking window or lifting quiet limits', async () => {
+  it('detects human questions selectively and applies unansweredQuestionBoost without shrinking window or lifting quiet limits', async () => {
     // 1) Question classifier positives & negatives
     expect(
       isHumanQuestionMessage(
@@ -2347,7 +2347,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     expect(laughQuoteState.hasAnsweredQuestion).toBe(false);
   });
 
-  it('b41.106.1 (old path baseline): unrelated message clears parallel human questions and 20s delayed continuation is attenuated by cooldown/sampling', async () => {
+  it('unrelated message clears parallel human questions and 20s delayed continuation is attenuated by cooldown/sampling', async () => {
     const t0 = 1_765_000_000_000;
     const qJia = makeMessage({
       messageId: 'old-q-jia',
@@ -2499,7 +2499,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     }
   });
 
-  it('b41.106.1 (M7-1 enabled): preserves parallel human questions, scopes bot question threads by platform/group/TTL/bounds, and enforces hard boundaries', async () => {
+  it('preserves parallel human questions, scopes bot question threads by platform/group/TTL/bounds, and enforces hard boundaries', async () => {
     const t0 = 1_765_000_000_000;
 
     // 1) Parallel human question attribution with preserveParallelQuestions=true
@@ -3171,7 +3171,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     }
   });
 
-  it('b41.106.2 (M7-2 SpeakGate): keeps direct mentions & strong continuations fast, merges interleaved windows into judge before probability miss, and skips pure chatter / @all', async () => {
+  it('keeps direct mentions & strong continuations fast, merges interleaved windows into judge before probability miss, and skips pure chatter / @all', async () => {
     const t0 = 1_765_000_000_000;
     const clock = new ManualClock(t0);
     const store = await SqliteStore.open({ path: ':memory:' });
@@ -3343,7 +3343,7 @@ describe('SpeakGate and GroupActivityTracker', () => {
     }
   });
 
-  it('b41.106.3 (M7-3 dynamicTiming): maintains independent per-topic windows, enforces first-candidate hard deadline, and isolates recalls', async () => {
+  it('maintains independent per-topic windows, enforces first-candidate hard deadline, and isolates recalls', async () => {
     const BASE_TIME = 1_765_000_000_000;
     const clock = new ManualClock(BASE_TIME);
     const store = await SqliteStore.open({ path: ':memory:' });

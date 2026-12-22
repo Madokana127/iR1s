@@ -621,7 +621,7 @@ admin:
       expect(badText).toContain('人设配置 (persona): 失败');
       expect(badText).toContain('每日预算 (budget): 失败');
 
-      // b41.33 item 8: sim-nick: admin userId produces explicit config validation error in doctor
+      // sim-nick: admin userId produces explicit config validation error in doctor
       const simNickAdminConfig = path.join(temp.dir, 'sim-nick-admin-doctor.yaml');
       writeFileSync(
         simNickAdminConfig,
@@ -829,7 +829,7 @@ qqbot:
     }
   });
 
-  it('b41.76 item 4: supports ir1s doctor --vision and --show-output with synthetic image against fake LLM endpoint', async () => {
+  it('supports ir1s doctor --vision and --show-output with synthetic image against fake LLM endpoint', async () => {
     const temp = createTempDir();
     const seenBodies: Array<Record<string, unknown>> = [];
     let mode: 'ok' | 'truncated' = 'ok';
@@ -979,7 +979,7 @@ groups:
     }
   });
 
-  it('b41.76 review items 3 & 4: aborts remaining vision probe on 401/402/403 (including wrapped cause errors) and scrubs secrets across --show-output and error paths', async () => {
+  it('aborts remaining vision probe on 401/402/403 (including wrapped cause errors) and scrubs secrets across --show-output and error paths', async () => {
     const temp = createTempDir();
     const apiSecret = 'sk-vision-super-secret-xyz987';
     const headerSecret = 'hdr-secret-token-abc654';

@@ -611,7 +611,7 @@ describe('ir1s capture-anon anonymizer and leak scanner', () => {
     );
   });
 
-  it('regression (b41.38 #1/#2/#3): handles full-width/split digits, case-folded & single-char nicknames, nested forward/node, and mface tokens', () => {
+  it('regression: handles full-width/split digits, case-folded & single-char nicknames, nested forward/node, and mface tokens', () => {
     const realQq1 = '123456789';
     const realQq2 = '987654321';
     const realGroup = '654321987';
@@ -773,7 +773,7 @@ describe('ir1s capture-anon anonymizer and leak scanner', () => {
     expect(plantedFindings.some((f) => f.category === 'un-anonymized-nickname')).toBe(true);
   });
 
-  it('property test (b41.38 #1): randomized captures with case/full-width/split-digit/single-char/nested-forward variants always pass self-check with 0 leaks', () => {
+  it('property test: randomized captures with case/full-width/split-digit/single-char/nested-forward variants always pass self-check with 0 leaks', () => {
     let seed = 0x5eed1234;
     const nextRand = (): number => {
       seed = (seed * 1664525 + 1013904223) >>> 0;
@@ -885,7 +885,7 @@ describe('ir1s capture-anon anonymizer and leak scanner', () => {
     }
   });
 
-  it('regression (b41.38 #5/#9): supports --skip-bad-lines on truncated JSONL and --allow-numeric-key for unknown numeric metadata', async () => {
+  it('regression: supports --skip-bad-lines on truncated JSONL and --allow-numeric-key for unknown numeric metadata', async () => {
     const temp = createTempDir();
     const halfInput = path.join(temp.dir, 'half-line.jsonl');
     const outDirStrict = path.join(temp.dir, 'out-strict');

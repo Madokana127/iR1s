@@ -1399,7 +1399,7 @@ llm:
     });
   });
 
-  it('b41.75 regression: preserves b41.71 vision behavior when stickers.enabled=false, never leaks JSON fragments, and backfills classification once when enabled', async () => {
+  it('preserves vision behavior when stickers.enabled=false, never leaks JSON fragments, and backfills classification once when enabled', async () => {
     const tempDir = createTempDir('regression-backfill');
     const mediaDir = path.join(tempDir, 'media');
     const dataDirDisabled = path.join(tempDir, 'data-disabled');
@@ -1430,7 +1430,7 @@ llm:
       res.end(buf);
     });
 
-    // 1) Runtime with stickers.enabled=false (default): vision prompt MUST match b41.71 HEAD (no JSON/category/emotions)
+    // 1) Runtime with stickers.enabled=false (default): vision prompt MUST match HEAD (no JSON/category/emotions)
     const clock1 = new ManualClock(BASE_NOW);
     const disabledPrompts: LlmChatRequest[] = [];
     const runtimeDisabled = await BotRuntime.create({
@@ -1809,7 +1809,7 @@ llm:
     expect(bfBudgetRes2.caption).toBe('旧描述_预算不足保留');
   });
 
-  it('b41.75 defect 1 e2e: QqbotAdapter -> BotRuntime collects faceType=6 single image as platform sticker offline, while faceType=1 or multi-attachment does not', async () => {
+  it('QqbotAdapter -> BotRuntime collects faceType=6 single image as platform sticker offline, while faceType=1 or multi-attachment does not', async () => {
     const tempDir = createTempDir('qqbot-sticker-e2e');
     const dataDir = path.join(tempDir, 'data');
     const stickerPng = makePng('qqbot-e2e-platform-sticker');
@@ -2043,7 +2043,7 @@ llm:
     expect(await runtime.store.getSticker?.(sha256Hex(multiPng2))).toBeNull();
   });
 
-  it('b41.75 defect 2: backfill transient failures keep category empty with bounded daily retries across restarts, while deterministic parse failures mark unknown', async () => {
+  it('backfill transient failures keep category empty with bounded daily retries across restarts, while deterministic parse failures mark unknown', async () => {
     const tempDir = createTempDir('backfill-transient');
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -2289,7 +2289,7 @@ llm:
     }
   });
 
-  it('b41.75 defect 3: validates sticker directory containment and allowed image extensions on selection and deletion', async () => {
+  it('validates sticker directory containment and allowed image extensions on selection and deletion', async () => {
     const tempDir = createTempDir('path-validation');
     const stickersDir = path.join(tempDir, 'stickers');
     const outsideDir = path.join(tempDir, 'outside');
@@ -2407,7 +2407,7 @@ llm:
     );
   });
 
-  it('b41.75 defect 4: persists new sticker before evicting old ones, cleans orphans on startup, and handles stickers remove unlink failure cleanly', async () => {
+  it('persists new sticker before evicting old ones, cleans orphans on startup, and handles stickers remove unlink failure cleanly', async () => {
     const tempDir = createTempDir('consistency-and-cli-fail');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -2693,7 +2693,7 @@ store:
     }
   });
 
-  it('b41.75 defect 5: static image appearanceCount ignores bot, knownBotIds, and self messages', async () => {
+  it('static image appearanceCount ignores bot, knownBotIds, and self messages', async () => {
     const tempDir = createTempDir('static-bot-exclusion');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -2833,7 +2833,7 @@ store:
     expect(await store.getSticker(staticHash)).not.toBeNull();
   });
 
-  it('b41.75 defect 7: StickerLibraryService.getStats().queuedTasks reflects tasks waiting in persistence queue', async () => {
+  it('StickerLibraryService.getStats().queuedTasks reflects tasks waiting in persistence queue', async () => {
     const tempDir = createTempDir('queued-stats');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -2944,7 +2944,7 @@ store:
     expect(lib.getStats().activeTasks).toBe(0);
   });
 
-  it('b41.75 review item 1: startup orphan cleanup never deletes files when store read fails or stats/list disagree', async () => {
+  it('startup orphan cleanup never deletes files when store read fails or stats/list disagree', async () => {
     const tempDir = createTempDir('orphan-guard');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -3063,7 +3063,7 @@ store:
     expect(existsSync(orphanFile)).toBe(false);
   });
 
-  it('b41.75 review item 2: selection and stickers remove work after moving dataDir (ignoring stale absolute localPath) and remove writes tombstone', async () => {
+  it('selection and stickers remove work after moving dataDir (ignoring stale absolute localPath) and remove writes tombstone', async () => {
     const tempDir = createTempDir('moved-datadir');
     const dirA = path.join(tempDir, 'data-old');
     const dirB = path.join(tempDir, 'data-new');
@@ -3149,7 +3149,7 @@ store:
     expect(await reopenedB.getSticker(h1)).toBeNull();
   });
 
-  it('b41.75 review item 3: emits debug log with matched reason and hash prefix without groupId, sender, or caption', async () => {
+  it('emits debug log with matched reason and hash prefix without groupId, sender, or caption', async () => {
     const tempDir = createTempDir('debug-log');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -3247,7 +3247,7 @@ store:
     expect(serialized).not.toContain('保密描述文案');
   });
 
-  it('b41.76 items 1 & 2: logs warn on empty output and classification fallback without leaking text, and records 24h cooldown on empty output without marking unknown', async () => {
+  it('logs warn on empty output and classification fallback without leaking text, and records 24h cooldown on empty output without marking unknown', async () => {
     const tempDir = createTempDir('b4176-observability');
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -3594,7 +3594,7 @@ store:
     expect(callsByHash.get(hEmptyFresh)).toBe(2);
   });
 
-  it('b41.76 follow-up 2: emits warn with numeric stats and reason (no raw text/caption) when stopReason is length even if caption is non-empty', async () => {
+  it('emits warn with numeric stats and reason (no raw text/caption) when stopReason is length even if caption is non-empty', async () => {
     const tempDir = createTempDir('b4176-trunc-warn');
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -3737,7 +3737,7 @@ store:
     expect(JSON.stringify(warnOn)).not.toContain('分类开启被截断的非空描述_绝密文本');
   });
 
-  it('b41.76 follow-up 1: unifies media.vision.maxOutputTokens (default 512, capped by vision slot) and rejects removed classificationMaxOutputTokens', async () => {
+  it('unifies media.vision.maxOutputTokens (default 512, capped by vision slot) and rejects removed classificationMaxOutputTokens', async () => {
     const tempDir = createTempDir('b4176-token-budget');
     const cfgPath = path.join(tempDir, 'config.yaml');
     writeFileSync(
@@ -3883,7 +3883,7 @@ media:
     expect(observedMaxTokens).toEqual([512, 256]);
   });
 
-  it('b41.76 review items 1 & 2: classification-off empty_output retries after 24h, and classification-on stopReason=length fallback treats category as transient (24h limit + retryable) while complete fallback marks unknown', async () => {
+  it('classification-off empty_output retries after 24h, and classification-on stopReason=length fallback treats category as transient (24h limit + retryable) while complete fallback marks unknown', async () => {
     const tempDir = createTempDir('b4176-review-1-2');
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -4119,7 +4119,7 @@ media:
     expect(callsByHash.get(hCompleteFallback)).toBe(1);
   });
 
-  it('b41.77 regression: enriches unknown/emotionless stickers on reappearance or late vision completion without extra calls, preserves screenshot/photo platform stickers, guards valid categories, and never resurrects removed stickers', async () => {
+  it('enriches unknown/emotionless stickers on reappearance or late vision completion without extra calls, preserves screenshot/photo platform stickers, guards valid categories, and never resurrects removed stickers', async () => {
     const tempDir = createTempDir('b4177-enrich');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -4978,7 +4978,7 @@ media:
     ).rejects.toThrow('Store is closing');
   });
 
-  it('b41.77 review: does not re-trigger enrichment for valid-category emotionless stickers on reappearance, only enriching when model returns emotions', async () => {
+  it('does not re-trigger enrichment for valid-category emotionless stickers on reappearance, only enriching when model returns emotions', async () => {
     const tempDir = createTempDir('b4177-emotionless-no-retry');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -5139,7 +5139,7 @@ media:
     });
   });
 
-  it('b41.77 gap 1: store.enrichStickerMetadata returns null and does not update/resurrect tombstoned hashes even if a stickers row exists', async () => {
+  it('store.enrichStickerMetadata returns null and does not update/resurrect tombstoned hashes even if a stickers row exists', async () => {
     const tempDir = createTempDir('b4177-gap1-tombstone');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
     cleanups.push(() => store.close());
@@ -5213,7 +5213,7 @@ media:
     });
   });
 
-  it('b41.77 gap 2: enrichment reuses in-memory vision classification cache without calling visionService.enqueueHash', async () => {
+  it('enrichment reuses in-memory vision classification cache without calling visionService.enqueueHash', async () => {
     const tempDir = createTempDir('b4177-gap2-memcache');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -5381,7 +5381,7 @@ media:
     });
   });
 
-  it('b41.77 gap 3: stop() unsubscribes from onVisionCompleted and ignores late vision completion events without writing DB or queueing tasks', async () => {
+  it('stop() unsubscribes from onVisionCompleted and ignores late vision completion events without writing DB or queueing tasks', async () => {
     const tempDir = createTempDir('b4177-gap3-stop-unsub');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -5552,7 +5552,7 @@ media:
     });
   });
 
-  it('b41.77 gap 4: stickers layer keeps valid category intact and avoids redundant writes when reappearance yields unknown', async () => {
+  it('stickers layer keeps valid category intact and avoids redundant writes when reappearance yields unknown', async () => {
     const tempDir = createTempDir('b4177-gap4-valid-no-overwrite');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -5756,7 +5756,7 @@ media:
     });
   });
 
-  it('b41.77 gap 5: persistAndEnforceCapacity re-checks latest vision/media classification before inserting when vision finishes while queued', async () => {
+  it('persistAndEnforceCapacity re-checks latest vision/media classification before inserting when vision finishes while queued', async () => {
     const tempDir = createTempDir('b4177-gap5-prepersist-recheck');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');
@@ -5955,7 +5955,7 @@ media:
   });
 });
 
-describe('b41.74 batch 2: sticker eviction retry, appearance stats race, atomic enrichment, vision contention, and error cooldown', () => {
+describe('sticker eviction retry, appearance stats race, atomic enrichment, vision contention, and error cooldown', () => {
   it('item (1): retries sticker capacity eviction on subsequent event and on startup after a transient eviction failure', async () => {
     const tempDir = createTempDir('b41-74-evict-retry');
     const mediaDir = path.join(tempDir, 'media');
@@ -6963,7 +6963,7 @@ describe('b41.74 batch 2: sticker eviction retry, appearance stats race, atomic 
     });
   });
 
-  it('b41.74 review (c): emits one-time warning when Store omits enrichStickerMetadata or getSticker', async () => {
+  it('emits one-time warning when Store omits enrichStickerMetadata or getSticker', async () => {
     const tempDir = createTempDir('b41-74-missing-enrich-warn');
     const mediaDir = path.join(tempDir, 'media');
     const stickersDir = path.join(tempDir, 'stickers');

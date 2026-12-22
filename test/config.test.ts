@@ -820,7 +820,7 @@ send:
         ConfigValidationError,
       );
 
-      // b41.28 schema bounds: timer > 2147483647, insufficient slot input budget (512-511),
+      // timer > 2147483647, insufficient slot input budget (512-511),
       // huge contextWindow, and fixedReplyCooldownMs < 1000 must all be rejected
       const invalidBounds = path.join(temp.dir, 'invalid-bounds.yaml');
       writeFileSync(
@@ -899,7 +899,7 @@ budget:
     }
   });
 
-  it('b41.106.3: defaults behavior.dynamicTiming to disabled with bounded settings and validates overrides', () => {
+  it('defaults behavior.dynamicTiming to disabled with bounded settings and validates overrides', () => {
     expect(DEFAULT_BEHAVIOR_CONFIG.dynamicTiming).toEqual(DEFAULT_DYNAMIC_TIMING);
     expect(DEFAULT_BEHAVIOR_CONFIG.dynamicTiming).toEqual({
       enabled: false,
@@ -1284,7 +1284,7 @@ llm:
       expect(scrubbed).not.toContain(encodedUrl);
       expect(scrubbed).not.toContain(rawSecret);
 
-      // b41.64 item 4: scrubSecrets covers Authorization: QQBot/Basic/Bearer and x-bot-token / token headers
+      // scrubSecrets covers Authorization: QQBot/Basic/Bearer and x-bot-token / token headers
       const scrubbedHeaders = scrubSecrets(
         [
           'Authorization: QQBot qqbot-secret-tok-1',
@@ -1510,7 +1510,7 @@ llm:
         ConfigValidationError,
       );
 
-      // Verify b41.31 new config options have conservative defaults & strict validation
+      // Verify new config options have conservative defaults & strict validation
       const minimalOnlyFile = path.join(temp.dir, 'minimal-b41-31.yaml');
       writeFileSync(
         minimalOnlyFile,
@@ -1546,7 +1546,7 @@ llm:
     }
   });
 
-  it('b41.33 regression (item 8): rejects sim-nick: prefix in admin.users with clear ConfigValidationError', () => {
+  it('rejects sim-nick: prefix in admin.users with clear ConfigValidationError', () => {
     const temp = createTempDir();
     try {
       const simNickAdminFile = path.join(temp.dir, 'sim-nick-admin.yaml');
@@ -1581,7 +1581,7 @@ admin:
     }
   });
 
-  it('b41.51 regression: AdminConfigSchema validates qqbot admin entries as openid-shaped (rejects QQ numbers, nicknames, special chars; accepts member_openid)', () => {
+  it('AdminConfigSchema validates qqbot admin entries as openid-shaped (rejects QQ numbers, nicknames, special chars; accepts member_openid)', () => {
     const temp = createTempDir();
     try {
       const writeCfg = (name: string, userId: string): string => {
@@ -1638,7 +1638,7 @@ admin:
   });
 });
 
-describe('b41.54 / b41.60 / b41.64: redactOpenIdsInText preserves paths, filenames, and technical tokens while always redacting high-confidence openids/msg_ids', () => {
+describe('redactOpenIdsInText preserves paths, filenames, and technical tokens while always redacting high-confidence openids/msg_ids', () => {
   it.each([
     { label: 'POSIX relative test path', text: 'Error in test/qqbot-e2e.test.ts:123' },
     { label: 'database filename', text: 'SQLITE_BUSY opening data-ir1s.db' },
@@ -1765,7 +1765,7 @@ describe('b41.54 / b41.60 / b41.64: redactOpenIdsInText preserves paths, filenam
   });
 });
 
-describe('b41.61 item 6: admin config rejects knownBotIds overlap', () => {
+describe('admin config rejects knownBotIds overlap', () => {
   it('rejects config when admin.users overlaps behavior.knownBotIds', () => {
     const temp = createTempDir();
     try {
@@ -1804,7 +1804,7 @@ admin:
     }
   });
 
-  it('b41.65: supports explicit null to keep optional legacy bot caps off and rejects 0', () => {
+  it('supports explicit null to keep optional legacy bot caps off and rejects 0', () => {
     const temp = createTempDir();
     try {
       const explicitNullFile = path.join(temp.dir, 'null-bot-caps.yaml');
@@ -2007,7 +2007,7 @@ send:
       pathYaml: 'retryProactivePlainText: "yes"',
       desc: 'non-boolean behavior.retryProactivePlainText',
     },
-  ])('b41.65 addendum: rejects $desc with Chinese validation error', ({ section, pathYaml }) => {
+  ])('rejects $desc with Chinese validation error', ({ section, pathYaml }) => {
     const temp = createTempDir();
     try {
       const badFile = path.join(temp.dir, 'bad-rate-limit.yaml');
@@ -2142,7 +2142,7 @@ media:
     }
   });
 
-  it('b41.72: enforces global-only default daily limits and rejects zero for optional per-group limits', () => {
+  it('enforces global-only default daily limits and rejects zero for optional per-group limits', () => {
     const temp = createTempDir();
     try {
       expect(DEFAULT_BUDGET_CONFIG.dailyTokens).toBe(5_000_000);
@@ -2717,7 +2717,7 @@ llm:
     });
   });
 
-  it('b41.103: exposes raised proactive defaults, question/intent config defaults, and preserves explicit overrides', () => {
+  it('exposes raised proactive defaults, question/intent config defaults, and preserves explicit overrides', () => {
     expect(DEFAULT_BEHAVIOR_CONFIG.tiers.quiet.baseProbability).toBe(0.015);
     expect(DEFAULT_BEHAVIOR_CONFIG.tiers.normal.baseProbability).toBe(0.14);
     expect(DEFAULT_BEHAVIOR_CONFIG.tiers.lively.baseProbability).toBe(0.28);
@@ -2827,7 +2827,7 @@ llm:
     }
   });
 
-  it('b41.106.1: defaults behavior.conversationContinuation to disabled with bounded settings and validates overrides', () => {
+  it('defaults behavior.conversationContinuation to disabled with bounded settings and validates overrides', () => {
     expect(DEFAULT_BEHAVIOR_CONFIG.conversationContinuation).toEqual(
       DEFAULT_CONVERSATION_CONTINUATION,
     );
@@ -2922,7 +2922,7 @@ llm:
     }
   });
 
-  it('b41.106.2: defaults behavior.semanticJudgment to disabled with bounded limits and validates overrides', () => {
+  it('defaults behavior.semanticJudgment to disabled with bounded limits and validates overrides', () => {
     expect(DEFAULT_BEHAVIOR_CONFIG.semanticJudgment).toEqual(DEFAULT_SEMANTIC_JUDGMENT);
     expect(DEFAULT_BEHAVIOR_CONFIG.semanticJudgment).toEqual({
       enabled: false,
@@ -3027,7 +3027,7 @@ llm:
   });
 });
 
-describe('b41.109.8 SystemOne provider kind and gate-only slot restriction', () => {
+describe('SystemOne provider kind and gate-only slot restriction', () => {
   const providers = [
     {
       name: 'main',

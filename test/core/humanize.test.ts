@@ -279,7 +279,7 @@ describe('humanize (M1-4)', () => {
       });
       expect(mentionPartial).toEqual([{ text: '来啦', replyToMessageId: 'm4' }]);
 
-      // Omitting groupMemberIds or allowedAtUserIds denies structural @ by default (b41.30 #1)
+      // Omitting groupMemberIds or allowedAtUserIds denies structural @ by default
       const noMembers = applyReplyAndAtPolicy({
         items: [{ text: '没传成员列表', replyToMessageId: 'm1', atUserId: 'u-1' }],
         contextMessages: msgs,
@@ -421,7 +421,7 @@ describe('humanize (M1-4)', () => {
       expect(postRejected.segments).toEqual([]);
     });
 
-    it('covers review fixes: mandatory validation, merge-length cap, no short-ID double remap, single-anchor @, scoped short dedup, and quote/list/URL splitting (b41.30)', () => {
+    it('covers review fixes: mandatory validation, merge-length cap, no short-ID double remap, single-anchor @, scoped short dedup, and quote/list/URL splitting', () => {
       const cfg = {
         ...createDefaultHumanizeConfig(),
         replyProbabilityWhenMentioned: 1,
@@ -570,7 +570,7 @@ describe('humanize (M1-4)', () => {
       ).toEqual(['先开 https://example.invalid/Function_(test)。', '然后回来。']);
     });
 
-    it('b41.59: applyReplyAndAtPolicy never attaches non-pattern userId like sim-nick:小明 when rolling @', () => {
+    it('applyReplyAndAtPolicy never attaches non-pattern userId like sim-nick:小明 when rolling @', () => {
       const simUserMsg = makeMessage({
         messageId: 'sim-m1',
         platform: 'sim',
@@ -602,7 +602,7 @@ describe('humanize (M1-4)', () => {
       expect(out.segments[0]?.message.segments).toEqual([{ type: 'text', text: '我在呢' }]);
     });
 
-    it('b41.61 item 8: humanizeReplies stripInvalidAtUserId only strips offending segment and keeps valid anchor @', () => {
+    it('humanizeReplies stripInvalidAtUserId only strips offending segment and keeps valid anchor @', () => {
       const m1 = makeMessage({
         messageId: 'm-hum-gran',
         platform: 'qqbot',
@@ -675,7 +675,7 @@ describe('humanize (M1-4)', () => {
       expect(selfAtOut.plannedItems).toEqual([{ text: '收到' }]);
     });
 
-    it('b41.103: keeps explicit validated @ intact (no sentence-punct split, no wrong quote to inviter, exempt from mention dedup) while preserving auto-@', () => {
+    it('keeps explicit validated @ intact (no sentence-punct split, no wrong quote to inviter, exempt from mention dedup) while preserving auto-@', () => {
       const mHuman = makeMessage({
         messageId: 'm-invite',
         platform: 'qqbot',
@@ -779,7 +779,7 @@ describe('humanize (M1-4)', () => {
       expect(missingTargetInteraction.policyRejected).toBe(true);
       expect(missingTargetInteraction.segments).toEqual([]);
 
-      // 1c) Ordinary reply without interaction=true still strips unverified @ and keeps reply text (b41.59)
+      // 1c) Ordinary reply without interaction=true still strips unverified @ and keeps reply text
       const normalUnverified = humanizeReplies({
         items: [{ text: '收到啦', atUserId: 'u-stranger' }],
         config: {
@@ -835,7 +835,7 @@ describe('humanize (M1-4)', () => {
       expect(autoHit.segments[1]?.message.segments.some((s) => s.type === 'at')).toBe(false);
     });
 
-    it('b41.104: preserves interaction flag on OutgoingMessage, blocks qqbot free Markdown/tags, and keeps sim unaffected', () => {
+    it('preserves interaction flag on OutgoingMessage, blocks qqbot free Markdown/tags, and keeps sim unaffected', () => {
       const mHuman = makeMessage({
         messageId: 'm-h104',
         platform: 'qqbot',
@@ -917,7 +917,7 @@ describe('humanize (M1-4)', () => {
       ]);
     });
 
-    it('b41.104 rework: rejects qqbot non-trigger known bot atUserId with omitted or false interaction even when stripInvalidAtUserId=true and member unverified', () => {
+    it('rejects qqbot non-trigger known bot atUserId with omitted or false interaction even when stripInvalidAtUserId=true and member unverified', () => {
       const mBot = makeMessage({
         messageId: 'm-bot-104r',
         platform: 'qqbot',

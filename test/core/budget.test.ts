@@ -574,7 +574,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.28 regressions: pessimistic reserve bounds oversell, missing-usage never releases prematurely, cooldown floor holds, trim signals fits=false, and ratio math stays exact', async () => {
+  it('pessimistic reserve bounds oversell, missing-usage never releases prematurely, cooldown floor holds, trim signals fits=false, and ratio math stays exact', async () => {
     // 1) Pessimistic reserve (ceil(40*1.25)+10 = 60) blocks 2nd attempt on 100-cap;
     //    and when an admitted attempt underestimates, subsequent reservations strictly include actual settled usage
     //    so max overspend <= sum(max(0, actual - reserved)) of concurrent in-flight attempts.
@@ -784,7 +784,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
       expect(ratioLedger.getNonMentionGroupLimit()).toBe(1);
     }
 
-    // 6) Corrupt / partial / overflowing LlmUsage settles pessimistically without throwing or leaking SQLite reservations (b41.30 #8)
+    // 6) Corrupt / partial / overflowing LlmUsage settles pessimistically without throwing or leaking SQLite reservations
     {
       const store = await SqliteStore.open({ path: ':memory:' });
       try {
@@ -819,7 +819,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.32 regression: reconciles stale foreign reservations across days while preserving fresh and same-instance in-flight reservations', async () => {
+  it('reconciles stale foreign reservations across days while preserving fresh and same-instance in-flight reservations', async () => {
     const clock = new ManualClock(Date.UTC(2026, 11, 5, 23, 59, 0) - 8 * 3600_000);
     const store = await SqliteStore.open({ path: ':memory:' });
     try {
@@ -924,7 +924,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.33 regression (item 2b): records real usage into daily totals and warns when reservation row is already missing at settle time', async () => {
+  it('records real usage into daily totals and warns when reservation row is already missing at settle time', async () => {
     const temp = createTempDir();
     const dbPath = path.join(temp.dir, 'ir1s.db');
     const clock = new ManualClock(Date.UTC(2026, 11, 6, 10, 0, 0));
@@ -996,7 +996,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.72: allows single group beyond old 100k cap under default global-only budget while still enforcing global 5M cap and optional explicit per-group cap', async () => {
+  it('allows single group beyond old 100k cap under default global-only budget while still enforcing global 5M cap and optional explicit per-group cap', async () => {
     const clock = new ManualClock(Date.UTC(2026, 11, 8, 4, 0, 0));
     const defaults = createDefaultBudgetConfig();
     expect(defaults.dailyTokens).toBe(5_000_000);
@@ -1124,7 +1124,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.74 rework (3): emitWarning isolates throwing onWarning callbacks', async () => {
+  it('emitWarning isolates throwing onWarning callbacks', async () => {
     const clock = new ManualClock(Date.UTC(2026, 11, 6, 10, 0, 0));
     const throwingLedger = new BudgetLedger({
       config: makeBudgetConfig({ dailyTokens: 100_000 }),
@@ -1156,7 +1156,7 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     expect(settled.settledTokens).toBe(50);
   });
 
-  it('b41.74 rework (1): reclaims explicitly abandoned reservations in-process without touching active same-instance reservations', async () => {
+  it('reclaims explicitly abandoned reservations in-process without touching active same-instance reservations', async () => {
     const temp = createTempDir();
     const dbPath = path.join(temp.dir, 'ir1s.db');
     const clock = new ManualClock(Date.UTC(2026, 11, 6, 10, 0, 0));
@@ -1241,12 +1241,12 @@ describe('BudgetLedger reservation, settlement, mention reserve, degrade actions
     }
   });
 
-  it('b41.74 review (c): exports shared MAX_RESERVATION_FALLBACK_ATTEMPTS from budget.ts', () => {
+  it('exports shared MAX_RESERVATION_FALLBACK_ATTEMPTS from budget.ts', () => {
     expect(MAX_RESERVATION_FALLBACK_ATTEMPTS).toBe(2);
     expect(MAX_ABANDONED_RESERVATIONS).toBe(512);
   });
 
-  it('b41.74 review (a): enforces 512 abandoned cap with eviction warning, re-enters failed reclaims, and backs off within staleReservationMs', async () => {
+  it('enforces 512 abandoned cap with eviction warning, re-enters failed reclaims, and backs off within staleReservationMs', async () => {
     // 1. 512 cap + one warning when the 513th entry evicts the oldest
     const tempCap = createTempDir();
     const storeCap = await SqliteStore.open({ path: path.join(tempCap.dir, 'ir1s.db') });

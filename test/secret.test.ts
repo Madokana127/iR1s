@@ -118,7 +118,7 @@ describe('resolveSecret / resolveOptionalSecret', () => {
         resolveSecret({ envVar: 'TOK_ENV', filePath: tokenFile, env: { TOK_ENV: 'abc' } }),
       ).rejects.toThrow('不能同时指定');
 
-      // b41.51 item 3: reject multiline secret file and multiline env secret without leaking content
+      // reject multiline secret file and multiline env secret without leaking content
       const multiLineFile = path.join(temp.dir, 'multiline.secret');
       writeFileSync(multiLineFile, 'FIRST_SECRET_LINE\nSECOND_SECRET_LINE\n', {
         encoding: 'utf8',

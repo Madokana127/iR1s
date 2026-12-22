@@ -265,7 +265,7 @@ const KNOWN_TECH_ALNUM_TOKENS: ReadonlySet<string> = new Set([
 /**
  * Heuristic detector for OpenID-shaped tokens embedded in logs or error messages.
  *
- * Deliberate precision trade-offs (b41.54):
+ * Deliberate precision trade-offs:
  * - Pure numeric tokens of 8-15 digits (e.g. `123456789012`) are NOT redacted so 11-digit
  *   phone numbers, 13-digit millisecond timestamps, and error codes remain readable.
  * - Pure alphabetic non-hex tokens of >=8 chars (e.g. `ABCDEFGH`) are NOT redacted so ordinary

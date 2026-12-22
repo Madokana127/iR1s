@@ -1,15 +1,9 @@
 
-# Beads / Dolt files (added by bd init)
-.dolt/
-*.db
-.beads-credential-key
-.beads/proxieddb/
-*.gate.lock*
-
 # Node, build outputs, and local config
 node_modules/
 dist/
 data/
+coverage/
 capture/
 # Source code, not capture output: keep it tracked despite the rule above
 !src/capture/
@@ -17,17 +11,9 @@ captures/
 capture-*.jsonl
 qqbot-probe/
 qqbot-probe-*.jsonl
+*.db
 *.db-wal
 *.db-shm
 config.yaml
 config.local.yaml
 .env
-
-# Maintainer-local agent tooling and personal workflow docs (not part of the public project)
-.beads/
-.claude/
-.codex/
-.cursor/
-.agents/
-docs/laptop-setup.md
-docs/agents/

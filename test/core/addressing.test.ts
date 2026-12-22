@@ -223,7 +223,7 @@ describe('addressing detection', () => {
     expect(allowedBotMsg.isDirectMention).toBe(true);
   });
 
-  it('b41.28 regressions: verifies pre-resolved replyTargetMessage id/platform/groupId match and uses Unicode Han script boundaries', () => {
+  it('verifies pre-resolved replyTargetMessage id/platform/groupId match and uses Unicode Han script boundaries', () => {
     // 1) Mismatched pre-supplied replyTargetMessage (different messageId, groupId, or platform) must NOT trigger reply_to_self
     const wrongId = detectAddressingSync({
       message: makeMessage({
@@ -290,7 +290,7 @@ describe('addressing detection', () => {
     expect(matchAliasWithBoundary('小𠮷子', '𠮷')).toBe(false);
   });
 
-  it('b41.103: filters generic placeholders only on personaAliases while preserving verified QQ display names like AI/助手 and ignoring URL substrings', () => {
+  it('filters generic placeholders only on personaAliases while preserving verified QQ display names like AI/助手 and ignoring URL substrings', () => {
     const merged = mergeBotAliases({
       manualAliases: ['Bot', 'kiri'],
       personaAliases: ['XiaoYuan', 'KIRI', 'persona', 'AI', '助手'],

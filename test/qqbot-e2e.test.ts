@@ -1836,7 +1836,7 @@ qqbot:
   });
 });
 
-describe('b41.51 review fixes: verbose privacy, startup order, secret scrubbing, and stop/isolation paths', () => {
+describe('verbose privacy, startup order, secret scrubbing, and stop/isolation paths', () => {
   it('1) redacts inbound openid & content by default under --verbose and logging.level=debug (pretty + json), prints startup privacy warning, and reveals full content only with --show-content', async () => {
     expect(redactUserIdForLog('0123456789ABCDEF0123456789ABCDEF')).toBe('0123...CDEF');
     expect(redactUserIdForLog('12345678')).toBe('12***');
@@ -2749,7 +2749,7 @@ qqbot:
   });
 });
 
-describe('b41.52 review follow-up regressions (Fix W)', () => {
+describe('review follow-up regressions (Fix W)', () => {
   it('1d) E2E running qqbot survives a single transient 401 on background token refresh and keeps serving', async () => {
     const tempDir = createTempDir('bg-401-survive');
     let tokenCalls = 0;
@@ -3336,7 +3336,7 @@ describe('b41.52 review follow-up regressions (Fix W)', () => {
   });
 });
 
-describe('b41.53 review hardening (X)', () => {
+describe('review hardening (X)', () => {
   it.each([
     { label: '32-char uppercase hex', id: '0123456789ABCDEF0123456789ABCDEF' },
     { label: '16-char lowercase hex', id: '0123456789abcdef' },
@@ -3685,7 +3685,7 @@ describe('b41.53 review hardening (X)', () => {
   });
 });
 
-describe('b41.55: READY.user.username identity injection and is_you rendering', () => {
+describe('READY.user.username identity injection and is_you rendering', () => {
   it('propagates READY.user.username from fake gateway through QqbotAdapter -> BotRuntime -> LLM system & chat_log while persona name stays unchanged', async () => {
     const tempDir = createTempDir('ready-username');
     const server = await startFakeOfficialQqbotServer({
@@ -3773,7 +3773,7 @@ describe('b41.55: READY.user.username identity injection and is_you rendering', 
   });
 });
 
-describe('b41.56: --verbose msg_id/nickname/group_openid redaction and allowlist-miss rate limit', () => {
+describe('--verbose msg_id/nickname/group_openid redaction and allowlist-miss rate limit', () => {
   const SYNTHETIC_ROBOT_MSG_ID =
     'ROBOT1.0_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789.Base64-Url_Part!Seg2_MoreChars-Here_Tail9876';
   const SYNTHETIC_UNICODE_NICK = 'A²星★测试超长昵称';
@@ -3872,7 +3872,7 @@ describe('b41.56: --verbose msg_id/nickname/group_openid redaction and allowlist
     ctrl.abort();
     expect(await runPromise).toBe(0);
 
-    // Startup lines must also abbreviate group_openid unless --show-content is enabled (b41.80)
+    // Startup lines must also abbreviate group_openid unless --show-content is enabled
     const startupLines = infos.filter((l) => l.startsWith('[run]'));
     const startupText = startupLines.join('\n');
     expect(startupText).toContain('FAKE..._001');
@@ -4143,7 +4143,7 @@ qqbot:
   });
 });
 
-describe('b41.58: author.bot=true handling in qqbot E2E', () => {
+describe('author.bot=true handling in qqbot E2E', () => {
   it('1) author.bot=true messages never trigger spontaneous or mention replies by default, persist as isBot=true, and appear labeled (机器人) in human context', async () => {
     const tempDir = createTempDir('b41-58-default');
     const server = await startFakeOfficialQqbotServer();
@@ -4395,8 +4395,8 @@ describe('b41.58: author.bot=true handling in qqbot E2E', () => {
   });
 });
 
-describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardening', () => {
-  it('b41.54 item 3: runBotCommand preserves full startup credential and dataDir lock hints while truncating generic errors', async () => {
+describe('redaction, hooks, adapter reset, and cooldown hardening', () => {
+  it('runBotCommand preserves full startup credential and dataDir lock hints while truncating generic errors', async () => {
     const tempDir = createTempDir('b41-54-run-hint');
     const cfg = createAppConfigWithDefaults({
       adapter: 'qqbot',
@@ -4462,7 +4462,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     }
   });
 
-  it('b41.54 item 4: onResponderLog and onSessionLog redact diagnostic even after retry changes finalOutcome away from parse_error/llm_error', async () => {
+  it('onResponderLog and onSessionLog redact diagnostic even after retry changes finalOutcome away from parse_error/llm_error', async () => {
     const tempDir = createTempDir('b41-54-retry-diag');
     const server = await startFakeOfficialQqbotServer();
     const openId = 'abc-DEF_1234567890abcdef12345';
@@ -4597,7 +4597,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     expect(sessDiag).not.toContain(sensitiveBody);
   });
 
-  it('b41.60 item 1a: outbound warn lines (40054005, 304023, 40034006, 40034105) redact group_openid even without --verbose', async () => {
+  it('outbound warn lines (40054005, 304023, 40034006, 40034105) redact group_openid even without --verbose', async () => {
     const groupId = 'FAKE_GROUP_WARN_REDACT_01';
     let mode: '504_then_40054005' | '304023' | '40034006' | '40034105' = '504_then_40054005';
     let dedupCall = 0;
@@ -4699,7 +4699,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     expect(joinedWarns).toContain(redactUserIdForLog(groupId));
   });
 
-  it('b41.60 item 1b: budget warnings (missing reservation on settle/timeout) redact qqbot:<group_openid> in logs', async () => {
+  it('budget warnings (missing reservation on settle/timeout) redact qqbot:<group_openid> in logs', async () => {
     const tempDir = createTempDir('b41-60-budget-warn');
     const server = await startFakeOfficialQqbotServer();
     const groupId = 'FAKE_GROUP_BUDGET_WARN_99';
@@ -4776,7 +4776,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     expect(joined).toContain(`qqbot:${redactUserIdForLog(groupId)}`);
   });
 
-  it('b41.60 item 2: onSessionLog and onResponderLog redact groupId, triggerMessageId, messageId, and userId unless showContent=true', async () => {
+  it('onSessionLog and onResponderLog redact groupId, triggerMessageId, messageId, and userId unless showContent=true', async () => {
     const tempDir = createTempDir('b41-60-hooks-ids');
     const server = await startFakeOfficialQqbotServer();
     const groupId = 'FAKE_GROUP_HOOK_ALL_IDS';
@@ -4856,7 +4856,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     expect(sessionHooks.every((e) => e.groupId === redactUserIdForLog(groupId))).toBe(true);
   });
 
-  it('b41.60 item 4: QqbotAdapter.stop() resets selfDisplayName and reconnect without username keeps it undefined', async () => {
+  it('QqbotAdapter.stop() resets selfDisplayName and reconnect without username keeps it undefined', async () => {
     const server1 = await startFakeOfficialQqbotServer({
       readyUsername: 'FAKE_DISPLAY_BEFORE_STOP',
     });
@@ -4886,7 +4886,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     await adapter2.stop();
   });
 
-  it('b41.60 item 6: allowlist-miss cooldown resets on clock rollback and evicts oldest entry past 1000 groups', async () => {
+  it('allowlist-miss cooldown resets on clock rollback and evicts oldest entry past 1000 groups', async () => {
     const tempDir = createTempDir('b41-60-allowlist-cap');
     const server = await startFakeOfficialQqbotServer({ heartbeatIntervalMs: 3_600_000 });
     let fakeNowMs = 1_765_000_000_000;
@@ -4982,7 +4982,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     await rt.stop();
   });
 
-  it('b41.60 item 7: verbose inbound text preview runs redactOpenIdsInText before 20-codepoint truncation', async () => {
+  it('verbose inbound text preview runs redactOpenIdsInText before 20-codepoint truncation', async () => {
     const tempDir = createTempDir('b41-60-inbound-redact');
     const server = await startFakeOfficialQqbotServer();
     const logs: string[] = [];
@@ -5046,7 +5046,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
     expect(inboundLine).toContain('0123...CDEF');
   });
 
-  it('b41.61 item 6: admin command handler ignores bot messages even when bot openid is misconfigured as admin', async () => {
+  it('admin command handler ignores bot messages even when bot openid is misconfigured as admin', async () => {
     const tempDir = createTempDir('b41-61-admin-bot');
     const server = await startFakeOfficialQqbotServer();
     const botAdminId = 'FAKE_BOT_ADMIN_OPENID_999';
@@ -5140,7 +5140,7 @@ describe('b41.54 & b41.60: redaction, hooks, adapter reset, and cooldown hardeni
   });
 });
 
-describe('b41.57: verbose pretty log timestamps', () => {
+describe('verbose pretty log timestamps', () => {
   it('prepends HH:MM:SS.mmm timestamp to verbose pretty lines by default, supports relative/off modes via logging.timestamp, and keeps json format unchanged', async () => {
     const tempDir = createTempDir('b41-57-ts');
     const server = await startFakeOfficialQqbotServer();
@@ -5321,7 +5321,7 @@ describe('b41.57: verbose pretty log timestamps', () => {
   });
 });
 
-describe('b41.64 item 5: admin /usage reply shortens qqbot group_openid', () => {
+describe('admin /usage reply shortens qqbot group_openid', () => {
   it('abbreviates qqbot group_openid in public /usage group reply while keeping usage figures intact', async () => {
     const tempDir = createTempDir('b41-64-usage');
     const server = await startFakeOfficialQqbotServer();
@@ -5393,7 +5393,7 @@ describe('b41.64 item 5: admin /usage reply shortens qqbot group_openid', () => 
   });
 });
 
-describe('b41.65 (c): showContent=true pretty logs escape newlines and control characters', () => {
+describe('showContent=true pretty logs escape newlines and control characters', () => {
   it('escapes CR/LF/ANSI control chars in qqbot showContent=true inbound pretty log lines', async () => {
     const tempDir = createTempDir('b41-65-showcontent-escape');
     const server = await startFakeOfficialQqbotServer();
@@ -5464,8 +5464,8 @@ describe('b41.65 (c): showContent=true pretty logs escape newlines and control c
   });
 });
 
-describe('b41.80 & b41.78 regressions: masked startup group_openid and signal debounce', () => {
-  it('b41.80 regression: redacts group_openid in startup parameter summary and active allowlist unless showContent=true', async () => {
+describe('masked startup group_openid and signal debounce', () => {
+  it('redacts group_openid in startup parameter summary and active allowlist unless showContent=true', async () => {
     const tempDir = createTempDir('b41-80-mask-allowlist');
     const server = await startFakeOfficialQqbotServer();
     const fakeGroupOpenId = 'FAKE_GROUP_OPENID_ABCD1234';
@@ -5544,7 +5544,7 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
     }
   });
 
-  it('b41.78 regression: ignores duplicate stop signals within 1000ms using injected clock and force-exits after >=1000ms', async () => {
+  it('ignores duplicate stop signals within 1000ms using injected clock and force-exits after >=1000ms', async () => {
     const tempDir = createTempDir('b41-78-signal-debounce');
     const server = await startFakeOfficialQqbotServer();
     const clock = new ManualClock(1_765_000_000_000);
@@ -5633,7 +5633,7 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
     expect(await runPromise).toBe(0);
   });
 
-  it('b41.103 E2E: auto-merges verified READY/card names (including AI/助手) while filtering generic persona names, strictly gates interaction commands vs normal b41.59 strips, and uses deterministic waits', async () => {
+  it('auto-merges verified READY/card names (including AI/助手) while filtering generic persona names, strictly gates interaction commands vs normal strips, and uses deterministic waits', async () => {
     const tempDir = createTempDir('b41-103-e2e');
     // Generic filename 'persona.example.md' and generic title '# 助手' MUST NOT leak on their own,
     // while verified QQ READY username ('AI') and verified group card ('机器人') MUST match as aliases.
@@ -5978,7 +5978,7 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
         ),
       ).toBe(true);
 
-      // 6) Ordinary reply (without interaction=true) with unverified atUserId still strips @ and sends text (b41.59)
+      // 6) Ordinary reply (without interaction=true) with unverified atUserId still strips @ and sends text
       llmMode = 'unverified_normal';
       server.pushDispatch('GROUP_AT_MESSAGE_CREATE', {
         id: 'MSG_UNVERIFIED_AT',
@@ -6075,7 +6075,7 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
     }
   });
 
-  it('b41.104 E2E: sanitizes echoed/raw IDs in ordinary QQ text, propagates interaction flag to msg_type=2 Markdown, handles multi-segment and 304036 failure without fallback or fake persistence, and rejects author.id-only fallback', async () => {
+  it('sanitizes echoed/raw IDs in ordinary QQ text, propagates interaction flag to msg_type=2 Markdown, handles multi-segment and 304036 failure without fallback or fake persistence, and rejects author.id-only fallback', async () => {
     const tempDir = createTempDir('b41-104-e2e');
     const hexGameBot = '0123456789ABCDEF0123456789ABCDEF';
     const hexAlice = 'FEDCBA9876543210FEDCBA9876543210';
@@ -6296,7 +6296,7 @@ describe('b41.80 & b41.78 regressions: masked startup group_openid and signal de
     try {
       await waitForCondition(
         () => infoLogs.some((l) => l.includes('已启动运行时')),
-        'b41.104 runtime started',
+        'runtime started',
       );
 
       // Seed verified same-group member_openid speakers (hexGameBot with reliable name, hexAlice with nickname===ID)

@@ -1520,7 +1520,7 @@ describe('QQ Bot M5-1 connection layer (token, restricted HTTP, gateway, config,
     expect(serializedBody).not.toContain('RAW_CLIENT_SEC');
   });
 
-  it('b41.52 (1a): startup 401/403 or fatal code still fails fast with QqbotFatalCredentialError', async () => {
+  it('startup 401/403 or fatal code still fails fast with QqbotFatalCredentialError', async () => {
     const secret = 'STARTUP_FATAL_SECRET_123';
     for (const scenario of [
       { status: 401, body: { code: 0, message: `unauthorized ${secret}` } },
@@ -1561,7 +1561,7 @@ describe('QQ Bot M5-1 connection layer (token, restricted HTTP, gateway, config,
     }
   });
 
-  it('b41.52 (1b): transient single 401/403/100016 during background refresh does not kill running bot and keeps valid cached token', async () => {
+  it('transient single 401/403/100016 during background refresh does not kill running bot and keeps valid cached token', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const secret = 'BG_TRANSIENT_SECRET_456';
     let calls = 0;
@@ -1632,7 +1632,7 @@ describe('QQ Bot M5-1 connection layer (token, restricted HTTP, gateway, config,
     }
   });
 
-  it('b41.52 (1c): consecutive credential failures (default 3) during background refresh or expired token escalates once to onFatalError without infinite retries', async () => {
+  it('consecutive credential failures (default 3) during background refresh or expired token escalates once to onFatalError without infinite retries', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const secret = 'BG_CONSECUTIVE_SECRET_789';
     let calls = 0;
@@ -1747,7 +1747,7 @@ describe('QQ Bot M5-1 connection layer (token, restricted HTTP, gateway, config,
     }
   });
 
-  it('b41.53 (3a): alternating 401 and 500 during background refresh accumulate credential failures (only 200 resets), while pure 500s do not escalate', async () => {
+  it('alternating 401 and 500 during background refresh accumulate credential failures (only 200 resets), while pure 500s do not escalate', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     let calls = 0;
     const fatals: Error[] = [];
@@ -1878,7 +1878,7 @@ describe('QQ Bot M5-1 connection layer (token, restricted HTTP, gateway, config,
   });
 
   it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -2, 1.5])(
-    'b41.53 (3b): invalid maxCredentialRefreshFailures (%s) falls back to default threshold (3)',
+    'invalid maxCredentialRefreshFailures (%s) falls back to default threshold (3)',
     async (badThreshold) => {
       const clock = new ManualClock(1_765_000_000_000);
       let calls = 0;

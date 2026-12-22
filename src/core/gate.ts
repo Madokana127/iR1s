@@ -1355,7 +1355,7 @@ export class SpeakGate {
   /**
    * Checks per-group and global bot-reply rate limits when `allowReplyToBots` is enabled.
    *
-   * Notes on edge cases (b41.65):
+   * Notes on edge cases:
    * - Per-group limits (`botReplyMaxPerMinute`, `botReplyMaxPerHour`) and global ceilings
    *   (`botReplyGlobalMaxPerMinute`, `botReplyGlobalMaxPerHour`) remain configurable.
    * - Bot mentions also pass through `botMentionQuota` (`perUser`, `perGroup`, `global`).

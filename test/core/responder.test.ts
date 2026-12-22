@@ -1073,7 +1073,7 @@ describe('responder (M1-3)', () => {
     expect(formatted3).not.toContain('sk-probe-secret-9999');
   });
 
-  it('retries once when directly mentioned and first attempt yields retryable format failure (b41.29)', async () => {
+  it('retries once when directly mentioned and first attempt yields retryable format failure', async () => {
     const clock = new ManualClock(NOW);
     const m1 = makeMessage({
       messageId: 'm-mention',
@@ -1472,7 +1472,7 @@ describe('responder (M1-3)', () => {
     expect(retryPolicyClient.requests).toHaveLength(2);
   });
 
-  it('enforces review security/budget/protocol fixes: scope, shortId, multi-@/reply, cancel, noLedger, transport retry, usage sanitization, JSON duplicate keys, text variants, and probe (b41.30)', async () => {
+  it('enforces review security/budget/protocol fixes: scope, shortId, multi-@/reply, cancel, noLedger, transport retry, usage sanitization, JSON duplicate keys, text variants, and probe', async () => {
     const clock = new ManualClock(NOW);
     const trigger = makeMessage({
       messageId: 'm1',
@@ -2044,7 +2044,7 @@ describe('responder (M1-3)', () => {
     );
   });
 
-  it('b41.55: injects bot platform display name and addressing rule into prompt while keeping persona name intact', async () => {
+  it('injects bot platform display name and addressing rule into prompt while keeping persona name intact', async () => {
     const fakeClient = new FakeLlmClient(() => ({
       text: '',
       toolCalls: [
@@ -2102,7 +2102,7 @@ describe('responder (M1-3)', () => {
     expect(userText).toContain('@FAKE_DISPLAY_ALPHA(你)');
   });
 
-  it('b41.59: prompts and tool schema instruct that atUserId must be a context speaker userId string (not nickname/array/empty/self)', async () => {
+  it('prompts and tool schema instruct that atUserId must be a context speaker userId string (not nickname/array/empty/self)', async () => {
     const fakeClient = new FakeLlmClient(() => ({
       text: '',
       toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
@@ -2159,7 +2159,7 @@ describe('responder (M1-3)', () => {
     { label: 'self userId', rawAt: 'bot-1' },
     { label: 'userId not in context/group', rawAt: 'stranger-999' },
   ])(
-    'b41.59: createResponderFromConfig strips invalid non-@all atUserId ($label) and keeps reply text with redacted diagnostic',
+    'createResponderFromConfig strips invalid non-@all atUserId ($label) and keeps reply text with redacted diagnostic',
     async ({ rawAt }) => {
       const logs: ResponderTurnRecord[] = [];
       const trigger = makeMessage({
@@ -2220,7 +2220,7 @@ describe('responder (M1-3)', () => {
     },
   );
 
-  it('b41.59: createResponderFromConfig keeps empty atUserId="" as no-@ and still rejects @all attempts', async () => {
+  it('createResponderFromConfig keeps empty atUserId="" as no-@ and still rejects @all attempts', async () => {
     const trigger = makeMessage({
       messageId: 'm-empty-all-at',
       sender: { userId: 'u-member-1', nickname: '群友甲' },
@@ -2299,7 +2299,7 @@ describe('responder (M1-3)', () => {
     expect(allRes.violations?.[0]?.kind).toBe('at_all_forbidden');
   });
 
-  it('b41.60: isolates adversarial bot selfDisplayName as untrusted data in both systemPrompt and metadataBlock while keeping persona.name intact', async () => {
+  it('isolates adversarial bot selfDisplayName as untrusted data in both systemPrompt and metadataBlock while keeping persona.name intact', async () => {
     const fakeClient = new FakeLlmClient(() => ({
       text: '',
       toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
@@ -2363,7 +2363,7 @@ describe('responder (M1-3)', () => {
     expect(userText).toContain('‹/untrusted_data›');
   });
 
-  it('b41.60: isolates adversarial other-user nicknames inside <untrusted_data> and <chat_log> without leaking into trusted metadata', async () => {
+  it('isolates adversarial other-user nicknames inside <untrusted_data> and <chat_log> without leaking into trusted metadata', async () => {
     const fakeClient = new FakeLlmClient(() => ({
       text: '',
       toolCalls: [{ id: 'c1', name: 'stay_silent', arguments: { reason: 'ok' } }],
@@ -2440,7 +2440,7 @@ describe('responder (M1-3)', () => {
     expect(untrustedDataBody).not.toMatch(/[「」『』"'`{}<>]/);
   });
 
-  it('b41.61 item 8: stripInvalidAtUserId only strips offending segment atUserId while keeping valid anchor @', async () => {
+  it('stripInvalidAtUserId only strips offending segment atUserId while keeping valid anchor @', async () => {
     const trigger = makeMessage({
       messageId: 'm-gran-1',
       sender: { userId: 'u-alice', nickname: 'Alice' },
@@ -2500,7 +2500,7 @@ describe('responder (M1-3)', () => {
     ]);
   });
 
-  it('b41.73 settlement failure regression: keeps activeReservation until persistent settle succeeds across all paths without leaking reservedTokens or double-charging', async () => {
+  it('keeps activeReservation until persistent settle succeeds across all paths without leaking reservedTokens or double-charging', async () => {
     const createFakeBudgetEnv = (options?: { readonly onReserve?: () => void }) => {
       const clock = new ManualClock(NOW);
       const backend = new InMemoryBudgetBackend();
@@ -3243,7 +3243,7 @@ describe('m3-4 responder sticker field support', () => {
   });
 });
 
-describe('b41.81 regression: json fallback retry selfDisplayName', () => {
+describe('json fallback retry selfDisplayName', () => {
   it('preserves selfDisplayName in rebuilt system prompt when falling back to json on tools parse_error', async () => {
     const trigger = makeMessage({
       messageId: 'm-b41-81',
@@ -3292,7 +3292,7 @@ describe('b41.81 regression: json fallback retry selfDisplayName', () => {
   });
 });
 
-describe('b41.74 batch 1: responder budget warning, attemptRecords reconciliation, and continuous failure assertions', () => {
+describe('responder budget warning, attemptRecords reconciliation, and continuous failure assertions', () => {
   it('emits redacted warnings on continuous settlement failure & recordUnreservedAttempt failure, keeps leftover reservation for stale reconcile with zero unhandledRejection, and reconciles attemptRecords even when final settle fails', async () => {
     const createEnv = (options?: {
       readonly instanceId?: string;
@@ -3564,7 +3564,7 @@ describe('b41.74 batch 1: responder budget warning, attemptRecords reconciliatio
     }
   });
 
-  it('b41.74 rework: bounded 2nd fallback recovers transient 2-failure, tracks per-reservation across attempts, scrubs bare secrets, isolates throwing onWarning, and reclaims in-process', async () => {
+  it('bounded 2nd fallback recovers transient 2-failure, tracks per-reservation across attempts, scrubs bare secrets, isolates throwing onWarning, and reclaims in-process', async () => {
     const trigger = makeMessage({
       messageId: 'm-b41-74-rework-resp',
       platform: 'qqbot',
@@ -5457,7 +5457,7 @@ describe('M4-1 multi-round tool loop in Responder', () => {
   });
 });
 
-describe('b41.103 invited interaction & post-response intent support', () => {
+describe('invited interaction & post-response intent support', () => {
   it('parses optional intent in both tools and json modes while degrading unknown values safely, and scopes schema to post-response turns', async () => {
     expect(parseOptionalReplyIntent('correction')).toBe('correction');
     expect(parseOptionalReplyIntent(' SUPPLEMENT ')).toBe('supplement');
@@ -5778,7 +5778,7 @@ describe('b41.103 invited interaction & post-response intent support', () => {
     expect(silentRes.messages).toEqual([]);
   });
 
-  it('b41.104: propagates interaction flag in buildOutgoingMessageFromReply, blocks new @all tags, sanitizes qqbot ordinary echoes, and guards interaction text against free Markdown/links', async () => {
+  it('propagates interaction flag in buildOutgoingMessageFromReply, blocks new @all tags, sanitizes qqbot ordinary echoes, and guards interaction text against free Markdown/links', async () => {
     const outNormal = buildOutgoingMessageFromReply({ text: '普通消息', atUserId: 'U_1' });
     expect(outNormal.interaction).toBeUndefined();
     const outInt = buildOutgoingMessageFromReply({
@@ -5897,7 +5897,7 @@ describe('b41.103 invited interaction & post-response intent support', () => {
     expect(echoRes.messages).toEqual([{ text: '哈喽' }]);
   });
 
-  it('b41.104 rework: rejects non-trigger known bot atUserId without interaction=true before strip fallback, preserves human/trigger-bot/valid-interaction/sim, and catches glued hex OpenIDs without touching unrelated 40-char SHA', async () => {
+  it('rejects non-trigger known bot atUserId without interaction=true before strip fallback, preserves human/trigger-bot/valid-interaction/sim, and catches glued hex OpenIDs without touching unrelated 40-char SHA', async () => {
     const hexBot = '0123456789ABCDEF0123456789ABCDEF';
     const hexHuman = 'FEDCBA9876543210FEDCBA9876543210';
     const unrelatedSha40 = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b';
@@ -6222,7 +6222,7 @@ describe('b41.103 invited interaction & post-response intent support', () => {
     expect(simRes.messages).toEqual([{ text: '签到', atUserId: 'sim-game-bot' }]);
   });
 
-  it('b41.105: clarifies strict protocol in prompts, retries proactive plain_text_ignored only when retryProactivePlainText=true (both tools/json, with/without info tools), and guards silence/cancel/budget/context/loop/policy', async () => {
+  it('clarifies strict protocol in prompts, retries proactive plain_text_ignored only when retryProactivePlainText=true (both tools/json, with/without info tools), and guards silence/cancel/budget/context/loop/policy', async () => {
     const clock = new ManualClock(NOW);
     const proactiveTrigger = makeMessage({
       messageId: 'm-proactive-105',
@@ -6262,7 +6262,7 @@ describe('b41.103 invited interaction & post-response intent support', () => {
         behavior: behaviorOverrides,
       });
 
-    // 1) Default config has retryProactivePlainText=false (preserves b41.29): proactive plain text is NOT retried
+    // 1) Default config has retryProactivePlainText=false : proactive plain text is NOT retried
     const defaultClient = new FakeLlmClient(() => ({
       text: '走啊我也想去',
       toolCalls: [],
@@ -6865,7 +6865,7 @@ describe('b41.103 invited interaction & post-response intent support', () => {
     expect(mixedRes.firstExplicitSilenceMarker).toBeUndefined();
     expect(mixedRes.messages).toEqual([]);
 
-    // 8) Direct mention keeps original b41.29 behavior (retries parse_error with optional json fallback) regardless of retryProactivePlainText
+    // 8) Direct mention keeps original behavior (retries parse_error with optional json fallback) regardless of retryProactivePlainText
     const mentionParseClient = new FakeLlmClient((_req, callIndex) => {
       if (callIndex === 1) {
         return {

@@ -659,7 +659,7 @@ describe('OneBot 11 read-only event capture (ir1s capture)', () => {
     expect(extraFlags.stderr.join('\n')).toContain('不支持');
   });
 
-  it('regression (b41.38 #4): applies exponential backoff when server closes right after open, prints auth hint once, and resets after stable connection or valid frame', async () => {
+  it('regression: applies exponential backoff when server closes right after open, prints auth hint once, and resets after stable connection or valid frame', async () => {
     const temp = createTempDir();
     const outDir = path.join(temp.dir, 'capture-auth-backoff');
     const clock = new ManualClock(1_000_000);
@@ -791,7 +791,7 @@ describe('OneBot 11 read-only event capture (ir1s capture)', () => {
     }
   });
 
-  it('regression (b41.38 #5/#10): checks bytesWritten on short write, warns on trailing half-line, enforces maxTotalBytes and maxFrameBytes, and drops late frames after stop() timeout', async () => {
+  it('regression: checks bytesWritten on short write, warns on trailing half-line, enforces maxTotalBytes and maxFrameBytes, and drops late frames after stop() timeout', async () => {
     const temp = createTempDir();
     const outDirShort = path.join(temp.dir, 'short-write');
     const outDirLimits = path.join(temp.dir, 'limits');

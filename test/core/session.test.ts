@@ -382,7 +382,7 @@ describe('GroupSession & GroupSessionManager (M1-5)', () => {
     }
   });
 
-  it('b41.100: logs Chinese debug diagnostic only for real sim inbound duplicates without body or ids', async () => {
+  it('logs Chinese debug diagnostic only for real sim inbound duplicates without body or ids', async () => {
     const harness = await createHarness({
       llmHandler: () => makeToolReplyResponse(['收到']),
       mentionDebounceMs: 0,
@@ -1220,7 +1220,7 @@ describe('GroupSession & GroupSessionManager (M1-5)', () => {
   });
 });
 
-describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => {
+describe('GroupSession & GroupSessionManager regressions (Fix L)', () => {
   type ResponderReq = Parameters<Responder['respond']>[0];
   const atBot: Segment = { type: 'at', userId: 'bot' };
   const txt = (text: string): Segment => ({ type: 'text', text });
@@ -2246,7 +2246,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('17) b41.32 regression: GroupSessionManager with empty or omitted allowedGroups denies all groups', async () => {
+  it('17) regression: GroupSessionManager with empty or omitted allowedGroups denies all groups', async () => {
     const h = await createRegressionHarness();
     try {
       const emptyMgr = new GroupSessionManager({
@@ -2271,7 +2271,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('18) b41.33 regression (item 1): preserves and drains pending mentions across turn timeout, hung ack timeout, and skips recalled mentions before timeout', async () => {
+  it('18) regression (item 1): preserves and drains pending mentions across turn timeout, hung ack timeout, and skips recalled mentions before timeout', async () => {
     // Part A: model hangs past turnTimeoutMs while u2 @s -> u2 is preserved & answered in turn 2
     {
       const firstModel = Promise.withResolvers<ResponderTurnResult>();
@@ -2364,7 +2364,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('19) b41.33 regression (item 5): GroupSessionManager.stop awaits stop() of already-evicted sessions before returning', async () => {
+  it('19) regression (item 5): GroupSessionManager.stop awaits stop() of already-evicted sessions before returning', async () => {
     const stopGate = Promise.withResolvers<void>();
     const h = await createRegressionHarness({
       allowedGroups: ['g1', 'g2'],
@@ -2416,7 +2416,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('20) b41.33 regression (item 6): evicts adminMuted and platform-unsendable sessions after TTL, restores persisted state on recreation, and warns when capacity is full', async () => {
+  it('20) regression (item 6): evicts adminMuted and platform-unsendable sessions after TTL, restores persisted state on recreation, and warns when capacity is full', async () => {
     const h = await createRegressionHarness({
       allowedGroups: ['g-muted', 'g-unsendable', 'g-fresh'],
       behavior: {
@@ -2712,7 +2712,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.61 item 1 & b41.65: enforces botMentionQuota and optional botReplyMaxPerMinute on mid-turn, pending, replan, and drain paths', async () => {
+  it('enforces botMentionQuota and optional botReplyMaxPerMinute on mid-turn, pending, replan, and drain paths', async () => {
     const firstTurnDeferred = Promise.withResolvers<ResponderTurnResult>();
     const h = await createRegressionHarness({
       behavior: {
@@ -2849,7 +2849,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.65 (a): exempts human mentions from speakerReplyLoopBreaker across gate, in-turn, pending, replan, and drain while preserving spontaneous loop-breaker', async () => {
+  it('exempts human mentions from speakerReplyLoopBreaker across gate, in-turn, pending, replan, and drain while preserving spontaneous loop-breaker', async () => {
     const firstDeferred = Promise.withResolvers<ResponderTurnResult>();
     let callCounter = 0;
     const h = await createRegressionHarness({
@@ -3031,7 +3031,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.65 final: stops calling the model and sending once send.dailyMaxMessages is exhausted, survives restart, and resets next day', async () => {
+  it('stops calling the model and sending once send.dailyMaxMessages is exhausted, survives restart, and resets next day', async () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), 'ir1s-daily-send-session-'));
     const dbPath = path.join(tempDir, 'state.db');
     const clock = new ManualClock(new Date('2026-12-07T23:55:00+08:00').getTime());
@@ -3260,7 +3260,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.66 item 3: charges mention quota once per trigger across same-trigger replans and consistently enforces optional bot limits & speaker loop breaker on context-invalidation replans', async () => {
+  it('charges mention quota once per trigger across same-trigger replans and consistently enforces optional bot limits & speaker loop breaker on context-invalidation replans', async () => {
     // Part A: Same-trigger replan (context_message_recalled & context_message_updated & new_messages_during_thinking)
     // must NOT consume mentionQuota a second time; with perUser=1, replan succeeds; with perUser=2, 1 remains.
     {
@@ -3579,7 +3579,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.66 item 4: ignores bot non-mention messages for active-turn new message counts and group activity tracker while still persisting to store and context', async () => {
+  it('ignores bot non-mention messages for active-turn new message counts and group activity tracker while still persisting to store and context', async () => {
     const holdThinking = Promise.withResolvers<ResponderTurnResult>();
     const h = await createRegressionHarness({
       behavior: {
@@ -3696,7 +3696,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.68 item 1: keeps typing-phase mention queued when quota exceeded but replanNewMessageThreshold hits and original trigger passes', async () => {
+  it('keeps typing-phase mention queued when quota exceeded but replanNewMessageThreshold hits and original trigger passes', async () => {
     const seg0Ack = Promise.withResolvers<{ messageId: string }>();
     let sendCalls = 0;
     const h = await createRegressionHarness({
@@ -3754,7 +3754,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.67 rework (2): records speakGate.recordBotSendAttempt for skipped segments with deliveredCount > 0 consistently with rejected/unknown', async () => {
+  it('records speakGate.recordBotSendAttempt for skipped segments with deliveredCount > 0 consistently with rejected/unknown', async () => {
     // 1) Partial delivery followed by recall cancellation during retry sleep produces status=skipped with deliveredCount>0.
     //    It MUST record a bot send attempt so maxBotMessagesPerMinute=1 blocks the next turn in the same minute.
     {
@@ -3869,7 +3869,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
     }
   });
 
-  it('b41.67 rework2 (6): N=2 UnknownOutcomeError without deliveredCount canceled during retry sleep still records speakGate.recordBotSendAttempt', async () => {
+  it('N=2 UnknownOutcomeError without deliveredCount canceled during retry sleep still records speakGate.recordBotSendAttempt', async () => {
     let sendCalls = 0;
     const h = await createRegressionHarness({
       behavior: { maxBotMessagesPerMinute: 1, turnTimeoutMs: 5_000 },
@@ -4509,7 +4509,7 @@ describe('GroupSession & GroupSessionManager b41.31 regressions (Fix L)', () => 
   });
 });
 
-describe('b41.103 GroupSession post-response intent stratification, older quote lookup, and fail-closed @ verification', () => {
+describe('GroupSession post-response intent stratification, older quote lookup, and fail-closed @ verification', () => {
   it('applies postResponseIntentRetention (1 / 0.7 / 0.3) only to post-response turns with intent, exempting casual chat, unanswered questions, direct mentions, and missing intent', async () => {
     const setupTurn = async (options: {
       trigger: ChatMessage;
@@ -4783,7 +4783,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     expect(weakAliasPostKept.sends).toHaveLength(1);
   });
 
-  it('b41.103: shares non-answer filtering between gate and session (emoji/laughter/@third/quote-third keep unanswered status while quoting asker resolves it) and rejects unverified interaction commands', async () => {
+  it('shares non-answer filtering between gate and session (emoji/laughter/@third/quote-third keep unanswered status while quoting asker resolves it) and rejects unverified interaction commands', async () => {
     const clock = new ManualClock(BASE_TIME);
     const storage = await SqliteStore.open({ path: ':memory:' });
     const behavior = {
@@ -5198,7 +5198,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     expect(failClosed.sends[0]?.message.segments).toEqual([{ type: 'text', text: '帮你叫了' }]);
   });
 
-  it('b41.104: rejects non-trigger known bot atUserId when interaction is omitted or false before any strip fallback, while preserving trigger bot replies, valid interaction=true, and sim', async () => {
+  it('rejects non-trigger known bot atUserId when interaction is omitted or false before any strip fallback, while preserving trigger bot replies, valid interaction=true, and sim', async () => {
     const runScenario = async (params: {
       platform: 'qqbot' | 'sim';
       withGetMemberInfo: boolean;
@@ -5412,7 +5412,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     expect(simOk.sends).toHaveLength(1);
   });
 
-  it('b41.105: GroupSession applies proactive plain-text retry end-to-end with outbound validation and skips standalone [SILENT]', async () => {
+  it('GroupSession applies proactive plain-text retry end-to-end with outbound validation and skips standalone [SILENT]', async () => {
     let callNum = 0;
     const h = await createHarness({
       retryProactivePlainText: true,
@@ -5488,7 +5488,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.1 (old path baseline): GroupSession drops 20s delayed continuation after bot question due to cooldown/sampling and post-response intent retention', async () => {
+  it('GroupSession drops 20s delayed continuation after bot question due to cooldown/sampling and post-response intent retention', async () => {
     const runOldSession = async (params: {
       gateRandomValues: readonly number[];
       sessionRandom: number;
@@ -5745,7 +5745,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     expect(turnToBob.sends).toHaveLength(1);
   });
 
-  it('b41.106.1 (M7-1 enabled): strong continuation skips sampling/cooldown/post-response while preserving boundaries and retaining ambiguous candidates', async () => {
+  it('strong continuation skips sampling/cooldown/post-response while preserving boundaries and retaining ambiguous candidates', async () => {
     const createM7Session = async (opts?: {
       platform?: 'sim' | 'qqbot';
       groupId?: string;
@@ -6501,7 +6501,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.1 (M7-1 enabled): handles multi-bubble questions, scrolled question context loading, and GroupSessionManager cross-group isolation', async () => {
+  it('handles multi-bubble questions, scrolled question context loading, and GroupSessionManager cross-group isolation', async () => {
     const clock = new ManualClock(BASE_TIME);
     const storage = await SqliteStore.open({ path: ':memory:' });
     const defaults = createDefaultBehaviorConfig();
@@ -6691,7 +6691,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.1 (M7-1 repair): SpeakGate window & GroupSession context/replan preserve same-author parallel questions against unrelated chat', async () => {
+  it('SpeakGate window & GroupSession context/replan preserve same-author parallel questions against unrelated chat', async () => {
     // 1) Real SpeakGate window + GroupSession context (session.ts:2853) + replan context (session.ts:2836):
     //    Same author asks q1 and q2; Bob quotes ONLY q1; Charlie sends unrelated chat.
     //    q2 MUST remain unanswered so both SpeakGate (random=0.3) and GroupSession (random=0.99, intent='agreement') respond!
@@ -7020,7 +7020,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.1 (critic hypothesis 1): drains & re-verifies queued strong continuation after concurrent mention turn timeout and makes session idle-evictable', async () => {
+  it('drains & re-verifies queued strong continuation after concurrent mention turn timeout and makes session idle-evictable', async () => {
     const silentTurnResult: ResponderTurnResult = {
       outcome: 'stay_silent',
       firstOutcome: 'stay_silent',
@@ -7221,7 +7221,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     expect(expiredCase.sends).toHaveLength(1);
   });
 
-  it('b41.106.1 (critic hypothesis 2): recall of bot question or anchor during thinking discards strong continuation without replan, and new direct mention clears stale continuation links', async () => {
+  it('recall of bot question or anchor during thinking discards strong continuation without replan, and new direct mention clears stale continuation links', async () => {
     const silentTurnResult: ResponderTurnResult = {
       outcome: 'stay_silent',
       firstOutcome: 'stay_silent',
@@ -7623,7 +7623,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.1 (critic hypothesis 3 & safety): avoids replaying queued continuation already answered via confirmed replan replyTo, never clears threads on read/failed-send/same-user-only, and allows multi-bubble question replan', async () => {
+  it('avoids replaying queued continuation already answered via confirmed replan replyTo, never clears threads on read/failed-send/same-user-only, and allows multi-bubble question replan', async () => {
     const silentTurnResult: ResponderTurnResult = {
       outcome: 'stay_silent',
       firstOutcome: 'stay_silent',
@@ -8569,7 +8569,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.2 (M7-2 GroupSession & Manager): covers delayed continuation, peer turn, pronoun/alias, homonym/relay, questioning, interleaved batch, preemption, recall, budget, timeout, invalid output, and cross-group isolation', async () => {
+  it('covers delayed continuation, peer turn, pronoun/alias, homonym/relay, questioning, interleaved batch, preemption, recall, budget, timeout, invalid output, and cross-group isolation', async () => {
     const silentTurnResult: ResponderTurnResult = {
       outcome: 'stay_silent',
       firstOutcome: 'stay_silent',
@@ -9647,7 +9647,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
     }
   });
 
-  it('b41.106.2 (M7-2 repair): queues non-mention semantic candidates arriving during in-flight semantic judgment without dropping, duplicating, or breaking preemption/recall/edit', async () => {
+  it('queues non-mention semantic candidates arriving during in-flight semantic judgment without dropping, duplicating, or breaking preemption/recall/edit', async () => {
     const findCandidateRefByText = (userPrompt: string, snippet: string): string => {
       const lines = userPrompt.split('\n');
       for (const line of lines) {
@@ -10402,7 +10402,7 @@ describe('b41.103 GroupSession post-response intent stratification, older quote 
   });
 });
 
-describe('b41.106.3 (M7-3 dynamicTiming & pre-send re-eval)', () => {
+describe('(M7-3 dynamicTiming & pre-send re-eval)', () => {
   const setupM73 = async (opts: {
     readonly dynamicEnabled: boolean;
     readonly semanticEnabled?: boolean;
@@ -12459,7 +12459,7 @@ describe('b41.106.3 (M7-3 dynamicTiming & pre-send re-eval)', () => {
     }
   });
 
-  it('b41.106.5.6: emits anonymous fixed-enum pre_gate_exit without miscounting gate_decision across persisted unsendable states, qqbot duplicates, recall, stopped, disallowed, and unavailable sessions', async () => {
+  it('emits anonymous fixed-enum pre_gate_exit without miscounting gate_decision across persisted unsendable states, qqbot duplicates, recall, stopped, disallowed, and unavailable sessions', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const store = await SqliteStore.open({ path: ':memory:' });
     const botId = 'BOT_PREGATE_CANARY';
@@ -12721,7 +12721,7 @@ describe('b41.106.3 (M7-3 dynamicTiming & pre-send re-eval)', () => {
     }
   });
 
-  it('b41.106.5.7: emits one pre_gate_exit and skips model/send when group becomes unsendable while awaiting budget status', async () => {
+  it('emits one pre_gate_exit and skips model/send when group becomes unsendable while awaiting budget status', async () => {
     const clock = new ManualClock(1_765_000_000_000);
     const store = await SqliteStore.open({ path: ':memory:' });
     const botId = 'bot-5g';
@@ -12882,7 +12882,7 @@ describe('b41.106.3 (M7-3 dynamicTiming & pre-send re-eval)', () => {
     }
   });
 
-  it('b41.106.5.8: enforces strict newer timestamps without flooring, rejects fallback ADD, and preserves platform muted and adminMuted across session and manager fallback paths', async () => {
+  it('enforces strict newer timestamps without flooring, rejects fallback ADD, and preserves platform muted and adminMuted across session and manager fallback paths', async () => {
     const clock = new ManualClock(1_765_000_005_500);
     const store = await SqliteStore.open({ path: ':memory:' });
     const botId = 'BOT_5H_SESSION';

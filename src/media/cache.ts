@@ -224,11 +224,11 @@ function messageScopeKey(platform: Platform, groupId: string, messageId: string)
 /**
  * Bounded async inbound image/sticker downloader and SHA-256 content-addressed cache.
  *
- * Designed for both M3-1 (`b41.70`) and M3-2 (`b41.71` vision description):
+ * Designed for both M3-1 and M3-2 (vision description):
  * - Enqueues inbound images/stickers asynchronously without blocking message handling
  * - Stores deduplicated verified images in `<dataDir>/media/<sha256>.<ext>` with `0o600` mode
  * - Supports `sim` local images through the same cache interface
- * - Exposes `getMessageImageWithBytes` / `readCachedBytes` / `onImageCached` for `b41.71`
+ * - Exposes `getMessageImageWithBytes` / `readCachedBytes` / `onImageCached`
  * - Enforces global cache size (`maxTotalBytes`) and retention (`retentionDays`) cleanup
  * - Scrubs URLs and `rkey` tokens from every log line and error
  */

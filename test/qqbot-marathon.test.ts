@@ -2284,7 +2284,7 @@ describe('qqbot marathon script', () => {
     expect(helpText).toContain('覆盖');
   });
 
-  it('b41.105: defaults retryProactivePlainText=true when omitted, respects explicit false, logs startup notice, aggregates trigger-split protocol/recovery stats without conflating send plans with actual sends, and preserves canary redaction', async () => {
+  it('defaults retryProactivePlainText=true when omitted, respects explicit false, logs startup notice, aggregates trigger-split protocol/recovery stats without conflating send plans with actual sends, and preserves canary redaction', async () => {
     // 1) Default omitted config => retryProactivePlainText=true, startup notice mentions extra call,
     //    and readonly mode separates mention/proactive retry recovery plans from actualSentCount=0.
     const defaultRoot = createTempRootDir('105-default-on');
@@ -2774,7 +2774,7 @@ describe('qqbot marathon script', () => {
     assertNoSensitiveCanaries(readFileSync(collideStatsRes.summaryPath!, 'utf8'));
   });
 
-  it('b41.105 regression: separates standalone [SILENT] variants from genuine plain text across mention/proactive and all summary layers without altering outcomes or leaking text', async () => {
+  it('separates standalone [SILENT] variants from genuine plain text across mention/proactive and all summary layers without altering outcomes or leaking text', async () => {
     const root = createTempRootDir('105-silent-stats-reg');
     writeMarathonWorkspace(root);
     const harness = createFakeQqbotHarness();
@@ -3023,7 +3023,7 @@ describe('qqbot marathon script', () => {
     expect(summaryText).not.toMatch(/\[SILENT\]|【SILENT】/i);
   });
 
-  it('b41.105 regression: counts protocolsUsed by each turn final protocol on tools-to-json fallback and separates standalone [SILENT] in json mode', async () => {
+  it('counts protocolsUsed by each turn final protocol on tools-to-json fallback and separates standalone [SILENT] in json mode', async () => {
     const root = createTempRootDir('105-protocol-final-reg');
     writeMarathonWorkspace(root, {
       mutateConfig: (configObj) => {
@@ -3214,7 +3214,7 @@ describe('qqbot marathon shadow summary integration', () => {
     arrayBuffers: 1_000_000,
   });
 
-  it('b41.106.5.4: reports shadow comparison disabled by default in heartbeat and final summary without changing readonly flow', async () => {
+  it('reports shadow comparison disabled by default in heartbeat and final summary without changing readonly flow', async () => {
     const rootDir = createTempRootDir('shadow-default');
     const paths = writeMarathonWorkspace(rootDir);
     const fakeRuntime = createFakeShadowRuntime({
@@ -3319,7 +3319,7 @@ describe('qqbot marathon shadow summary integration', () => {
     expect(stats.sendCalls).toBe(0);
   });
 
-  it('b41.106.5.4: aggregates explicit shadowComparison.enabled report in heartbeat and stopped final summary with whitelisted reasons only', async () => {
+  it('aggregates explicit shadowComparison.enabled report in heartbeat and stopped final summary with whitelisted reasons only', async () => {
     const rootDir = createTempRootDir('shadow-enabled');
     const paths = writeMarathonWorkspace(rootDir, {
       mutateConfig: (configObj) => {
@@ -3501,7 +3501,7 @@ describe('qqbot marathon shadow summary integration', () => {
     expect(stats.sendCalls).toBe(0);
   });
 
-  it('b41.106.5.4: keeps enabled shadow report missing, throwing, or invalid as unavailable with null counts and no flow impact', async () => {
+  it('keeps enabled shadow report missing, throwing, or invalid as unavailable with null counts and no flow impact', async () => {
     const scenarios: ReadonlyArray<{
       readonly prefix: string;
       readonly omitReportMethod?: boolean;
@@ -3665,7 +3665,7 @@ describe('qqbot marathon shadow summary integration', () => {
     }
   });
 
-  it('b41.106.5.4: keeps final shadow report readable after runtime stop failure without leaking raw errors or breaking summary write', async () => {
+  it('keeps final shadow report readable after runtime stop failure without leaking raw errors or breaking summary write', async () => {
     const rootDir = createTempRootDir('shadow-stop-error');
     writeMarathonWorkspace(rootDir, {
       mutateConfig: (configObj) => {
@@ -3811,7 +3811,7 @@ describe('qqbot marathon shadow summary integration', () => {
     expect(combinedStats.sendCalls).toBe(0);
   });
 
-  it('b41.106.5.4: normalizes real BotRuntime shadow report from active heartbeat to stopped final with zero sends and fake gateway', async () => {
+  it('normalizes real BotRuntime shadow report from active heartbeat to stopped final with zero sends and fake gateway', async () => {
     const rootDir = createTempRootDir('shadow-real-runtime');
     const paths = writeMarathonWorkspace(rootDir, {
       mutateConfig: (configObj) => {
@@ -3980,7 +3980,7 @@ describe('qqbot marathon shadow summary integration', () => {
     assertNoSensitiveCanaries(combinedTerminal);
   });
 
-  it('b41.106.5.4: flags a readable shadow report that is still active after stop without altering heartbeat, metrics, or exit outcome', async () => {
+  it('flags a readable shadow report that is still active after stop without altering heartbeat, metrics, or exit outcome', async () => {
     const rootDir = createTempRootDir('shadow-stop-unconfirmed');
     const paths = writeMarathonWorkspace(rootDir, {
       mutateConfig: (configObj) => {
@@ -4809,7 +4809,7 @@ describe('qqbot marathon m7 gentle mode', () => {
   });
 });
 
-describe('b41.106.5.6 pre-gate diagnostics and zero-decision incident reproductions', () => {
+describe('pre-gate diagnostics and zero-decision incident reproductions', () => {
   const expectedPreGateReasonKeys = [...MARATHON_PRE_GATE_EXIT_REASON_KEYS].sort();
 
   function parseEventLines(eventsText: string): Array<Record<string, unknown>> {

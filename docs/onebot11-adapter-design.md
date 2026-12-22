@@ -1,13 +1,13 @@
 # M2-3 OneBot 11 适配器设计文档（LLBot 正向 WebSocket 客户端）
 
-状态：设计草案，待 reviewer 审查与真实样本核实后动工实现。跟踪任务：`agentproject-b41.39`。
+状态：设计草案，待审查与真实样本核实后动工实现。
 
 ## 来源标注约定
 
 本文对 OneBot 11 协议与 LLBot 行为的每一条断言均标注出处：
 
 - `[来源: OneBot 11 规范]`：OneBot 11 标准事件、消息段与动作接口规范。
-- `[来源: LLBot 官方文档 / 调研]`：已核实的 LLBot 文档与项目前期调研结论（见 `docs/qq-bot-plan.md` 与 `bd memory llbot-windows-runbook`）。
+- `[来源: LLBot 官方文档 / 调研]`：已核实的 LLBot 文档与项目前期调研结论（见 `docs/qq-bot-plan.md` 与 `LLBot 运行实测记录`）。
 - `[来源: LLBot 字段对照]`：仅对照 `/tmp/qq-repro/llbot-incoming.ts` 的输入消息字段名（未复制任何代码）。
 - `[来源: 仓库现有设计]`：本仓库已落地的接口与约定（`src/core/adapter.ts`、`src/core/events.ts`、`src/core/send.ts`、`docs/m1-conversation-core.md`）。
 - `[待样本核实]`：必须由用户抓回真实群聊样本并过 `ir1s capture-anon` 后，或真机小号联调时确认；实现前不靠猜测拍脑袋。
@@ -44,7 +44,7 @@
 |---|---|---|---|
 | `message`（`message_type === 'group'`） | `message.created` | `groupId = String(group_id)`、`messageId = String(message_id)`、`timestamp = time * 1000`、`sender = { userId: String(sender.user_id ?? user_id), nickname: sender.nickname ?? '', card: sender.card }`、`isSelf = String(user_id) === selfUserId`、`isHistoryBackfill = false` | `[来源: OneBot 11 规范]` |
 | `message`（`message_type === 'private'`） | M2 阶段忽略（记 debug 日志） | 当前核心仅支持群聊，私聊管理员指令不在 M2 范围 | `[来源: 仓库现有设计]` |
-| `message_sent`（`message_type === 'group'`） | 若开启 `reportSelfMessage`，映射为 `message.created`（强制 `isSelf: true`） | 入库幂等；`isSelf: true` 仅更新上下文，不触发 `SpeakGate` | `[来源: LLBot 运行手记 / bd memory llbot-windows-runbook]` + `[来源: docs/m1-conversation-core.md §7.3]` |
+| `message_sent`（`message_type === 'group'`） | 若开启 `reportSelfMessage`，映射为 `message.created`（强制 `isSelf: true`） | 入库幂等；`isSelf: true` 仅更新上下文，不触发 `SpeakGate` | `[来源: LLBot 运行实测记录]` + `[来源: docs/m1-conversation-core.md §7.3]` |
 | `notice` / `group_recall` | `message.recalled` | `groupId = String(group_id)`、`messageId = String(message_id)`、`operatorId = String(operator_id)`、`timestamp = time * 1000` | `[来源: OneBot 11 规范]` |
 | `notice` / `group_ban`（`String(user_id) === selfUserId`） | `group.sendabilityChanged` | `sub_type === 'ban'` → `status: 'muted'`，`mutedUntil = (time + duration) * 1000`；`sub_type === 'lift_ban'` → `status: 'sendable'` | `[来源: OneBot 11 规范]` |
 | `notice` / `group_decrease`（`String(user_id) === selfUserId`） | `group.sendabilityChanged` | `sub_type === 'kick_me'` 或 `'leave'` → `status: 'removed'` | `[来源: OneBot 11 规范]` |
@@ -60,8 +60,8 @@
 |---|---|---|---|
 | `text` | `TextSegment` | `text = data.text`，`raw = seg` | `[来源: OneBot 11 规范]` + `[来源: LLBot 字段对照]` |
 | `at` | `AtSegment` | `userId = String(data.qq)`（`'all'` 原样保留），`name = data.name`，`raw = seg` | `[来源: OneBot 11 规范]` + `[来源: LLBot 字段对照]` |
-| `image` | `ImageSegment` 或 `StickerSegment` | **关键差异**：LLBot 实际输出 `data.subType`，部分标准实现输出 `data.sub_type`；适配器统一读 `const subType = data.subType ?? data.sub_type`。当 `subType === 1 \|\| subType === '1' \|\| subType === 'sticker'` 时归一化为 `StickerSegment`（`sourceKind: 'image_sticker'`）；其余情况为 `ImageSegment`。同时解析 `file`、`url`、`summary`、`size: parseOptionalInt(data.file_size)` 并保留 `raw = seg` | `[来源: bd memory m2-llbot-real-fields]` + `[来源: LLBot 字段对照]`（`picSubType` 具体数值枚举 `[待样本核实]`） |
-| `face` | `FaceSegment` | `faceId = String(data.id)`；`isLarge = Boolean(data.is_large) \|\| data.sub_type === 2`（LLBot 输出 `data.sub_type` 而非 `is_large`）；保留 `raw = seg` | `[来源: OneBot 11 规范]` + `[来源: bd memory m2-llbot-real-fields]` + `[来源: LLBot 字段对照]`（超级表情 `sub_type` 值 `[待样本核实]`） |
+| `image` | `ImageSegment` 或 `StickerSegment` | **关键差异**：LLBot 实际输出 `data.subType`，部分标准实现输出 `data.sub_type`；适配器统一读 `const subType = data.subType ?? data.sub_type`。当 `subType === 1 \|\| subType === '1' \|\| subType === 'sticker'` 时归一化为 `StickerSegment`（`sourceKind: 'image_sticker'`）；其余情况为 `ImageSegment`。同时解析 `file`、`url`、`summary`、`size: parseOptionalInt(data.file_size)` 并保留 `raw = seg` | `[来源: LLBot 字段实测记录]` + `[来源: LLBot 字段对照]`（`picSubType` 具体数值枚举 `[待样本核实]`） |
+| `face` | `FaceSegment` | `faceId = String(data.id)`；`isLarge = Boolean(data.is_large) \|\| data.sub_type === 2`（LLBot 输出 `data.sub_type` 而非 `is_large`）；保留 `raw = seg` | `[来源: OneBot 11 规范]` + `[来源: LLBot 字段实测记录]` + `[来源: LLBot 字段对照]`（超级表情 `sub_type` 值 `[待样本核实]`） |
 | `mface` | `StickerSegment` | `sourceKind: 'market_face'`、`emojiId: data.emoji_id`、`packageId: data.emoji_package_id !== undefined ? String(data.emoji_package_id) : undefined`、`key: data.key`、`summary: data.summary`、`url: data.url`、`raw = seg` | `[来源: LLBot 字段对照]`（字段在真实群聊中的取值 `[待样本核实]`） |
 | `reply` | `ReplySegment` | `messageId = String(data.id)`，`raw = seg`；同时将消息中首个 `reply` 的 `messageId` 赋给 `ChatMessage.replyToMessageId` | `[来源: OneBot 11 规范]` + `[来源: LLBot 字段对照]` |
 | `forward` | `ForwardSegment` | `forwardId = data.id !== undefined ? String(data.id) : undefined`；若存在内联 `data.content` 数组则递归转换为 `ForwardNode[]`；保留 `raw = seg` | `[来源: OneBot 11 规范]` + `[来源: LLBot 字段对照]`（`forward.content` 是否直接内联或需另调 `get_forward_msg` `[待样本核实]`） |
@@ -69,7 +69,7 @@
 
 ### 2.3 `message` 数组格式 vs CQ 字符串格式
 
-- **硬要求**：LLBot 配置必须设置 `messageFormat: "array"` `[来源: bd memory llbot-windows-runbook]`。
+- **硬要求**：LLBot 配置必须设置 `messageFormat: "array"` `[来源: LLBot 运行实测记录]`。
 - 当适配器收到任何入站消息事件的 `message` 字段为 `string`（CQ 码字符串格式）而非数组时：
   - **禁止猜测或回退解析 CQ 码**（CQ 码转义与富媒体字段在字符串模式下易失真，且与结构化段假设冲突）；
   - 立即发出明确的错误日志（提示用户将 LLBot 的 `messageFormat` 修改为 `array`）并丢弃该畸形帧；若在启动握手/自检阶段就已检测到配置为字符串格式，直接拒绝启动或阻断处理。
@@ -152,7 +152,7 @@
 ## 7. 连接管理、令牌与掉线恢复
 
 - **正向 WS 与令牌来源**：
-  - 本适配器作为客户端连接 LLBot 正向 WebSocket 服务 `[来源: bd memory llbot-windows-runbook]`。
+  - 本适配器作为客户端连接 LLBot 正向 WebSocket 服务 `[来源: LLBot 运行实测记录]`。
   - 鉴权令牌通过 `src/config/secret.ts` 的 `resolveOptionalSecret` 加载，支持 `tokenEnv`（环境变量）与 `tokenFile`（文件），两者互斥；支持 `tokenMode: 'header' | 'query' | 'both'` 与 `tokenQueryParam`（默认 `'access_token'`）；所有日志与错误均用 `scrubSecrets` 脱敏 `[来源: 仓库现有设计]`。
 - **重连退避**：
   - 复用 `WsCaptureClient` 已验证的重连退避策略：`initialReconnectDelayMs = 1000`、`maxReconnectDelayMs = 30_000`、`backoffFactor = 2`、`jitterRatio = 0.2`、`stableConnectionMs = 10_000`。

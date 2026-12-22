@@ -1626,7 +1626,7 @@ qqbot:
     expect(harness.messagePosts[0]?.body?.['msg_id']).toBe('MSG_SPECIAL_IN_1');
   });
 
-  it('b41.106.5.8: enforces strict newer non-fallback GROUP_ADD_ROBOT recovery and preserves muted/adminMuted across live, restart, capacity-full, muted->removed->add, and 40034101 paths', async () => {
+  it('enforces strict newer non-fallback GROUP_ADD_ROBOT recovery and preserves muted/adminMuted across live, restart, capacity-full, muted->removed->add, and 40034101 paths', async () => {
     const baseTime = 1_765_000_000_000;
     const botOpenId = 'FAKE_BOT_ALL_1';
     const groupA = 'FAKE_GROUP_5H_A';
@@ -2360,7 +2360,7 @@ qqbot:
     await runE.runtime.stop();
   });
 
-  it('b41.106.5.9: keeps another live removed group removed when a different group receives GROUP_ADD_ROBOT', async () => {
+  it('keeps another live removed group removed when a different group receives GROUP_ADD_ROBOT', async () => {
     const baseTime = 1_765_100_000_000;
     const botOpenId = 'FAKE_BOT_ALL_1';
     const groupA = 'FAKE_GROUP_5I_A';

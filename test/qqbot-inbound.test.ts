@@ -1299,7 +1299,7 @@ describe('QQ Bot M5-2 read-only inbound mapping & passive credential pool', () =
     ).toEqual([]);
   });
 
-  it('b41.61 item 3: treats boolean true, string "true", and number 1 on author.bot as isBot=true', () => {
+  it('treats boolean true, string "true", and number 1 on author.bot as isBot=true', () => {
     const map = new QqbotMsgIdxMap();
     const now = 1_765_000_000_000;
     for (const [idx, rawBot] of [true, 'true', ' TRUE ', 1, '1'].entries()) {
@@ -1343,7 +1343,7 @@ describe('QQ Bot M5-2 read-only inbound mapping & passive credential pool', () =
     }
   });
 
-  it('b41.75 defect 1: sets subType="sticker" on single image attachment when faceType=6 with empty ext text, and leaves other faceType or multi-attachment unmarked', () => {
+  it('sets subType="sticker" on single image attachment when faceType=6 with empty ext text, and leaves other faceType or multi-attachment unmarked', () => {
     const map = new QqbotMsgIdxMap();
     const now = 1_765_000_000_000;
     const emptyExtB64 = Buffer.from(JSON.stringify({ text: '' }), 'utf8').toString('base64');
@@ -1507,7 +1507,7 @@ describe('QQ Bot M5-2 read-only inbound mapping & passive credential pool', () =
     ).toBe(false);
   });
 
-  it('b41.103: expands <@id> mentions inside external_reply quote previews, exposes READY selfDisplayName, and restricts getMemberInfo to bounded same-group live gateway speakers', async () => {
+  it('expands <@id> mentions inside external_reply quote previews, exposes READY selfDisplayName, and restricts getMemberInfo to bounded same-group live gateway speakers', async () => {
     const fakeEnv = await startFakeQqbotEnv();
     const clock = new ManualClock(1_765_000_000_000);
     const events: AdapterEvent[] = [];

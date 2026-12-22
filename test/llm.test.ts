@@ -938,7 +938,7 @@ describe('Retry, timeout, cancellation, error classification, and slot factory',
   });
 });
 
-describe('b41.13 security and compatibility regressions', () => {
+describe('security and compatibility regressions', () => {
   it('blocks redirects without forwarding credentials to redirect targets', async () => {
     let targetHitCount = 0;
     const originServer = await startMockServer((req, res) => {
@@ -1439,7 +1439,7 @@ describe('b41.13 security and compatibility regressions', () => {
     expect(resolveSlotProtocolMode(protoByProvider, 'chat')).toBe('json');
     expect(resolveSlotProtocolMode(protoByProvider, 'vision')).toBe('tools');
 
-    // 6) Per-attempt records & sanitized usage on OpenAI & Anthropic (b41.30 #7, #8)
+    // 6) Per-attempt records & sanitized usage on OpenAI & Anthropic
     let retryStep = 0;
     const retryOpenAi = new OpenAiCompatibleClient(
       makeProvider({ name: 'retry-p', baseUrl: 'https://example.invalid/v1' }),

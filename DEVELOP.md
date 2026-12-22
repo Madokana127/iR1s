@@ -1,6 +1,6 @@
 # iR1s 开发者指南
 
-> 相关文档：[README.md](README.md) · [COMMAND.md](COMMAND.md) · [DETAIL.md](DETAIL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [协作与验收](docs/agent-workflow.md)
+> 相关文档：[README.md](README.md) · [COMMAND.md](COMMAND.md) · [DETAIL.md](DETAIL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 本文面向参与开发、调试、打包与实机验收的开发者，覆盖环境准备、五项门禁、离线/联调脚本、源码目录结构、本地 `.tgz` 打包及 Windows / macOS 含空格路径验证步骤。
 
@@ -38,8 +38,6 @@ npx tsx src/cli/bin.ts --help   # 同上，直接执行入口文件
 ```
 
 ### 测试纪律与本地端口控制
-
-使用多角色工作流时，开发者自测和独立验收必须指向同一份交付内容。冻结快照、只读复审、变异验证和交接规则见[协作与验收](docs/agent-workflow.md)。直接贡献代码不需要安装团队的终端或状态栏工具。
 
 - **纯离线与可注入**：自动测试只允许使用合成数据、假时钟（`ManualClock` / `SimClock`）、假模型与本地假服务端，禁止 `sleep`、禁止联网、禁止读取 `config.local.yaml`。
 - **避免频繁循环全量测试**：全量 `npm test` 会使用本地回环临时端口；在调试单个模块时，优先运行单文件测试，避免短时间内连续跑全量测试耗尽 `TIME_WAIT` 端口池（详见 [`docs/test-port-usage.md`](docs/test-port-usage.md)）：

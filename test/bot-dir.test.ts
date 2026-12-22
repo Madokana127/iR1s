@@ -502,7 +502,7 @@ persona:
       expect(fullOkReport.ok).toBe(true);
       expect(fullOkReport.groups?.allowlist).toEqual(['123456']);
 
-      // b41.38 #7: POSIX permissions 0600 for files and 0700 for data/
+      // POSIX permissions 0600 for files and 0700 for data/
       if (process.platform !== 'win32') {
         expect(statSync(path.join(skeletonDir, 'config.yaml')).mode & 0o777).toBe(0o600);
         expect(statSync(path.join(skeletonDir, 'persona.md')).mode & 0o777).toBe(0o600);
@@ -511,7 +511,7 @@ persona:
         expect(statSync(path.join(skeletonDir, 'secrets')).mode & 0o777).toBe(0o700);
       }
 
-      // b41.38 #11: symlinked --bot canonicalized via realpath + init-bot warns on shared dataDir
+      // symlinked --bot canonicalized via realpath + init-bot warns on shared dataDir
       const botLink = path.join(temp.dir, 'bot-symlink');
       symlinkSync(skeletonDir, botLink);
       const loadedViaLink = loadConfig({

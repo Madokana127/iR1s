@@ -399,7 +399,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.26 regressions: retry re-checks expiry, global pause, quota limits, cancellation/stop, credential expiry, and exact window boundaries', async () => {
+  it('retry re-checks expiry, global pause, quota limits, cancellation/stop, credential expiry, and exact window boundaries', async () => {
     // Case A: plan expires before retry delay elapses -> discarded_stale, only 1 send call
     {
       const clock = new ManualClock(0);
@@ -671,7 +671,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.31 regressions: validates plan after quota sleep, times out hung acks via ackTimeoutMs, and detaches on abandonPlan', async () => {
+  it('validates plan after quota sleep, times out hung acks via ackTimeoutMs, and detaches on abandonPlan', async () => {
     // 1) validatePlan re-checks after sleeping on account quota and aborts without sending
     {
       const clock = new ManualClock(0);
@@ -909,7 +909,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     expect(auditScheduler.getQuotaStatus('G1').paused).toBe(false);
   });
 
-  it('b41.65 final: enforces global send.dailyMaxMessages (default 4096) across concurrent groups without overshoot, counts split segments & unknown outcomes, refunds capability_unsupported, and resets next day', async () => {
+  it('enforces global send.dailyMaxMessages (default 4096) across concurrent groups without overshoot, counts split segments & unknown outcomes, refunds capability_unsupported, and resets next day', async () => {
     const defaults = createDefaultSendConfig() as unknown as Record<string, unknown>;
     expect(defaults['dailyMaxMessages']).toBe(4096);
 
@@ -1057,7 +1057,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.66 item 1: refunds all definite RejectedError failures (including retryable retries, rate_limited, risk_control, muted, etc.), retains unknown/ack_timeout counts, and never overshoots or goes negative', async () => {
+  it('refunds all definite RejectedError failures (including retryable retries, rate_limited, risk_control, muted, etc.), retains unknown/ack_timeout counts, and never overshoots or goes negative', async () => {
     const { SqliteStore } = await import('../../src/store/index.js');
     const store = await SqliteStore.open({ path: ':memory:' });
     const clock = new ManualClock(new Date('2026-12-08T12:00:00+08:00').getTime());
@@ -1221,7 +1221,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.69: computes dayKey directly from wall clock with dayResetOffsetMinutes, keeps today count across restarts, and never deletes any daily_send_counts row', async () => {
+  it('computes dayKey directly from wall clock with dayResetOffsetMinutes, keeps today count across restarts, and never deletes any daily_send_counts row', async () => {
     const { SqliteStore } = await import('../../src/store/index.js');
     const store = await SqliteStore.open({ path: ':memory:' });
 
@@ -1288,7 +1288,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.67: counts multi-submessage segments by deliveredCount, prevents daily/passive overshoot, refunds only unconfirmed tail on partial rejection, preserves conservative unknown handling, handles zero sub-messages, and preserves N=1 behavior', async () => {
+  it('counts multi-submessage segments by deliveredCount, prevents daily/passive overshoot, refunds only unconfirmed tail on partial rejection, preserves conservative unknown handling, handles zero sub-messages, and preserves N=1 behavior', async () => {
     const { SqliteStore } = await import('../../src/store/index.js');
     const store = await SqliteStore.open({ path: ':memory:' });
     const clock = new ManualClock(new Date('2026-12-09T12:00:00+08:00').getTime());
@@ -1686,7 +1686,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
     }
   });
 
-  it('b41.67 rework (1): subtracts retained uncertain slots on retry after UnknownOutcomeError so N=3 never double-counts', async () => {
+  it('subtracts retained uncertain slots on retry after UnknownOutcomeError so N=3 never double-counts', async () => {
     const { SqliteStore } = await import('../../src/store/index.js');
     const store = await SqliteStore.open({ path: ':memory:' });
     const clock = new ManualClock(new Date('2026-12-09T12:00:00+08:00').getTime());
@@ -1943,7 +1943,7 @@ describe('SendScheduler three-tier rate limits, safe mode, credentials, pauses, 
         expect((await ledger.getStatus()).sentCount).toBe(6); // 4 + 2
       }
 
-      // b41.67 rework2 (6 & 7):
+      //
       // - non-settled skipped / rejected outcomes include retainedUncertainInSegment in deliveredCount
       // - settled outcome after UnknownOutcomeError does NOT double-count retainedUncertainInSegment
       // - requiredPassiveUses subtracts retainedUncertainInSegment so N>1 unknown retry does not falsely fail invalid_passive_token

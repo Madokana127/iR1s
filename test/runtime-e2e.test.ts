@@ -656,7 +656,7 @@ humanize:
     }
   });
 
-  it('b41.100: persists sim auto IDs across restarts on same temp dataDir and group while logging explicit duplicates only in verbose/debug', async () => {
+  it('persists sim auto IDs across restarts on same temp dataDir and group while logging explicit duplicates only in verbose/debug', async () => {
     const temp = createTempDir();
     try {
       const dataDir = path.join(temp.dir, 'persist-sim-data');
@@ -838,7 +838,7 @@ humanize:
   });
 });
 
-describe('b41.32 runtime regressions (Review Fix M)', () => {
+describe('runtime regressions (Review Fix M)', () => {
   it('1 & 7) enforces default-deny empty allowlist, run startup error, sim --group implicit allowlist, once-per-group verbose notice, and blocks admin replies in disallowed groups', async () => {
     const temp = createTempDir();
     try {
@@ -1291,7 +1291,7 @@ describe('b41.32 runtime regressions (Review Fix M)', () => {
   });
 });
 
-describe('b41.33 runtime & CLI regressions (Review Fix N)', () => {
+describe('runtime & CLI regressions (Review Fix N)', () => {
   it('2a) enforces exclusive dataDir lock across runtimes, rejects concurrent owner with PID info, and reclaims stale locks', async () => {
     const temp = createTempDir();
     try {
@@ -1521,7 +1521,7 @@ describe('b41.33 runtime & CLI regressions (Review Fix N)', () => {
   });
 });
 
-describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () => {
+describe('sim-nick invalid atUserId fallback and --bot-name option', () => {
   it('1) sim-nick mention with atProbabilityWhenMentioned=1 delivers reply instead of Post-segmentation policy rejected', async () => {
     const temp = createTempDir();
     try {
@@ -1708,7 +1708,7 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
     }
   });
 
-  it('b41.61 item 7: runSimLlm strips control chars/newlines from --bot-name and rejects >32 codepoints', async () => {
+  it('runSimLlm strips control chars/newlines from --bot-name and rejects >32 codepoints', async () => {
     const temp = createTempDir();
     try {
       const scriptPath = path.join(temp.dir, 'bot-name-ctrl.jsonl');
@@ -1771,7 +1771,7 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
     }
   });
 
-  it('b41.65 (c): escapes newlines and control chars in sim pretty logs and uses monotonic clock for relative timestamps', async () => {
+  it('escapes newlines and control chars in sim pretty logs and uses monotonic clock for relative timestamps', async () => {
     const temp = createTempDir();
     try {
       const scriptPath = path.join(temp.dir, 'sim-escape.jsonl');
@@ -1862,7 +1862,7 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
     }
   });
 
-  it('b41.72: formats /usage with global 5000000 and unlimited per-group cap by default', async () => {
+  it('formats /usage with global 5000000 and unlimited per-group cap by default', async () => {
     const temp = createTempDir();
     const clock = new ManualClock(BASE_TIME);
     try {
@@ -1910,7 +1910,7 @@ describe('b41.59: sim-nick invalid atUserId fallback and --bot-name option', () 
     }
   });
 
-  it('b41.74 rework (2): BotRuntime scrubs real provider secrets in onBudgetWarning & Responder/Vision budget warnings (including truncated errors)', async () => {
+  it('BotRuntime scrubs real provider secrets in onBudgetWarning & Responder/Vision budget warnings (including truncated errors)', async () => {
     const temp = createTempDir();
     const clock = new ManualClock(BASE_TIME);
     const bareSecret = 'sk-runtime-bare-secret-42-tail';
@@ -2360,7 +2360,7 @@ describe('M4-1 runtime & gate tool integration', () => {
     }
   });
 
-  it('b41.106.2: BotRuntime wires gateLlmClient/SemanticJudge end-to-end when enabled and makes zero extra calls when disabled', async () => {
+  it('BotRuntime wires gateLlmClient/SemanticJudge end-to-end when enabled and makes zero extra calls when disabled', async () => {
     const temp = createTempDir();
     try {
       const clockOff = new ManualClock(BASE_TIME);
@@ -2566,7 +2566,7 @@ describe('M4-1 runtime & gate tool integration', () => {
     }
   });
 
-  it('b41.106.5.6: preserves original admin command and allowlist behavior while emitting anonymous pre_gate_exit diagnostics', async () => {
+  it('preserves original admin command and allowlist behavior while emitting anonymous pre_gate_exit diagnostics', async () => {
     const temp = createTempDir();
     try {
       const clock = new ManualClock(BASE_TIME);

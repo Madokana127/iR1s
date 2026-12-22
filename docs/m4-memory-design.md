@@ -1,6 +1,6 @@
 # M4-5 记忆：设计与实现约定
 
-状态：已完成实现（分 7 块落地，全量五项检查通过）。用户已于 2026-12-11 确认第 10 节，并追加确认：**群摘要同样纳入宿主隐私过滤，且宿主隐私过滤设为可选配置 `memory.privacyFilter`（默认开启）**。任务：`agentproject-b41.85.6`。
+状态：已完成实现（分 7 块落地，全量五项检查通过）。用户已于 2026-12-11 确认第 10 节，并追加确认：**群摘要同样纳入宿主隐私过滤，且宿主隐私过滤设为可选配置 `memory.privacyFilter`（默认开启）**。
 
 ## 1. 目标与范围
 
@@ -107,7 +107,7 @@ memory:
 2. 任何成员可以用 `/forget me` 删除自己的备注并退出，`/remember me` 重新加入；管理员另有 `/forget group`。
 3. 备注 60 天无发言自动过期，`expireDays` 可调（7 到 365）。
 4. 每小时 token 上限默认 2 万（`hourlyMaxTokens`）。
-5. `messages` 表的保留期不在 M4-5 范围内，另开任务 `agentproject-b41.89` 讨论。
+5. `messages` 表的保留期不在 M4-5 范围内，另行讨论。
 
 ### 原文保留、离线预览与手动清理（2026-12-12）
 
@@ -129,4 +129,4 @@ memory:
 - **响应器注入**：通过独立 `ResponderOptions.memoryProvider` 注入，不复用运营者静态 `memory` 选项。块头 `[群聊记忆]` 与 `<untrusted_data>` 始终追加在用户侧回合元数据块末尾，绝不进入系统提示词。参与者两阶段选择：触发者优先，其余按最近发言倒序，最多 20 人，排除自己、机器人、已知机器人与撤回消息。裁剪前取初始块并计入 `overheadTokens`（含强制终端回退的预留）；裁剪后仅当有序成员列表变化时二次调用，且只有 token 不超过初始块时才采纳（每回合最多 2 次）。内置 1500 ms 超时与 `AbortSignal` 竞争，结束后清理超时与 abort 监听；任何异常、超时或中止都静默降级为无记忆。
 - **聊天命令**：仅 `memory.enabled === true` 时生效，关闭时这些词作为普通聊天。前缀沿用 `admin.commandPrefix`，严格精确词形匹配，不提供中文别名。成员命令 `/memory me`、`/forget me`、`/remember me` 对真人成员开放，用户恒取 `message.sender.userId`；管理员命令 `/memory`、`/forget group` 沿用 `admin.users` 授权，未授权时静默忽略。机器人、自己、已知机器人、历史回填与未允许群均被拦截；回复不包含任何用户号，备注经 `sanitizeUserText` 清洗。
 - **命令行与 `doctor`**：`ir1s memory show --bot <目录> [--group <id>] [--platform <p>]` 无锁只读，复用与 `ext` 相同的安全只读打开策略（无 `-wal`/`-shm`/`-journal` 伴生文件且探测为 WAL 头时以 `?immutable=1` 打开），不创建伴生文件、不取 `dataDir` 锁、不运行迁移。`ir1s memory forget --bot <目录> --group <id> [--platform <p>] [--user <id>] [--yes]` 先做交互确认（非 TTY 必须显式 `--yes`），再获取 `dataDir` 独占锁；bot 运行中会拒绝写入并提示先停 bot。终端输出统一清洗 ANSI 转义与控制字符。`doctor` 检查 `memory` 配置、`privacyFilter`/`profiles` 状态、所用槽位（`memory` 或回退 `chat`）及其 provider 可达性。
-- **已知限制**：记忆任务尚未用真实模型做端到端实测，摘要质量与 JSON 输出稳定性仍待观察；宿主规则过滤加提示词约束只是降低风险，并非绝对隐私保证；当前仅在 Linux + Node 26 环境实测；`/forget me` 只退出成员备注，该成员之后的消息仍可能以匿名身份参与群摘要；`messages` 表的聊天原文保留期不在本阶段范围（见 `agentproject-b41.89`）。
+- **已知限制**：记忆任务尚未用真实模型做端到端实测，摘要质量与 JSON 输出稳定性仍待观察；宿主规则过滤加提示词约束只是降低风险，并非绝对隐私保证；当前仅在 Linux + Node 26 环境实测；`/forget me` 只退出成员备注，该成员之后的消息仍可能以匿名身份参与群摘要；`messages` 表的聊天原文保留期不在本阶段范围。

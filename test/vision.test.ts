@@ -1064,7 +1064,7 @@ describe('M3-2 MediaVisionService (hash cache, budget, concurrency, sanitization
     expect(visionCount).toBe(visionCallsBeforeSelf);
   });
 
-  it('b41.71 fix 1 & 2: settles task boundary errors without unhandledRejection, releases pre-request reservations, continues queue, and scrubs echoed provider errors', async () => {
+  it('settles task boundary errors without unhandledRejection, releases pre-request reservations, continues queue, and scrubs echoed provider errors', async () => {
     const tempDir = createTempDir('vision-error-paths');
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -1243,7 +1243,7 @@ describe('M3-2 MediaVisionService (hash cache, budget, concurrency, sanitization
     expect(logBlob).not.toContain('base64,AAAA');
   });
 
-  it('b41.71 fix 3: routes runtime vision budget through shutdown guard (no post-close budget store calls) while sharing persistent global ledger and mention reserve with chat', async () => {
+  it('routes runtime vision budget through shutdown guard (no post-close budget store calls) while sharing persistent global ledger and mention reserve with chat', async () => {
     const tempDir = createTempDir('vision-budget-guard');
     const dataDir = path.join(tempDir, 'data');
     const imgFast = makePng('shared-budget-fast');
@@ -1510,7 +1510,7 @@ describe('M3-2 MediaVisionService (hash cache, budget, concurrency, sanitization
     expect(unhandledRejections).toEqual([]);
   });
 
-  it('b41.71 settlement failure regression: keeps activeReservation until persistent settle succeeds across all 4 paths and shares instanceId on injected store', async () => {
+  it('keeps activeReservation until persistent settle succeeds across all 4 paths and shares instanceId on injected store', async () => {
     const createFakeVisionEnv = (options?: {
       readonly onReserve?: (callCount: number) => void;
     }) => {
@@ -2127,7 +2127,7 @@ media:
   });
 });
 
-describe('b41.74 batch 1: vision budget warning and direct pre-request release test', () => {
+describe('vision budget warning and direct pre-request release test', () => {
   it('emits redacted warnings on continuous settlement failure & recordUnreservedAttempt failure with zero unhandledRejection, and tests direct pre-abort releaseReservation without fallback', async () => {
     const createEnv = (options?: { readonly onReserve?: (callCount: number) => void }) => {
       const clock = new ManualClock(BASE_NOW);
@@ -2375,7 +2375,7 @@ describe('b41.74 batch 1: vision budget warning and direct pre-request release t
     }
   });
 
-  it('b41.74 rework: vision bounded 2nd fallback recovers transient 2-failure, scrubs bare secrets in both warning paths, and reclaims in-process', async () => {
+  it('vision bounded 2nd fallback recovers transient 2-failure, scrubs bare secrets in both warning paths, and reclaims in-process', async () => {
     const createCustomEnv = () => {
       const clock = new ManualClock(BASE_NOW);
       const backend = new InMemoryBudgetBackend();

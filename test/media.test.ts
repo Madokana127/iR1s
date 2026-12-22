@@ -385,7 +385,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     expect(scrubbed).not.toContain('https://');
   });
 
-  it('downloads PNG/JPEG/large GIF/WebP from local fake server, enforces owner-only permissions, safe hash filename, and exposes bytes+hash for b41.71', async () => {
+  it('downloads PNG/JPEG/large GIF/WebP from local fake server, enforces owner-only permissions, safe hash filename, and exposes bytes+hash', async () => {
     const tempDir = createTempDir();
     const mediaDir = path.join(tempDir, 'media');
     const store = await SqliteStore.open({ path: path.join(tempDir, 'ir1s.db') });
@@ -495,7 +495,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
       }
     }
 
-    // b41.71 query API by message + segmentIndex (and full list)
+    // Query API by message + segmentIndex (and full list)
     const first = await cache.getMessageImageWithBytes({
       platform: 'qqbot',
       groupId: msg.groupId,
@@ -989,7 +989,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     expect(r1.status).toBe('cached');
     expect(r1.hash).toBe(sharedHash);
 
-    // Simulate b41.71 caption written to Store
+    // Simulate caption written to Store
     await store.upsertMedia({
       hash: sharedHash,
       mime: 'image/png',
@@ -1487,7 +1487,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
       return found !== null;
     }, 'dry-run allowlisted image cached');
     expect(nonAllowedGroupImgHit).toBe(false);
-    // b41.70 MUST NOT call any vision model yet
+    // MUST NOT call any vision model yet
     expect(visionOrChatCalls).toBe(0);
 
     const cachedBytes = await runtime.mediaCache.getMessageImageWithBytes({
@@ -1541,7 +1541,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     expect(joinedLogs).not.toContain(imgServer.baseUrl);
   });
 
-  it('caches sim local [img:path] and [sticker:path] through the same BotRuntime mediaCache interface and supports b41.71 waitTimeoutMs', async () => {
+  it('caches sim local [img:path] and [sticker:path] through the same BotRuntime mediaCache interface and supports waitTimeoutMs', async () => {
     const tempDir = createTempDir('sim-media');
     const dataDir = path.join(tempDir, 'data');
     const simDir = path.join(tempDir, 'sim-files');
@@ -1611,7 +1611,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     );
     expect(pushed).not.toBeNull();
 
-    // waitTimeoutMs lets b41.71 await in-flight cache completion cleanly
+    // waitTimeoutMs lets the cache await in-flight cache completion cleanly
     const img0 = await runtime.mediaCache.getMessageImageWithBytes(
       {
         platform: 'sim',
@@ -1649,7 +1649,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     expect(bad2).toBeNull();
   });
 
-  it('b41.71 prep fix 1: verifies content hash on dedup (rewrites same-size corrupted file) and does not blindly chmod/utimes valid existing files', async () => {
+  it('verifies content hash on dedup (rewrites same-size corrupted file) and does not blindly chmod/utimes valid existing files', async () => {
     const tempDir = createTempDir('dedup-hash');
     const mediaDir = path.join(tempDir, 'media');
     mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
@@ -1720,7 +1720,7 @@ describe('M3-1 inbound media security, download, cache, and cleanup', () => {
     }
   });
 
-  it('b41.71 prep fix 2: prevents mediaCache from writing to Store after store.close() when runtime.stop() times out', async () => {
+  it('prevents mediaCache from writing to Store after store.close() when runtime.stop() times out', async () => {
     const tempDir = createTempDir('stop-store-race');
     const dataDir = path.join(tempDir, 'data');
     const pngBytes = makePng('late-persist-after-timeout');

@@ -1567,7 +1567,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       }
     }
 
-    // Part B2 (b41.72): default proactivePerGroupDaily=null allows > 500 proactive messages across minutes,
+    // Part B2: default proactivePerGroupDaily=null allows > 500 proactive messages across minutes,
     // while platform 40034100 rejection does NOT retry and REFUNDS the global daily send slot
     {
       let rejectWith40034100 = false;
@@ -2912,7 +2912,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
     }
   });
 
-  it('b41.67: counts multi-submessage QqbotAdapter segments in DailySendLedger & passive quota, prevents overshoot, handles partial delivery rejection, retry, all-rejected, unknown, zero sub-messages, and N=1 regression', async () => {
+  it('counts multi-submessage QqbotAdapter segments in DailySendLedger & passive quota, prevents overshoot, handles partial delivery rejection, retry, all-rejected, unknown, zero sub-messages, and N=1 regression', async () => {
     const temp = createTempDir();
     const validPng = path.join(temp.dir, 'sub.png');
     writeFileSync(validPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
@@ -3412,7 +3412,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
     }
   });
 
-  it('b41.104: ordinary QQ text prefers native reply without guessing, falls back to reliable nickname or omits, and strips echoed/malformed/32-hex/split raw IDs', async () => {
+  it('ordinary QQ text prefers native reply without guessing, falls back to reliable nickname or omits, and strips echoed/malformed/32-hex/split raw IDs', async () => {
     const server = await startFakeQqbotServer();
     const clock = new ManualClock(1_765_000_000_000);
     const hexTarget = '0123456789ABCDEF0123456789ABCDEF';
@@ -3458,7 +3458,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       );
       await waitForCondition(
         () => adapter.getPassiveTokenPool().size('FAKE_GROUP_1') >= 2,
-        'b41.104 inbound registered',
+        'inbound registered',
       );
 
       // 1) Ordinary @ without explicit replyTo upgrades to native message_reference when passiveToken matches target with msg_idx
@@ -3584,7 +3584,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
     }
   });
 
-  it('b41.104: directed interaction requires verified real same-group member_openid, forbids free Markdown/tag/link/id-fallback & plain-text retry, and rejects platform denial cleanly', async () => {
+  it('directed interaction requires verified real same-group member_openid, forbids free Markdown/tag/link/id-fallback & plain-text retry, and rejects platform denial cleanly', async () => {
     let msgMode: 'ok' | '50055001_once' | 'deny_304036' | 'deny_40034127' = 'ok';
     const server = await startFakeQqbotServer({
       onMessagePost: () => {
@@ -3674,7 +3674,7 @@ describe('QQ Bot M5-3 outbound send path (off by default, strict binding, idempo
       );
       await waitForCondition(
         () => adapter.getPassiveTokenPool().size('FAKE_GROUP_1') >= 3,
-        'b41.104b events registered',
+        'events registered',
       );
 
       // 1) author.id-only fallback MUST return null in getMemberInfo and reject interaction without HTTP call
