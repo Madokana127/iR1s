@@ -73,8 +73,8 @@ describe('migration 14 (memory tables)', () => {
       const first = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(first).toEqual({
         previousVersion: 13,
-        currentVersion: 18,
-        appliedVersions: [14, 15, 16, 17, 18],
+        currentVersion: 20,
+        appliedVersions: [14, 15, 16, 17, 18, 19, 20],
       });
 
       const tables = db
@@ -88,8 +88,8 @@ describe('migration 14 (memory tables)', () => {
 
       const second = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(second).toEqual({
-        previousVersion: 18,
-        currentVersion: 18,
+        previousVersion: 20,
+        currentVersion: 20,
         appliedVersions: [],
       });
     } finally {
@@ -115,8 +115,8 @@ describe('migration 14 (memory tables)', () => {
       const result = runMigrations(db, DEFAULT_MIGRATIONS);
       expect(result).toEqual({
         previousVersion: 14,
-        currentVersion: 18,
-        appliedVersions: [15, 16, 17, 18],
+        currentVersion: 20,
+        appliedVersions: [15, 16, 17, 18, 19, 20],
       });
 
       const columns = db

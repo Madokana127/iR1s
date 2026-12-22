@@ -192,6 +192,8 @@ export interface MediaVisionServiceOptions {
   readonly mediaCache: InboundMediaCache;
   readonly llmClient: LlmClient;
   readonly visionSlotMaxOutputTokens: number;
+  /** Optional dynamic reader for hot-reloaded vision slot limits. */
+  readonly getVisionSlotMaxOutputTokens?: () => number;
   readonly config: MediaVisionConfig;
   readonly enableStickerClassification?: boolean;
   readonly store?: Store;
@@ -846,6 +848,7 @@ export class MediaVisionService {
   private readonly mediaCache: InboundMediaCache;
   private readonly llmClient: LlmClient;
   private readonly maxOutputTokens: number;
+  private readonly getVisionSlotMaxOutputTokens: (() => number) | undefined;
   private readonly config: MediaVisionConfig;
   private readonly enableStickerClassification: boolean;
   private readonly store: Store | undefined;
@@ -894,6 +897,7 @@ export class MediaVisionService {
       options.config,
       options.visionSlotMaxOutputTokens,
     );
+    this.getVisionSlotMaxOutputTokens = options.getVisionSlotMaxOutputTokens;
     this.config = options.config;
     this.store = options.store;
     this.budgetLedger = options.budgetLedger;
@@ -901,6 +905,18 @@ export class MediaVisionService {
     this.acceptedImageMimes = options.acceptedImageMimes ?? VISION_ACCEPTED_IMAGE_MIMES;
     this.secrets = options.secrets ?? [];
     this.onLog = options.onLog;
+  }
+
+  private currentMaxOutputTokens(): number {
+    try {
+      const dynamic = this.getVisionSlotMaxOutputTokens?.();
+      if (dynamic !== undefined) {
+        return resolveVisionMaxOutputTokens(this.config, dynamic);
+      }
+    } catch {
+      // Dynamic config readers must never break vision tasks.
+    }
+    return this.maxOutputTokens;
   }
 
   start(): void {
@@ -1242,6 +1258,7 @@ export class MediaVisionService {
     signal: AbortSignal,
     markEntrySettled: () => void,
   ): Promise<void> {
+    const maxOutputTokens = this.currentMaxOutputTokens();
     const hashPrefix = task.hash.slice(0, 12);
     let settledTask = false;
     const finishTask = (result: VisionDescribeResult): void => {
@@ -1551,7 +1568,7 @@ export class MediaVisionService {
             ],
           },
         ],
-        maxTokens: this.maxOutputTokens,
+        maxTokens: maxOutputTokens,
       };
 
       const estimatedInputTokens = estimateChatRequestTokens(baseRequest);
@@ -1560,7 +1577,7 @@ export class MediaVisionService {
         isMention: false,
         globalOnly: true,
         estimatedInputTokens,
-        maxOutputTokens: this.maxOutputTokens,
+        maxOutputTokens: maxOutputTokens,
       });
 
       if (!reserve1.allowed) {
@@ -1632,7 +1649,7 @@ export class MediaVisionService {
             isMention: false,
             globalOnly: true,
             estimatedInputTokens,
-            maxOutputTokens: this.maxOutputTokens,
+            maxOutputTokens: maxOutputTokens,
           });
           if (!nextReserve.allowed) {
             transportBudgetExhausted = true;
@@ -1665,7 +1682,7 @@ export class MediaVisionService {
               .recordUnreservedAttempt({
                 groupId: VISION_BUDGET_GROUP_KEY,
                 estimatedInputTokens,
-                maxOutputTokens: this.maxOutputTokens,
+                maxOutputTokens: maxOutputTokens,
                 outcome: { type: 'timeout' },
               })
               .catch((unreservedError: unknown) => {

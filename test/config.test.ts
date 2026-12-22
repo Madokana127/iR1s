@@ -38,6 +38,12 @@ import {
   resolveDefaultDataDir,
   scrubSecrets,
 } from '../src/config/index.js';
+import {
+  LlmError,
+  SystemOneDecisionClient,
+  createLlmClientForSlot,
+  type ChatSlotName,
+} from '../src/llm/index.js';
 
 function createTempDir(): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(path.join(os.tmpdir(), `${APP_SLUG}-config-`));
@@ -3017,6 +3023,178 @@ llm:
       }
     } finally {
       temp.cleanup();
+    }
+  });
+});
+
+describe('b41.109.8 SystemOne provider kind and gate-only slot restriction', () => {
+  const providers = [
+    {
+      name: 'main',
+      kind: 'openai' as const,
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'fake-main-key',
+    },
+    {
+      name: 'so',
+      kind: 'systemone' as const,
+      baseUrl: 'https://opencode.ai/inference/systemone/v1',
+      apiKey: 'fake-systemone-key',
+    },
+  ];
+
+  it('accepts kind: systemone bound to the gate slot and rejects every other slot', () => {
+    const valid = RawAppConfigSchema.safeParse({
+      llm: {
+        providers,
+        slots: {
+          chat: { provider: 'main', model: 'chat-model' },
+          vision: { provider: 'main', model: 'vision-model' },
+          gate: { provider: 'so', model: 'jev-1.16' },
+        },
+      },
+    });
+    expect(valid.success).toBe(true);
+
+    for (const slotName of ['chat', 'vision', 'translate', 'memory', 'embedding'] as const) {
+      const slots: Record<string, { provider: string; model: string }> = {
+        chat: { provider: 'main', model: 'chat-model' },
+        vision: { provider: 'main', model: 'vision-model' },
+      };
+      slots[slotName] = { provider: 'so', model: 'jev-1.16' };
+      const rejected = RawAppConfigSchema.safeParse({
+        llm: { providers, slots },
+      });
+      expect(rejected.success).toBe(false);
+      if (!rejected.success) {
+        const issue = rejected.error.issues.find(
+          (candidate) => candidate.path.join('.') === `llm.slots.${slotName}.provider`,
+        );
+        expect(issue?.message).toContain(
+          `SystemOne 决策模型提供方 "so" 仅支持绑定到 gate 槽位（不支持 "${slotName}" 槽位）`,
+        );
+      }
+    }
+  });
+
+  it('supports IR1S_LLM_PROVIDER_<NAME>_KIND=systemone override while keeping gate binding valid', () => {
+    const temp = createTempDir();
+    try {
+      const yamlPath = path.join(temp.dir, 'config-systemone-env.yaml');
+      writeFileSync(
+        yamlPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: fake-main-key',
+          '    - name: so',
+          '      kind: openai',
+          '      baseUrl: https://opencode.ai/inference/systemone/v1',
+          '      apiKey: fake-systemone-key',
+          '  slots:',
+          '    chat: { provider: main, model: chat-model }',
+          '    vision: { provider: main, model: vision-model }',
+          '    gate: { provider: so, model: jev-1.16 }',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadConfig({
+        configPath: yamlPath,
+        env: { [envVarName('LLM_PROVIDER_SO_KIND')]: 'systemone' },
+        platform: 'linux',
+      });
+      expect(loaded.config.llm.providers.find((provider) => provider.name === 'so')?.kind).toBe(
+        'systemone',
+      );
+      expect(loaded.config.llm.slots.gate?.model).toBe('jev-1.16');
+
+      // Binding the same overridden provider to a non-gate slot must fail config validation.
+      const invalidPath = path.join(temp.dir, 'config-systemone-env-invalid.yaml');
+      writeFileSync(
+        invalidPath,
+        [
+          'llm:',
+          '  providers:',
+          '    - name: main',
+          '      kind: openai',
+          '      baseUrl: https://api.example.com/v1',
+          '      apiKey: fake-main-key',
+          '    - name: so',
+          '      kind: openai',
+          '      baseUrl: https://opencode.ai/inference/systemone/v1',
+          '      apiKey: fake-systemone-key',
+          '  slots:',
+          '    chat: { provider: so, model: jev-1.16 }',
+          '    vision: { provider: main, model: vision-model }',
+        ].join('\n'),
+        'utf8',
+      );
+      let caught: unknown;
+      try {
+        loadConfig({
+          configPath: invalidPath,
+          env: { [envVarName('LLM_PROVIDER_SO_KIND')]: 'systemone' },
+          platform: 'linux',
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConfigValidationError);
+      expect((caught as ConfigValidationError).message).toContain(
+        'SystemOne 决策模型提供方 "so" 仅支持绑定到 gate 槽位（不支持 "chat" 槽位）',
+      );
+    } finally {
+      temp.cleanup();
+    }
+  });
+
+  it('createLlmClientForSlot accepts systemone on gate and rejects non-gate slots with LlmError', () => {
+    const appConfig = createAppConfigWithDefaults({
+      llm: {
+        providers: providers.map((provider) => ({ ...provider, apiKeySource: 'config' as const })),
+        slots: {
+          chat: { provider: 'main', model: 'chat-model' },
+          vision: { provider: 'main', model: 'vision-model' },
+          gate: { provider: 'so', model: 'jev-1.16' },
+        },
+      },
+    });
+    const gateClient = createLlmClientForSlot(appConfig, 'gate');
+    expect(gateClient).toBeInstanceOf(SystemOneDecisionClient);
+    expect(gateClient.kind).toBe('systemone');
+
+    for (const slot of [
+      'chat',
+      'vision',
+      'translate',
+      'memory',
+    ] as const satisfies readonly ChatSlotName[]) {
+      const badConfig = {
+        ...appConfig,
+        llm: {
+          ...appConfig.llm,
+          slots: {
+            ...appConfig.llm.slots,
+            [slot]: { ...appConfig.llm.slots.chat, provider: 'so', model: 'jev-1.16' },
+          },
+        },
+      };
+      let caught: unknown;
+      try {
+        createLlmClientForSlot(badConfig, slot);
+      } catch (error: unknown) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(LlmError);
+      expect(caught).toMatchObject({
+        category: 'invalid_request',
+        provider: 'so',
+        retryable: false,
+        message: 'LLM provider kind "systemone" is only supported for the "gate" slot',
+      });
     }
   });
 });

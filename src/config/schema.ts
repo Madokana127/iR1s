@@ -16,7 +16,7 @@ import { SIM_NICK_USER_ID_PREFIX } from '../adapters/sim/parser.js';
 import { APP_SLUG, normalizeEnvProviderKey } from './constants.js';
 import { scrubSecrets } from './redact.js';
 
-export const LlmProviderKindSchema = z.enum(['openai', 'anthropic']);
+export const LlmProviderKindSchema = z.enum(['openai', 'anthropic', 'systemone']);
 export type LlmProviderKind = z.infer<typeof LlmProviderKindSchema>;
 
 export const OpenAiMaxTokensParamSchema = z.enum(['max_tokens', 'max_completion_tokens']);
@@ -726,6 +726,174 @@ export const DynamicTimingSchema = z
   .default({ ...DEFAULT_DYNAMIC_TIMING });
 export type DynamicTimingConfig = z.infer<typeof DynamicTimingSchema>;
 
+export const DEFAULT_MOOD_AND_ENERGY = {
+  enabled: false,
+  baselineMood: 0,
+  baselineEnergy: 0.7,
+  halfLifeMs: 900_000,
+  engagedWindowMs: 120_000,
+  maxGroups: 200,
+} as const;
+
+export const MoodAndEnergySchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_MOOD_AND_ENERGY.enabled),
+    baselineMood: z.number().min(-1).max(1).default(DEFAULT_MOOD_AND_ENERGY.baselineMood),
+    baselineEnergy: z.number().min(0).max(1).default(DEFAULT_MOOD_AND_ENERGY.baselineEnergy),
+    halfLifeMs: boundedIntSchema({
+      label: 'behavior.moodAndEnergy.halfLifeMs',
+      min: 10_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_MOOD_AND_ENERGY.halfLifeMs,
+      unitHint: '毫秒',
+    }),
+    engagedWindowMs: boundedIntSchema({
+      label: 'behavior.moodAndEnergy.engagedWindowMs',
+      min: 5_000,
+      max: 1_800_000,
+      defaultValue: DEFAULT_MOOD_AND_ENERGY.engagedWindowMs,
+      unitHint: '毫秒',
+    }),
+    maxGroups: boundedIntSchema({
+      label: 'behavior.moodAndEnergy.maxGroups',
+      min: 1,
+      max: 100_000,
+      defaultValue: DEFAULT_MOOD_AND_ENERGY.maxGroups,
+      unitHint: '群',
+    }),
+  })
+  .default({ ...DEFAULT_MOOD_AND_ENERGY });
+export type MoodAndEnergyConfig = z.infer<typeof MoodAndEnergySchema>;
+
+export const DEFAULT_SOCIAL_RELATIONSHIPS = {
+  enabled: false,
+  decayHalfLifeMs: 604_800_000,
+  familiarThreshold: 0.35,
+  closeThreshold: 0.7,
+} as const;
+
+export const SocialRelationshipsSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_SOCIAL_RELATIONSHIPS.enabled),
+    decayHalfLifeMs: boundedIntSchema({
+      label: 'behavior.socialRelationships.decayHalfLifeMs',
+      min: 60_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_SOCIAL_RELATIONSHIPS.decayHalfLifeMs,
+      unitHint: '毫秒',
+    }),
+    familiarThreshold: z
+      .number()
+      .min(0.05)
+      .max(0.95)
+      .default(DEFAULT_SOCIAL_RELATIONSHIPS.familiarThreshold),
+    closeThreshold: z.number().min(0.1).max(1).default(DEFAULT_SOCIAL_RELATIONSHIPS.closeThreshold),
+  })
+  .superRefine((value, ctx) => {
+    if (value.closeThreshold < value.familiarThreshold) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['closeThreshold'],
+        message: 'behavior.socialRelationships.closeThreshold 必须大于或等于 familiarThreshold',
+      });
+    }
+  })
+  .default({ ...DEFAULT_SOCIAL_RELATIONSHIPS });
+export type SocialRelationshipsConfig = z.infer<typeof SocialRelationshipsSchema>;
+
+export const DEFAULT_BACKGROUND_REFLECTION = {
+  enabled: false,
+  allowChatFallback: false,
+  consecutiveIgnoredThreshold: 3,
+  repeatedErrorThreshold: 3,
+  minIntervalMs: 1_800_000,
+  engagedWindowMs: 120_000,
+  suggestionTtlMs: 86_400_000,
+  maxActiveSuggestionsPerGroup: 2,
+  maxSuggestionChars: 120,
+  hourlyMaxTokens: 6_000,
+  maxOutputTokens: 256,
+  timeoutMs: 15_000,
+} as const;
+
+export const BackgroundReflectionSchema = z
+  .strictObject({
+    enabled: z.boolean().default(DEFAULT_BACKGROUND_REFLECTION.enabled),
+    allowChatFallback: z.boolean().default(DEFAULT_BACKGROUND_REFLECTION.allowChatFallback),
+    consecutiveIgnoredThreshold: boundedIntSchema({
+      label: 'behavior.backgroundReflection.consecutiveIgnoredThreshold',
+      min: 2,
+      max: 20,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.consecutiveIgnoredThreshold,
+      unitHint: '次',
+    }),
+    repeatedErrorThreshold: boundedIntSchema({
+      label: 'behavior.backgroundReflection.repeatedErrorThreshold',
+      min: 2,
+      max: 20,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.repeatedErrorThreshold,
+      unitHint: '次',
+    }),
+    minIntervalMs: boundedIntSchema({
+      label: 'behavior.backgroundReflection.minIntervalMs',
+      min: 1_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.minIntervalMs,
+      unitHint: '毫秒',
+    }),
+    engagedWindowMs: boundedIntSchema({
+      label: 'behavior.backgroundReflection.engagedWindowMs',
+      min: 5_000,
+      max: 1_800_000,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.engagedWindowMs,
+      unitHint: '毫秒',
+    }),
+    suggestionTtlMs: boundedIntSchema({
+      label: 'behavior.backgroundReflection.suggestionTtlMs',
+      min: 10_000,
+      max: MAX_SAFE_TIMER_MS,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.suggestionTtlMs,
+      unitHint: '毫秒',
+    }),
+    maxActiveSuggestionsPerGroup: boundedIntSchema({
+      label: 'behavior.backgroundReflection.maxActiveSuggestionsPerGroup',
+      min: 1,
+      max: 5,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.maxActiveSuggestionsPerGroup,
+      unitHint: '条/群',
+    }),
+    maxSuggestionChars: boundedIntSchema({
+      label: 'behavior.backgroundReflection.maxSuggestionChars',
+      min: 30,
+      max: 300,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.maxSuggestionChars,
+      unitHint: '字符',
+    }),
+    hourlyMaxTokens: boundedIntSchema({
+      label: 'behavior.backgroundReflection.hourlyMaxTokens',
+      min: 500,
+      max: 500_000,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.hourlyMaxTokens,
+      unitHint: 'token',
+    }),
+    maxOutputTokens: boundedIntSchema({
+      label: 'behavior.backgroundReflection.maxOutputTokens',
+      min: 64,
+      max: 1_024,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.maxOutputTokens,
+      unitHint: 'token',
+    }),
+    timeoutMs: boundedIntSchema({
+      label: 'behavior.backgroundReflection.timeoutMs',
+      min: 500,
+      max: 60_000,
+      defaultValue: DEFAULT_BACKGROUND_REFLECTION.timeoutMs,
+      unitHint: '毫秒',
+    }),
+  })
+  .default({ ...DEFAULT_BACKGROUND_REFLECTION });
+export type BackgroundReflectionConfig = z.infer<typeof BackgroundReflectionSchema>;
+
 export const DEFAULT_BEHAVIOR_CONFIG = {
   activity: 'normal' as const,
   aliases: [] as string[],
@@ -764,6 +932,9 @@ export const DEFAULT_BEHAVIOR_CONFIG = {
   semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
   socialDecision: { ...DEFAULT_SOCIAL_DECISION },
   dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
+  moodAndEnergy: { ...DEFAULT_MOOD_AND_ENERGY },
+  socialRelationships: { ...DEFAULT_SOCIAL_RELATIONSHIPS },
+  backgroundReflection: { ...DEFAULT_BACKGROUND_REFLECTION },
   repeatWindowMs: 60_000,
   repeatThreshold: 3,
   mentionQuota: { ...DEFAULT_MENTION_QUOTA },
@@ -814,6 +985,9 @@ export function createDefaultBehaviorConfig(): BehaviorConfig {
     semanticRetrieval: { ...DEFAULT_SEMANTIC_RETRIEVAL },
     socialDecision: { ...DEFAULT_SOCIAL_DECISION },
     dynamicTiming: { ...DEFAULT_DYNAMIC_TIMING },
+    moodAndEnergy: { ...DEFAULT_MOOD_AND_ENERGY },
+    socialRelationships: { ...DEFAULT_SOCIAL_RELATIONSHIPS },
+    backgroundReflection: { ...DEFAULT_BACKGROUND_REFLECTION },
     repeatWindowMs: DEFAULT_BEHAVIOR_CONFIG.repeatWindowMs,
     repeatThreshold: DEFAULT_BEHAVIOR_CONFIG.repeatThreshold,
     mentionQuota: { ...DEFAULT_MENTION_QUOTA },
@@ -970,6 +1144,9 @@ export const BehaviorConfigSchema = z
     semanticRetrieval: SemanticRetrievalSchema,
     socialDecision: SocialDecisionSchema,
     dynamicTiming: DynamicTimingSchema,
+    moodAndEnergy: MoodAndEnergySchema,
+    socialRelationships: SocialRelationshipsSchema,
+    backgroundReflection: BackgroundReflectionSchema,
     repeatWindowMs: z
       .number()
       .int()
@@ -1132,13 +1309,15 @@ export const DEFAULT_HUMANIZE_CONFIG = {
   minSplitChars: 18,
   minSegmentChars: 4,
   maxSegmentChars: 120,
-  firstDelayBaseMs: 350,
-  firstDelayPerCharMs: 25,
-  firstDelayMaxMs: 1500,
-  nextDelayBaseMs: 600,
-  nextDelayPerCharMs: 65,
-  nextDelayMaxMs: 4500,
-  mediaDelayMs: 1000,
+  firstDelayBaseMs: 175,
+  firstDelayPerCharMs: 12.5,
+  firstDelayMaxMs: 750,
+  nextDelayBaseMs: 300,
+  nextDelayPerCharMs: 32.5,
+  nextDelayMaxMs: 2250,
+  mediaDelayMs: 500,
+  skipDelayForHelpReplies: true,
+  helpReplyMinChars: 60,
   replyProbabilityWhenMentioned: 0.45,
   replyProbabilityWhenOlder: 0.85,
   replyProbabilityAmbient: 0,
@@ -1211,6 +1390,13 @@ export const HumanizeConfigSchema = z
       .min(0)
       .max(MAX_SAFE_TIMER_MS)
       .default(DEFAULT_HUMANIZE_CONFIG.mediaDelayMs),
+    skipDelayForHelpReplies: z.boolean().default(DEFAULT_HUMANIZE_CONFIG.skipDelayForHelpReplies),
+    helpReplyMinChars: z
+      .number()
+      .int()
+      .min(1)
+      .max(4000)
+      .default(DEFAULT_HUMANIZE_CONFIG.helpReplyMinChars),
     replyProbabilityWhenMentioned: z
       .number()
       .min(0)
@@ -2136,6 +2322,11 @@ export const RawAppConfigSchema = z
       ['memory', data.llm.slots.memory],
       ['embedding', data.llm.slots.embedding],
     ] as const;
+    const systemOneProviderNames = new Set(
+      data.llm.providers
+        .filter((provider) => provider.kind === 'systemone')
+        .map((provider) => provider.name),
+    );
 
     for (const [slotName, slot] of slotEntries) {
       if (slot !== undefined && !providerNames.has(slot.provider)) {
@@ -2143,6 +2334,13 @@ export const RawAppConfigSchema = z
           code: 'custom',
           path: ['llm', 'slots', slotName, 'provider'],
           message: `Unknown provider "${slot.provider}" referenced by slot "${slotName}"`,
+        });
+      }
+      if (slot !== undefined && slotName !== 'gate' && systemOneProviderNames.has(slot.provider)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['llm', 'slots', slotName, 'provider'],
+          message: `SystemOne 决策模型提供方 "${slot.provider}" 仅支持绑定到 gate 槽位（不支持 "${slotName}" 槽位）`,
         });
       }
     }
@@ -2317,6 +2515,9 @@ export type BehaviorConfigOverrides = Omit<
   | 'semanticRetrieval'
   | 'socialDecision'
   | 'dynamicTiming'
+  | 'moodAndEnergy'
+  | 'socialRelationships'
+  | 'backgroundReflection'
   | 'personaParticipation'
 > & {
   personaParticipation?: Partial<PersonaParticipationConfig>;
@@ -2325,6 +2526,9 @@ export type BehaviorConfigOverrides = Omit<
   semanticRetrieval?: Partial<SemanticRetrievalConfig>;
   socialDecision?: Partial<SocialDecisionConfig>;
   dynamicTiming?: Partial<DynamicTimingConfig>;
+  moodAndEnergy?: Partial<MoodAndEnergyConfig>;
+  socialRelationships?: Partial<SocialRelationshipsConfig>;
+  backgroundReflection?: Partial<BackgroundReflectionConfig>;
 };
 
 /** Nested overrides accepted when building a config without going through YAML. */
@@ -2466,6 +2670,24 @@ export function createAppConfigWithDefaults(options: CreateAppConfigOptions): Ap
             ...options.behavior.dynamicTiming,
           }
         : defaultBehavior.dynamicTiming,
+      moodAndEnergy: options.behavior?.moodAndEnergy
+        ? {
+            ...defaultBehavior.moodAndEnergy,
+            ...options.behavior.moodAndEnergy,
+          }
+        : defaultBehavior.moodAndEnergy,
+      socialRelationships: options.behavior?.socialRelationships
+        ? {
+            ...defaultBehavior.socialRelationships,
+            ...options.behavior.socialRelationships,
+          }
+        : defaultBehavior.socialRelationships,
+      backgroundReflection: options.behavior?.backgroundReflection
+        ? {
+            ...defaultBehavior.backgroundReflection,
+            ...options.behavior.backgroundReflection,
+          }
+        : defaultBehavior.backgroundReflection,
       tiers: options.behavior?.tiers
         ? {
             quiet: { ...defaultBehavior.tiers.quiet, ...options.behavior.tiers.quiet },

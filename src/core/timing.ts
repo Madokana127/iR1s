@@ -855,6 +855,11 @@ export interface PreSendJudgeOptions {
   readonly budgetLedger: BudgetLedger;
   readonly contextWindow?: number;
   readonly slotMaxOutputTokens?: number;
+  /** Optional dynamic reader for hot-reloaded gate/chat slot limits. */
+  readonly getSlotRuntimeConfig?: () => {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  };
   readonly clock?: SemanticJudgeClock;
   readonly estimator?: TokenEstimator;
   readonly knownBotIds?: readonly string[];
@@ -1152,6 +1157,12 @@ export class PreSendJudge {
   private readonly budgetLedger: BudgetLedger;
   private readonly contextWindow: number;
   private readonly effectiveMaxOutputTokens: number;
+  private readonly getSlotRuntimeConfig:
+    | (() => {
+        readonly contextWindow: number;
+        readonly maxOutputTokens: number;
+      })
+    | undefined;
   private readonly clock: SemanticJudgeClock;
   private readonly estimator: TokenEstimator | undefined;
   private readonly knownBotIds: readonly string[];
@@ -1165,6 +1176,7 @@ export class PreSendJudge {
     this.contextWindow = options.contextWindow ?? DEFAULT_LLM_CONTEXT_WINDOW;
     const slotOut = options.slotMaxOutputTokens ?? DEFAULT_LLM_MAX_OUTPUT_TOKENS;
     this.effectiveMaxOutputTokens = Math.min(this.config.maxOutputTokens, slotOut);
+    this.getSlotRuntimeConfig = options.getSlotRuntimeConfig;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.estimator = options.estimator;
     this.knownBotIds = options.knownBotIds ?? [];
@@ -1173,6 +1185,27 @@ export class PreSendJudge {
 
   isAvailable(): boolean {
     return this.config.enabled && this.llmClient !== undefined;
+  }
+
+  private resolveSlotRuntime(): {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  } {
+    try {
+      const dynamic = this.getSlotRuntimeConfig?.();
+      if (dynamic !== undefined) {
+        return {
+          contextWindow: dynamic.contextWindow,
+          maxOutputTokens: Math.min(this.config.maxOutputTokens, dynamic.maxOutputTokens),
+        };
+      }
+    } catch {
+      // Dynamic config readers must never break re-evaluation.
+    }
+    return {
+      contextWindow: this.contextWindow,
+      maxOutputTokens: this.effectiveMaxOutputTokens,
+    };
   }
 
   private checkAndRecordRateLimit(
@@ -1232,6 +1265,9 @@ export class PreSendJudge {
   }
 
   async evaluate(params: PreSendJudgeParams): Promise<PreSendJudgeResult> {
+    const slotRuntime = this.resolveSlotRuntime();
+    const contextWindow = slotRuntime.contextWindow;
+    const effectiveMaxOutputTokens = slotRuntime.maxOutputTokens;
     if (!this.config.enabled || this.llmClient === undefined) {
       return { ok: false, status: 'still_valid', llmCalled: false, failureReason: 'disabled' };
     }
@@ -1248,8 +1284,8 @@ export class PreSendJudge {
       ...params,
       knownBotIds: this.knownBotIds,
       config: this.config,
-      contextWindow: this.contextWindow,
-      maxOutputTokens: this.effectiveMaxOutputTokens,
+      contextWindow: contextWindow,
+      maxOutputTokens: effectiveMaxOutputTokens,
       nowMs,
       ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
     });
@@ -1262,7 +1298,7 @@ export class PreSendJudge {
       groupId: params.groupId,
       isMention: false,
       estimatedInputTokens: built.estimatedInputTokens,
-      maxOutputTokens: this.effectiveMaxOutputTokens,
+      maxOutputTokens: effectiveMaxOutputTokens,
     });
     if (!reserve1.allowed) {
       return {
@@ -1345,7 +1381,7 @@ export class PreSendJudge {
     const request: LlmChatRequest = {
       system: built.systemPrompt,
       messages: [{ role: 'user', content: built.userPrompt }],
-      maxTokens: this.effectiveMaxOutputTokens,
+      maxTokens: effectiveMaxOutputTokens,
       temperature: 0,
       signal: requestSignal,
       onBeforeRetryAttempt: async (_nextAttempt, previousAttempt) => {
@@ -1367,7 +1403,7 @@ export class PreSendJudge {
           groupId: params.groupId,
           isMention: false,
           estimatedInputTokens: built.estimatedInputTokens,
-          maxOutputTokens: this.effectiveMaxOutputTokens,
+          maxOutputTokens: effectiveMaxOutputTokens,
         });
         if (!nextReserve.allowed) {
           transportBudgetExhausted = true;
@@ -1451,7 +1487,7 @@ export class PreSendJudge {
               platform: params.platform,
               groupId: params.groupId,
               estimatedInputTokens: built.estimatedInputTokens,
-              maxOutputTokens: this.effectiveMaxOutputTokens,
+              maxOutputTokens: effectiveMaxOutputTokens,
               outcome:
                 recSan.isValid && recSan.validUsage !== undefined
                   ? { type: 'usage', usage: recSan.validUsage }
@@ -1476,7 +1512,7 @@ export class PreSendJudge {
               platform: params.platform,
               groupId: params.groupId,
               estimatedInputTokens: built.estimatedInputTokens,
-              maxOutputTokens: this.effectiveMaxOutputTokens,
+              maxOutputTokens: effectiveMaxOutputTokens,
               outcome: { type: 'timeout' },
             });
             settledTotal += extra.settledTokens;

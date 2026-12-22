@@ -50,6 +50,8 @@ export interface CreateTranslateToolProviderOptions {
   readonly llmClient: LlmClient;
   readonly budgetLedger: BudgetLedger;
   readonly maxOutputTokens: number;
+  /** Optional dynamic reader for hot-reloaded translate slot limits. */
+  readonly getMaxOutputTokens?: () => number;
   readonly onLog?: (entry: TranslateToolLogEntry) => void;
 }
 
@@ -174,13 +176,27 @@ class TranslateToolProvider implements ToolProvider {
   private readonly llmClient: LlmClient;
   private readonly budgetLedger: BudgetLedger;
   private readonly maxOutputTokens: number;
+  private readonly getMaxOutputTokens: (() => number) | undefined;
   private readonly onLog: ((entry: TranslateToolLogEntry) => void) | undefined;
 
   constructor(options: CreateTranslateToolProviderOptions) {
     this.llmClient = options.llmClient;
     this.budgetLedger = options.budgetLedger;
     this.maxOutputTokens = options.maxOutputTokens;
+    this.getMaxOutputTokens = options.getMaxOutputTokens;
     this.onLog = options.onLog;
+  }
+
+  private currentMaxOutputTokens(): number {
+    try {
+      const dynamic = this.getMaxOutputTokens?.();
+      if (dynamic !== undefined && Number.isFinite(dynamic) && dynamic >= 1) {
+        return Math.floor(dynamic);
+      }
+    } catch {
+      // Dynamic config readers must never break translation tool calls.
+    }
+    return this.maxOutputTokens;
   }
 
   listTools(): readonly ToolSpec[] {
@@ -214,7 +230,7 @@ class TranslateToolProvider implements ToolProvider {
       groupId: ctx.groupKey,
       isMention: ctx.isDirectMention ?? false,
       estimatedInputTokens,
-      maxOutputTokens: this.maxOutputTokens,
+      maxOutputTokens: this.currentMaxOutputTokens(),
     });
     if (!result.allowed) {
       return { allowed: false, scope: result.exhaustedScope };
@@ -245,10 +261,11 @@ class TranslateToolProvider implements ToolProvider {
       };
     }
 
+    const maxOutputTokens = this.currentMaxOutputTokens();
     const baseRequest = buildRequest({
       text: validated.text,
       targetLang: validated.targetLang,
-      maxOutputTokens: this.maxOutputTokens,
+      maxOutputTokens,
       signal: ctx.signal,
     });
     const estimatedInputTokens = estimateChatRequestTokens(baseRequest);
@@ -352,7 +369,7 @@ class TranslateToolProvider implements ToolProvider {
             await this.budgetLedger.recordUnreservedAttempt({
               groupId: ctx.groupKey,
               estimatedInputTokens,
-              maxOutputTokens: this.maxOutputTokens,
+              maxOutputTokens,
               outcome: { type: 'timeout' },
             });
           } catch {

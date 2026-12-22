@@ -37,6 +37,7 @@ import {
   type QqbotSendMode,
   type SpeakerReplyLoopBreakerConfig,
 } from '../config/index.js';
+import { readDynamicAdminPrincipalsSync } from '../core/admin-claim.js';
 import { trimContextHistory } from '../core/budget.js';
 import { buildSystemPrompt, loadPersona } from '../core/persona.js';
 import { RESPONDER_TOOLS } from '../core/responder.js';
@@ -1693,10 +1694,19 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorF
     if (duplicateAdmins.length > 0) {
       adminWarnings.push(`存在重复管理员配置: ${duplicateAdmins.join(', ')}`);
     }
-    if (loadedConfig.admin.users.length === 0) {
+    const knownBotSet = new Set(loadedConfig.behavior.knownBotIds);
+    for (const principal of readDynamicAdminPrincipalsSync(targetDataDir)) {
+      if (principal.platform === 'sim' && principal.userId.startsWith(SIM_NICK_USER_ID_PREFIX)) {
+        continue;
+      }
+      if (knownBotSet.has(principal.userId)) {
+        continue;
+      }
+      seenAdmins.add(`${principal.platform}:${principal.userId}`);
+    }
+    if (seenAdmins.size === 0) {
       adminWarnings.push('未配置管理员账号，群内管理指令暂不可用');
     }
-    const knownBotSet = new Set(loadedConfig.behavior.knownBotIds);
     const botAdminIds = loadedConfig.admin.users
       .filter((p) => knownBotSet.has(p.userId))
       .map((p) => p.userId);

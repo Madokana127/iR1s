@@ -308,9 +308,31 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
   let runtime: BotRuntime;
   let fatalAdapterFailure = false;
   let triggerStopRef: ((source: string) => Promise<void>) | null = null;
+  const configReloadSource =
+    options.config === undefined && (loadedConfigPath !== null || loadedBotDir !== null)
+      ? {
+          ...(options.botDir !== undefined
+            ? { botDir: options.botDir }
+            : loadedBotDir !== null
+              ? { botDir: loadedBotDir }
+              : {}),
+          ...(loadedBotDir === null
+            ? options.configPath !== undefined
+              ? { configPath: options.configPath }
+              : loadedConfigPath !== null
+                ? { configPath: loadedConfigPath }
+                : {}
+            : {}),
+          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+          ...(options.env !== undefined ? { env: options.env } : {}),
+          ...(options.platform !== undefined ? { platform: options.platform } : {}),
+          ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+        }
+      : undefined;
   try {
     runtime = await BotRuntime.create({
       config,
+      ...(configReloadSource !== undefined ? { configReloadSource } : {}),
       ...(options.adapter === undefined &&
       (effectiveAdapterKind === 'sim' || effectiveAdapterKind === 'qqbot')
         ? { adapterKind: effectiveAdapterKind }
@@ -499,6 +521,7 @@ export async function runBotCommand(options: RunCommandOptions = {}): Promise<nu
         ? `[run] 已启动运行时 | 适配器=${runtime.adapter.platform}${groupPart} | 群策略: ${allowlistSummary} | 人设=${runtime.persona.name} | 模型=${runtime.llmClient.model}${botSuffix} | 配置=${loadedConfigPath ?? '传入/环境变量'}${verboseSummary}`
         : `[run] 已启动运行时 | 适配器=${runtime.adapter.platform}${groupPart} | 当前生效白名单: ${allowlistSummary} | 人设=${runtime.persona.name} | 模型=${runtime.llmClient.model}${botSuffix} | 配置=${loadedConfigPath ?? '传入/环境变量'}${verboseSummary}`,
     );
+    info(`[run] 模型槽位 | ${runtime.getLlmSlotsBrief()}`);
 
     if (!stopped) {
       if (runtime.adapter instanceof SimAdapter) {

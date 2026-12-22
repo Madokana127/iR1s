@@ -410,6 +410,51 @@ export const DEFAULT_MIGRATIONS: readonly Migration[] = [
       `);
     },
   },
+  {
+    version: 19,
+    name: 'create_member_relationships',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS member_relationships (
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          familiarity_score REAL NOT NULL DEFAULT 0,
+          inbound_interaction_count INTEGER NOT NULL DEFAULT 0,
+          outbound_interaction_count INTEGER NOT NULL DEFAULT 0,
+          shared_topics_count INTEGER NOT NULL DEFAULT 0,
+          last_interaction_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (platform, group_id, user_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_member_relationships_group_updated
+          ON member_relationships(platform, group_id, updated_at DESC);
+      `);
+    },
+  },
+  {
+    version: 20,
+    name: 'create_reflections',
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS reflections (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          platform TEXT NOT NULL,
+          group_id TEXT NOT NULL,
+          trigger_reason TEXT NOT NULL,
+          suggestion TEXT NOT NULL,
+          expires_at INTEGER NOT NULL,
+          applied_count INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reflections_group_expires
+          ON reflections(platform, group_id, expires_at DESC);
+      `);
+    },
+  },
 ];
 
 export function readUserVersion(db: DatabaseSync): number {

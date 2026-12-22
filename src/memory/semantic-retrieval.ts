@@ -37,8 +37,9 @@ export interface SemanticRetrievalMetrics {
 
 export interface SemanticRetrievalServiceOptions {
   readonly config: SemanticRetrievalConfig;
-  readonly store: Pick<Store, 'searchEmbeddings' | 'upsertEmbedding' | 'getEmbedding'>;
-  readonly embeddingClient?: EmbeddingClient;
+  readonly store: Pick<Store, 'searchEmbeddings' | 'upsertEmbedding' | 'getEmbedding'> &
+    Partial<Pick<Store, 'listMemberNotes'>>;
+  readonly embeddingClient?: EmbeddingClient | (() => EmbeddingClient | undefined);
   readonly onLog?: (entry: SemanticRetrievalLogEntry) => void;
 }
 
@@ -138,15 +139,31 @@ function renderInterestText(interest: PersonaInterest): string {
 export class SemanticRetrievalService {
   private readonly config: SemanticRetrievalConfig;
   private readonly store: SemanticRetrievalServiceOptions['store'];
-  private readonly embeddingClient: EmbeddingClient | undefined;
+  private embeddingClientSource: EmbeddingClient | (() => EmbeddingClient | undefined) | undefined;
   private readonly onLog: ((entry: SemanticRetrievalLogEntry) => void) | undefined;
   private readonly metrics = { embeddingCalls: 0, searchCalls: 0, fallbackCount: 0 };
 
   constructor(options: SemanticRetrievalServiceOptions) {
     this.config = options.config;
     this.store = options.store;
-    this.embeddingClient = options.embeddingClient;
+    this.embeddingClientSource = options.embeddingClient;
     this.onLog = options.onLog;
+  }
+
+  /** Clears the embedding client or replaces it with a dynamic reader (hot reload support). */
+  setEmbeddingClient(
+    client: EmbeddingClient | (() => EmbeddingClient | undefined) | undefined,
+  ): void {
+    this.embeddingClientSource = client;
+  }
+
+  private getEmbeddingClient(): EmbeddingClient | undefined {
+    const source = this.embeddingClientSource;
+    try {
+      return typeof source === 'function' ? source() : source;
+    } catch {
+      return undefined;
+    }
   }
 
   isFeatureEnabled(feature: SemanticRetrievalFeature): boolean {
@@ -165,7 +182,7 @@ export class SemanticRetrievalService {
     if (!this.isFeatureEnabled(params.feature)) {
       return false;
     }
-    const client = this.embeddingClient;
+    const client = this.getEmbeddingClient();
     const upsertEmbedding = this.store.upsertEmbedding?.bind(this.store);
     if (client === undefined || upsertEmbedding === undefined || params.content.length === 0) {
       this.recordFallback('embedding_unavailable', params);
@@ -220,7 +237,7 @@ export class SemanticRetrievalService {
     if (params.queryText.trim().length === 0) {
       return { records: [], usedSemantic: false };
     }
-    const client = this.embeddingClient;
+    const client = this.getEmbeddingClient();
     const searchEmbeddings = this.store.searchEmbeddings?.bind(this.store);
     if (client === undefined || searchEmbeddings === undefined) {
       this.recordFallback('feature_unavailable', params);
@@ -250,8 +267,27 @@ export class SemanticRetrievalService {
     }
 
     const queryHash = contentHash(params.queryText);
+    // Member notes are recalled exclusively through the permission-filtered memory path. Topic
+    // recall must never surface another member's personal note to the current speaker.
+    let memberNoteHashes: ReadonlySet<string> | undefined;
+    const listMemberNotes = this.store.listMemberNotes;
+    if (typeof listMemberNotes === 'function') {
+      try {
+        const notes = await listMemberNotes.call(this.store, {
+          platform: params.platform,
+          groupId: params.groupId,
+        });
+        memberNoteHashes = new Set(notes.map((note) => contentHash(note.note)));
+      } catch {
+        this.recordFallback('note_filter_failed', params);
+        return { records: [], usedSemantic: false };
+      }
+    }
     const filtered = records.filter(
-      (record) => record.contentHash !== queryHash && record.content !== params.queryText,
+      (record) =>
+        record.contentHash !== queryHash &&
+        record.content !== params.queryText &&
+        (memberNoteHashes === undefined || !memberNoteHashes.has(record.contentHash)),
     );
     return { records: filtered.slice(0, this.config.topK), usedSemantic: true };
   }
@@ -289,7 +325,7 @@ export class SemanticRetrievalService {
     if (params.notes.length === 0 || params.queryText.trim().length === 0) {
       return null;
     }
-    const client = this.embeddingClient;
+    const client = this.getEmbeddingClient();
     const searchEmbeddings = this.store.searchEmbeddings?.bind(this.store);
     if (client === undefined || searchEmbeddings === undefined) {
       this.recordFallback('feature_unavailable', params);
@@ -348,7 +384,7 @@ export class SemanticRetrievalService {
     if (params.messageText.trim().length === 0 || params.interests.length === 0) {
       return [];
     }
-    const client = this.embeddingClient;
+    const client = this.getEmbeddingClient();
     if (client === undefined) {
       this.recordFallback('embedding_unavailable');
       return [];
@@ -406,7 +442,7 @@ export class SemanticRetrievalService {
     scope: ScopeParams | undefined,
     signal?: AbortSignal,
   ): Promise<Float32Array[] | null> {
-    const client = this.embeddingClient;
+    const client = this.getEmbeddingClient();
     if (client === undefined || texts.length === 0) {
       return null;
     }

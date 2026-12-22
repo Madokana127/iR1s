@@ -372,9 +372,20 @@ export async function runSimLlm(options: SimLlmOptions = {}): Promise<number> {
     });
 
   let runtime: BotRuntime;
+  const configReloadSource =
+    options.config === undefined && (loadedConfigPath !== null || options.configPath !== undefined)
+      ? {
+          ...(options.configPath !== undefined
+            ? { configPath: options.configPath }
+            : loadedConfigPath !== null
+              ? { configPath: loadedConfigPath }
+              : {}),
+        }
+      : undefined;
   try {
     runtime = await BotRuntime.create({
       config,
+      ...(configReloadSource !== undefined ? { configReloadSource } : {}),
       verbose,
       showContent,
       simGroupId: groupId,

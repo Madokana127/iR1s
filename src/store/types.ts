@@ -410,6 +410,93 @@ export interface UpsertMemberNoteParams {
   readonly updatedAt?: number;
 }
 
+export interface MemberRelationshipRecord {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+  /** Clamped familiarity score in [0, 1]. */
+  readonly familiarityScore: number;
+  readonly inboundInteractionCount: number;
+  readonly outboundInteractionCount: number;
+  readonly sharedTopicsCount: number;
+  readonly lastInteractionAt: number;
+  readonly updatedAt: number;
+}
+
+export interface GetMemberRelationshipParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+}
+
+export interface UpsertMemberRelationshipParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly userId: string;
+  readonly familiarityScore: number;
+  readonly inboundInteractionCount: number;
+  readonly outboundInteractionCount: number;
+  readonly sharedTopicsCount: number;
+  readonly lastInteractionAt: number;
+  readonly updatedAt: number;
+}
+
+export interface ListMemberRelationshipsParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  /** When provided (including an empty list), only these user IDs are considered. */
+  readonly userIds?: readonly string[];
+}
+
+export const REFLECTION_TRIGGER_REASONS = [
+  'ignored_interjections',
+  'topic_closed_speech',
+  'repeated_errors',
+] as const;
+export type ReflectionTriggerReason = (typeof REFLECTION_TRIGGER_REASONS)[number];
+
+export interface ReflectionRecord {
+  readonly id: number;
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly triggerReason: ReflectionTriggerReason;
+  readonly suggestion: string;
+  readonly expiresAt: number;
+  readonly appliedCount: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface InsertReflectionParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly triggerReason: ReflectionTriggerReason;
+  readonly suggestion: string;
+  readonly expiresAt: number;
+  readonly appliedCount?: number;
+  readonly createdAt?: number;
+  readonly updatedAt?: number;
+}
+
+export interface ListActiveReflectionsParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly nowMs: number;
+  readonly limit?: number;
+}
+
+export interface IncrementReflectionAppliedCountParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+  readonly ids: readonly number[];
+  readonly nowMs?: number;
+}
+
+export interface DeleteGroupReflectionsParams {
+  readonly platform: Platform;
+  readonly groupId: string;
+}
+
 /** Group-scoped memory read/list parameters, optionally narrowed to given user IDs. */
 export interface MemoryGroupQueryParams {
   readonly platform: Platform;
@@ -705,6 +792,39 @@ export interface Store {
    * message timestamp in that group, falling back to the note's `updated_at`. Returns rows deleted.
    */
   pruneExpiredMemberNotes?(cutoffMs: number): Promise<number>;
+
+  /** Reads one per-group social relationship record, or null when absent. */
+  getMemberRelationship?(
+    params: GetMemberRelationshipParams,
+  ): Promise<MemberRelationshipRecord | null>;
+
+  /** Inserts or replaces one per-group social relationship record. */
+  upsertMemberRelationship?(
+    params: UpsertMemberRelationshipParams,
+  ): Promise<MemberRelationshipRecord>;
+
+  /** Lists per-group social relationship records, optionally filtered by `userIds`. */
+  listMemberRelationships?(
+    params: ListMemberRelationshipsParams,
+  ): Promise<readonly MemberRelationshipRecord[]>;
+
+  /** Deletes one per-group social relationship record and reports whether a row existed. */
+  deleteMemberRelationship?(params: GetMemberRelationshipParams): Promise<boolean>;
+
+  /** Inserts one time-limited behavior reflection suggestion for a group. */
+  insertReflection?(params: InsertReflectionParams): Promise<ReflectionRecord>;
+
+  /** Lists active (unexpired) reflection suggestions for one group, newest first. */
+  listActiveReflections?(params: ListActiveReflectionsParams): Promise<ReflectionRecord[]>;
+
+  /** Increments applied_count for active suggestions of one group and returns rows updated. */
+  incrementReflectionAppliedCount?(params: IncrementReflectionAppliedCountParams): Promise<number>;
+
+  /** Deletes expired reflection suggestions and returns rows deleted. */
+  pruneExpiredReflections?(nowMs: number): Promise<number>;
+
+  /** Deletes all reflection suggestions of one group and returns rows deleted. */
+  deleteGroupReflections?(params: DeleteGroupReflectionsParams): Promise<number>;
 
   /** Adds hourly memory token usage (returns the accumulated total) and prunes old hourly rows. */
   addMemoryUsage?(hourStart: number, tokens: number): Promise<number>;

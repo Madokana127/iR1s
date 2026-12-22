@@ -8,7 +8,7 @@ import { isPlatform, type Platform } from '../core/events.js';
 import { acquireDataDirLock, type DataDirLockOptions } from './data-dir-lock.js';
 import type { GroupStateActivityOverride, GroupStateSendabilityStatus } from './types.js';
 
-export const GROUP_RECOVERY_SUPPORTED_USER_VERSION = 18;
+export const GROUP_RECOVERY_SUPPORTED_USER_VERSION = 20;
 export const GROUP_SELECTOR_HEX_LENGTH = 16;
 
 const SELECTOR_HASH_PREFIX = `${APP_SLUG}:group-selector:v1`;

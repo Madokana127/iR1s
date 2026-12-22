@@ -20,6 +20,7 @@ import {
   MEDIA_IMAGE_CATEGORIES,
   MEMBER_NOTE_MAX_CHARS,
   MEMORY_USAGE_RETENTION_HOURS,
+  REFLECTION_TRIGGER_REASONS,
   STICKER_EMOTION_VOCABULARY,
   type BlockAndRemoveStickerResult,
   type BudgetDaySummary,
@@ -28,6 +29,7 @@ import {
   type ClearGroupMemoryParams,
   type ClearGroupMemoryResult,
   type CountMessagesAfterOptions,
+  type DeleteGroupReflectionsParams,
   type EmbeddingRecord,
   type EnrichStickerMetadataInput,
   type ExtensionApprovalRecord,
@@ -37,6 +39,7 @@ import {
   type GetGroupStateParams,
   type GetGroupSummaryParams,
   type GetMediaAppearanceStatsOptions,
+  type GetMemberRelationshipParams,
   type GetMessageInSessionParams,
   type GetMessageMediaParams,
   type GetMessageParams,
@@ -45,14 +48,19 @@ import {
   type GroupStateRecord,
   type GroupStateSendabilityStatus,
   type GroupSummaryRecord,
+  type IncrementReflectionAppliedCountParams,
   type InsertMessageResult,
+  type InsertReflectionParams,
   type LinkMessageMediaParams,
+  type ListActiveReflectionsParams,
+  type ListMemberRelationshipsParams,
   type ListMessageMediaParams,
   type ListStickersOptions,
   type MediaAppearanceStats,
   type MediaImageCategory,
   type MediaRecord,
   type MemberNoteRecord,
+  type MemberRelationshipRecord,
   type MemoryGroupQueryParams,
   type MemoryMemberParams,
   type MemoryOptOutRecord,
@@ -63,6 +71,8 @@ import {
   type RecentMessagesInSessionParams,
   type ReconcileStaleBudgetParams,
   type ReconcileStaleBudgetResult,
+  type ReflectionRecord,
+  type ReflectionTriggerReason,
   type RecordExtensionApprovalParams,
   type RefundDailySendSlotParams,
   type ReserveBudgetParams,
@@ -83,6 +93,7 @@ import {
   type UpsertGroupSummaryParams,
   type UpsertMediaInput,
   type UpsertMemberNoteParams,
+  type UpsertMemberRelationshipParams,
   type UpsertStickerInput,
 } from './types.js';
 
@@ -205,6 +216,41 @@ function rowToMemoryOptOut(row: Record<string, SQLOutputValue>): MemoryOptOutRec
     groupId: requireString(row, 'group_id'),
     userId: requireString(row, 'user_id'),
     createdAt: requireNumber(row, 'created_at'),
+  };
+}
+
+function rowToReflectionRecord(row: Record<string, SQLOutputValue>): ReflectionRecord {
+  return {
+    id: requireNumber(row, 'id'),
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    triggerReason: requireReflectionTriggerReason(requireString(row, 'trigger_reason')),
+    suggestion: requireString(row, 'suggestion'),
+    expiresAt: requireNumber(row, 'expires_at'),
+    appliedCount: requireNumber(row, 'applied_count'),
+    createdAt: requireNumber(row, 'created_at'),
+    updatedAt: requireNumber(row, 'updated_at'),
+  };
+}
+
+function requireReflectionTriggerReason(value: string): ReflectionTriggerReason {
+  if ((REFLECTION_TRIGGER_REASONS as readonly string[]).includes(value)) {
+    return value as ReflectionTriggerReason;
+  }
+  throw new RangeError(`triggerReason must be one of ${REFLECTION_TRIGGER_REASONS.join(', ')}`);
+}
+
+function rowToMemberRelationship(row: Record<string, SQLOutputValue>): MemberRelationshipRecord {
+  return {
+    platform: requirePlatformColumn(row),
+    groupId: requireString(row, 'group_id'),
+    userId: requireString(row, 'user_id'),
+    familiarityScore: requireNumber(row, 'familiarity_score'),
+    inboundInteractionCount: requireNumber(row, 'inbound_interaction_count'),
+    outboundInteractionCount: requireNumber(row, 'outbound_interaction_count'),
+    sharedTopicsCount: requireNumber(row, 'shared_topics_count'),
+    lastInteractionAt: requireNumber(row, 'last_interaction_at'),
+    updatedAt: requireNumber(row, 'updated_at'),
   };
 }
 
@@ -3253,6 +3299,12 @@ export class SqliteStore implements Store {
           .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ? AND user_id = ?')
           .run(platform, groupId, userId);
 
+        this.db
+          .prepare(
+            'DELETE FROM member_relationships WHERE platform = ? AND group_id = ? AND user_id = ?',
+          )
+          .run(platform, groupId, userId);
+
         if (noteText !== null && noteText.length > 0) {
           const noteContentHash = createHash('sha256').update(noteText, 'utf8').digest('hex');
           this.db
@@ -3317,6 +3369,14 @@ export class SqliteStore implements Store {
 
         const notes = this.db
           .prepare('DELETE FROM member_notes WHERE platform = ? AND group_id = ?')
+          .run(platform, groupId);
+
+        this.db
+          .prepare('DELETE FROM member_relationships WHERE platform = ? AND group_id = ?')
+          .run(platform, groupId);
+
+        this.db
+          .prepare('DELETE FROM reflections WHERE platform = ? AND group_id = ?')
           .run(platform, groupId);
 
         this.db
@@ -3409,7 +3469,315 @@ export class SqliteStore implements Store {
             deleteEmbedding.run(platform, groupId, noteHash);
           }
         }
+        this.db
+          .prepare(
+            `
+            DELETE FROM member_relationships
+            WHERE last_interaction_at < ?
+              AND NOT EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.platform = member_relationships.platform
+                  AND m.group_id = member_relationships.group_id
+                  AND m.sender_id = member_relationships.user_id
+                  AND m.timestamp >= ?
+              )
+          `,
+          )
+          .run(cutoff, cutoff);
         return expiredRows.length;
+      }),
+    );
+  }
+
+  getMemberRelationship(
+    params: GetMemberRelationshipParams,
+  ): Promise<MemberRelationshipRecord | null> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const userId = requireMemoryKey(params.userId, 'userId');
+      const row = this.db
+        .prepare(
+          `
+          SELECT
+            platform, group_id, user_id, familiarity_score, inbound_interaction_count,
+            outbound_interaction_count, shared_topics_count, last_interaction_at, updated_at
+          FROM member_relationships
+          WHERE platform = ? AND group_id = ? AND user_id = ?
+        `,
+        )
+        .get(platform, groupId, userId);
+      return row === undefined ? null : rowToMemberRelationship(row);
+    });
+  }
+
+  upsertMemberRelationship(
+    params: UpsertMemberRelationshipParams,
+  ): Promise<MemberRelationshipRecord> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const userId = requireMemoryKey(params.userId, 'userId');
+      if (
+        typeof params.familiarityScore !== 'number' ||
+        !Number.isFinite(params.familiarityScore)
+      ) {
+        throw new RangeError(
+          `familiarityScore must be a finite number, got: ${String(params.familiarityScore)}`,
+        );
+      }
+      const familiarityScore = Math.min(1, Math.max(0, params.familiarityScore));
+      const inboundInteractionCount = requireSafeNonNegativeInteger(
+        params.inboundInteractionCount,
+        'inboundInteractionCount',
+      );
+      const outboundInteractionCount = requireSafeNonNegativeInteger(
+        params.outboundInteractionCount,
+        'outboundInteractionCount',
+      );
+      const sharedTopicsCount = requireSafeNonNegativeInteger(
+        params.sharedTopicsCount,
+        'sharedTopicsCount',
+      );
+      const lastInteractionAt = requireSafeNonNegativeInteger(
+        params.lastInteractionAt,
+        'lastInteractionAt',
+      );
+      const updatedAt = requireSafeNonNegativeInteger(params.updatedAt, 'updatedAt');
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO member_relationships (
+            platform, group_id, user_id, familiarity_score, inbound_interaction_count,
+            outbound_interaction_count, shared_topics_count, last_interaction_at, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(platform, group_id, user_id) DO UPDATE SET
+            familiarity_score = excluded.familiarity_score,
+            inbound_interaction_count = excluded.inbound_interaction_count,
+            outbound_interaction_count = excluded.outbound_interaction_count,
+            shared_topics_count = excluded.shared_topics_count,
+            last_interaction_at = excluded.last_interaction_at,
+            updated_at = excluded.updated_at
+        `,
+        )
+        .run(
+          platform,
+          groupId,
+          userId,
+          familiarityScore,
+          inboundInteractionCount,
+          outboundInteractionCount,
+          sharedTopicsCount,
+          lastInteractionAt,
+          updatedAt,
+        );
+
+      return {
+        platform,
+        groupId,
+        userId,
+        familiarityScore,
+        inboundInteractionCount,
+        outboundInteractionCount,
+        sharedTopicsCount,
+        lastInteractionAt,
+        updatedAt,
+      };
+    });
+  }
+
+  listMemberRelationships(
+    params: ListMemberRelationshipsParams,
+  ): Promise<readonly MemberRelationshipRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const userIds = params.userIds;
+      if (userIds !== undefined && userIds.length === 0) {
+        return [];
+      }
+      const validatedUserIds =
+        userIds !== undefined ? userIds.map((id) => requireMemoryKey(id, 'userId')) : undefined;
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            platform, group_id, user_id, familiarity_score, inbound_interaction_count,
+            outbound_interaction_count, shared_topics_count, last_interaction_at, updated_at
+          FROM member_relationships
+          WHERE platform = ? AND group_id = ?${userFilterSql(validatedUserIds)}
+          ORDER BY updated_at DESC, user_id ASC
+        `,
+        )
+        .all(platform, groupId, ...(validatedUserIds ?? []));
+      return rows.map((row) => rowToMemberRelationship(row));
+    });
+  }
+
+  deleteMemberRelationship(params: GetMemberRelationshipParams): Promise<boolean> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const userId = requireMemoryKey(params.userId, 'userId');
+      const result = this.db
+        .prepare(
+          'DELETE FROM member_relationships WHERE platform = ? AND group_id = ? AND user_id = ?',
+        )
+        .run(platform, groupId, userId);
+      return Number(result.changes) > 0;
+    });
+  }
+
+  insertReflection(params: InsertReflectionParams): Promise<ReflectionRecord> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = requirePlatformValue(params.platform, 'platform');
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const triggerReason = requireReflectionTriggerReason(params.triggerReason);
+        if (typeof params.suggestion !== 'string') {
+          throw new TypeError('suggestion must be a string');
+        }
+        if (params.suggestion.trim().length === 0) {
+          throw new RangeError('suggestion must not be empty');
+        }
+        const expiresAt = requireSafeNonNegativeInteger(params.expiresAt, 'expiresAt');
+        const appliedCount = requireSafeNonNegativeInteger(
+          params.appliedCount ?? 0,
+          'appliedCount',
+        );
+        const createdAt = requireSafeNonNegativeInteger(
+          params.createdAt ?? Date.now(),
+          'createdAt',
+        );
+        const updatedAt = requireSafeNonNegativeInteger(params.updatedAt ?? createdAt, 'updatedAt');
+
+        const result = this.db
+          .prepare(
+            `
+            INSERT INTO reflections (
+              platform, group_id, trigger_reason, suggestion, expires_at,
+              applied_count, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          )
+          .run(
+            platform,
+            groupId,
+            triggerReason,
+            params.suggestion,
+            expiresAt,
+            appliedCount,
+            createdAt,
+            updatedAt,
+          );
+
+        return {
+          id: Number(result.lastInsertRowid),
+          platform,
+          groupId,
+          triggerReason,
+          suggestion: params.suggestion,
+          expiresAt,
+          appliedCount,
+          createdAt,
+          updatedAt,
+        };
+      }),
+    );
+  }
+
+  listActiveReflections(params: ListActiveReflectionsParams): Promise<ReflectionRecord[]> {
+    return asPromise(() => {
+      this.assertOpen();
+      const platform = requirePlatformValue(params.platform, 'platform');
+      const groupId = requireMemoryKey(params.groupId, 'groupId');
+      const nowMs = requireSafeNonNegativeInteger(params.nowMs, 'nowMs');
+      const limit = params.limit ?? 10;
+      if (!Number.isInteger(limit) || limit < 0) {
+        throw new RangeError(`limit must be a non-negative integer, got: ${limit}`);
+      }
+      if (limit === 0) {
+        return [];
+      }
+      const rows = this.db
+        .prepare(
+          `
+          SELECT
+            id, platform, group_id, trigger_reason, suggestion, expires_at,
+            applied_count, created_at, updated_at
+          FROM reflections
+          WHERE platform = ? AND group_id = ? AND expires_at > ?
+          ORDER BY created_at DESC, id DESC
+          LIMIT ?
+        `,
+        )
+        .all(platform, groupId, nowMs, limit);
+      return rows.map((row) => rowToReflectionRecord(row));
+    });
+  }
+
+  incrementReflectionAppliedCount(params: IncrementReflectionAppliedCountParams): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = requirePlatformValue(params.platform, 'platform');
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const rawIds: unknown = params.ids;
+        if (!Array.isArray(rawIds)) {
+          throw new TypeError('ids must be an array');
+        }
+        const ids = rawIds.map((rawId: unknown) => {
+          if (typeof rawId !== 'number') {
+            throw new TypeError('ids must contain numbers');
+          }
+          return requireSafeNonNegativeInteger(rawId, 'ids');
+        });
+        const nowMs = requireSafeNonNegativeInteger(params.nowMs ?? Date.now(), 'nowMs');
+        if (ids.length === 0) {
+          return 0;
+        }
+        const placeholders = ids.map(() => '?').join(', ');
+        const result = this.db
+          .prepare(
+            `
+            UPDATE reflections
+            SET applied_count = applied_count + 1,
+                updated_at = MAX(updated_at, ?)
+            WHERE platform = ? AND group_id = ? AND expires_at > ?
+              AND id IN (${placeholders})
+          `,
+          )
+          .run(nowMs, platform, groupId, nowMs, ...ids);
+        return Number(result.changes);
+      }),
+    );
+  }
+
+  pruneExpiredReflections(nowMs: number): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const now = requireSafeNonNegativeInteger(nowMs, 'nowMs');
+        const result = this.db.prepare('DELETE FROM reflections WHERE expires_at <= ?').run(now);
+        return Number(result.changes);
+      }),
+    );
+  }
+
+  deleteGroupReflections(params: DeleteGroupReflectionsParams): Promise<number> {
+    return asPromise(() =>
+      this.withWriteTransaction(() => {
+        const platform = requirePlatformValue(params.platform, 'platform');
+        const groupId = requireMemoryKey(params.groupId, 'groupId');
+        const result = this.db
+          .prepare('DELETE FROM reflections WHERE platform = ? AND group_id = ?')
+          .run(platform, groupId);
+        return Number(result.changes);
       }),
     );
   }

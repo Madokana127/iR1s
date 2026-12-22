@@ -8,6 +8,7 @@ import { AnthropicClient } from './anthropic-client.js';
 import { OpenAiEmbeddingClient } from './embedding-client.js';
 import { LlmError } from './errors.js';
 import { OpenAiCompatibleClient } from './openai-client.js';
+import { SystemOneDecisionClient } from './systemone-client.js';
 import type { EmbeddingClient, LlmClient, LlmClientOptions } from './types.js';
 
 export type ChatSlotName = 'chat' | 'vision' | 'gate' | 'translate' | 'memory';
@@ -42,11 +43,14 @@ export function createLlmClient(
   if (provider.kind === 'openai') {
     return new OpenAiCompatibleClient(provider, model, options);
   }
+  if (provider.kind === 'systemone') {
+    return new SystemOneDecisionClient(provider, model, options);
+  }
   return new AnthropicClient(provider, model, options);
 }
 
 export function createLlmClientForSlot(
-  config: AppConfig,
+  config: Pick<AppConfig, 'llm'>,
   slot: ChatSlotName,
   options?: LlmClientOptions,
 ): LlmClient {
@@ -70,6 +74,15 @@ export function createLlmClientForSlot(
     });
   }
 
+  if (provider.kind === 'systemone' && slot !== 'gate') {
+    throw new LlmError({
+      category: 'invalid_request',
+      provider: provider.name,
+      message: 'LLM provider kind "systemone" is only supported for the "gate" slot',
+      retryable: false,
+    });
+  }
+
   const maxTokensParam =
     options?.maxTokensParam ?? slotConfig.maxTokensParam ?? provider.maxTokensParam;
   const instructionRole =
@@ -85,7 +98,7 @@ export function createLlmClientForSlot(
 }
 
 export function createEmbeddingClientForSlot(
-  config: AppConfig,
+  config: Pick<AppConfig, 'llm'>,
   options?: LlmClientOptions,
 ): EmbeddingClient {
   const slotConfig = config.llm.slots.embedding;
@@ -117,7 +130,10 @@ export function createEmbeddingClientForSlot(
   return new OpenAiEmbeddingClient(provider, slotConfig.model, options);
 }
 
-export function createSlotClients(config: AppConfig, options?: LlmClientOptions): SlotClientBundle {
+export function createSlotClients(
+  config: Pick<AppConfig, 'llm'>,
+  options?: LlmClientOptions,
+): SlotClientBundle {
   const chat = createLlmClientForSlot(config, 'chat', options);
   const vision = createLlmClientForSlot(config, 'vision', options);
   const gate =

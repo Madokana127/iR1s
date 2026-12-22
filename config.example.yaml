@@ -6,7 +6,7 @@
 adapter: sim
 
 llm:
-  # 模型提供方列表（仅支持 openai 兼容接口或 anthropic）
+  # 模型提供方列表（支持 openai 兼容接口、anthropic，以及仅可绑定 gate 槽位的 systemone）
   providers:
     - name: main-openai
       kind: openai
@@ -28,6 +28,16 @@ llm:
       baseUrl: https://api.example.com
       apiKeyEnv: ANTHROPIC_API_KEY
 
+    # 可选：TypeSafe AI System One 类型化决策模型（kind: systemone 仅允许绑定到 gate 槽位）
+    # 支持填写 .../v1、.../v1/systemone 或 .../systemone 完整端点，客户端会自动归一化
+    # - name: gate-systemone
+    #   kind: systemone
+    #   baseUrl: https://opencode.ai/inference/systemone/v1
+    #   apiKeyEnv: SYSTEMONE_API_KEY
+    #   # 可选：网关头（键名大小写不敏感合并，可覆盖默认 Authorization）
+    #   # headers:
+    #   #   X-Custom-Header: custom-value
+
   # 模型槽位映射：provider 必须引用上方 providers 中的 name
   slots:
     # 必填：主对话模型（也可在单槽位覆盖 contextWindow / maxOutputTokens / maxTokensParam / instructionRole / protocolMode）
@@ -45,10 +55,14 @@ llm:
       model: gpt-4o-mini
       contextWindow: 16384
       maxOutputTokens: 1024
-    # 可选：低成本发言门控模型
+    # 可选：低成本发言门控模型（可绑定 openai / anthropic 或 kind: systemone 的提供方）
     # gate:
     #   provider: main-openai
     #   model: gpt-4o-mini
+    # 或使用 System One 决策模型：
+    # gate:
+    #   provider: gate-systemone
+    #   model: jev-1.16
     # 可选：翻译工具专用模型（不配置时回退到 chat 槽位）
     # translate:
     #   provider: main-openai
@@ -340,15 +354,19 @@ humanize:
   # 超长无标点文本按长度兜底拆分的单段上限
   maxSegmentChars: 120
   # 首条消息打字延迟：基础值、每字增量、上限（毫秒）
-  firstDelayBaseMs: 350
-  firstDelayPerCharMs: 25
-  firstDelayMaxMs: 1500
+  firstDelayBaseMs: 175
+  firstDelayPerCharMs: 12.5
+  firstDelayMaxMs: 750
   # 后续消息打字延迟：基础值、每字增量、上限（毫秒）
-  nextDelayBaseMs: 600
-  nextDelayPerCharMs: 65
-  nextDelayMaxMs: 4500
+  nextDelayBaseMs: 300
+  nextDelayPerCharMs: 32.5
+  nextDelayMaxMs: 2250
   # 纯图或表情包消息的固定延迟（毫秒）
-  mediaDelayMs: 1000
+  mediaDelayMs: 500
+  # 对长 AI 帮助/教程/排障/结构化回答免除模拟打字延迟（默认 true）
+  skipDelayForHelpReplies: true
+  # 判定为帮助类回答并免延迟的最小字形簇字数（1~4000，默认 60）
+  helpReplyMinChars: 60
   # 被点名 / 回应较早消息 / 日常顺接时的引用概率（0~1）
   replyProbabilityWhenMentioned: 0.45
   replyProbabilityWhenOlder: 0.85

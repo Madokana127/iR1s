@@ -33,7 +33,7 @@ function normalizeInput(request: EmbeddingRequest): string[] {
  */
 export class OpenAiEmbeddingClient implements EmbeddingClient {
   public readonly provider: string;
-  public readonly kind: 'openai' | 'anthropic';
+  public readonly kind: LlmProviderConfig['kind'];
   public readonly model: string;
   readonly #providerConfig: LlmProviderConfig;
   readonly #options: LlmClientOptions;

@@ -186,11 +186,11 @@ describe('humanize (M1-4)', () => {
       expect(nextLong).toBe(cfg.nextDelayMaxMs);
 
       expect(computeTypingDelayMs({ index: 0, text: '' }, cfg)).toBe(0);
-      expect(computeTypingDelayMs({ index: 0, isMediaOnly: true }, cfg)).toBe(1000);
+      expect(computeTypingDelayMs({ index: 0, isMediaOnly: true }, cfg)).toBe(500);
       expect(
         computeTypingDelayMs({ index: 1, segments: [{ type: 'sticker', file: 'meme.gif' }] }, cfg),
-      ).toBe(1000);
-      expect(computeTypingDelayMs({ index: 0, text: '[图片:橘猫]' }, cfg)).toBe(1000);
+      ).toBe(500);
+      expect(computeTypingDelayMs({ index: 0, text: '[图片:橘猫]' }, cfg)).toBe(500);
     });
   });
 

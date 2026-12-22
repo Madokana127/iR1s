@@ -21,7 +21,33 @@ export {
   type SlotClientBundle,
 } from './factory.js';
 export { appendEndpointPath, collectProviderSecrets, mergeHeadersCaseInsensitive } from './http.js';
+export {
+  LLM_REFRESH_ERROR_CATEGORY_LABELS,
+  LLM_SLOT_NAMES,
+  LlmRuntimeState,
+  classifyLlmRefreshError,
+  formatLlmSlotsBrief,
+  type LlmCallTraceEvent,
+  type LlmChatRuntimeConfig,
+  type LlmGateTaskKind,
+  type LlmInjectedClients,
+  type LlmJudgeRuntimeConfig,
+  type LlmModelOverrideErrorCode,
+  type LlmModelOverrideFailure,
+  type LlmModelOverrideResult,
+  type LlmRefreshErrorCategory,
+  type LlmRefreshResult,
+  type LlmReloadDiagnostics,
+  type LlmRuntimeStateOptions,
+  type LlmSlotOverrideResetResult,
+  type LlmSlotSource,
+  type LlmSlotStatus,
+  type LlmStateChange,
+  type LlmStatusSummary,
+  type LlmTraceSlot,
+} from './runtime-state.js';
 export { OpenAiCompatibleClient } from './openai-client.js';
+export { SystemOneDecisionClient, resolveSystemOneEndpointUrl } from './systemone-client.js';
 export type {
   EmbeddingClient,
   EmbeddingRequest,

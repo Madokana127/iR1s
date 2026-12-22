@@ -144,7 +144,7 @@ describe('readExtensionApprovalsReadOnly', () => {
 
       const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        expect(readUserVersion(verifyDb)).toBe(18);
+        expect(readUserVersion(verifyDb)).toBe(20);
       } finally {
         verifyDb.close();
       }

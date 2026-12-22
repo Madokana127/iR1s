@@ -25,13 +25,20 @@ import {
   truncateTextForLog,
   type AdapterKind,
   type AppConfig,
+  type LoadConfigOptions,
   type LoggingConfig,
   type LoggingTimestampMode,
 } from '../config/index.js';
 import type { AdapterEvent, PlatformAdapter, Unsubscribe } from '../core/adapter.js';
-import { AdminCommandHandler, parseAdminCommandFromMessage } from '../core/admin.js';
-import type { AdminCommandResult, ParsedAdminCommand } from '../core/admin.js';
+import {
+  AdminCommandHandler,
+  parseAdminCommandFromMessage,
+  redactMngrMessageForStore,
+} from '../core/admin.js';
+import { AdminClaimManager } from '../core/admin-claim.js';
+import type { AdminCommandResult, AdminLlmStatePort, ParsedAdminCommand } from '../core/admin.js';
 import { mergeBotAliases } from '../core/addressing.js';
+import { BackgroundReflectionService } from '../core/background-reflection.js';
 import { BudgetLedger } from '../core/budget.js';
 import {
   extractPlainText,
@@ -57,6 +64,7 @@ import {
 import { DailySendLedger, SendScheduler } from '../core/send.js';
 import { createSemanticJudgeFromConfig } from '../core/semantic-judge.js';
 import { createSocialDecisionFromConfig } from '../core/social-decision.js';
+import { SocialRelationshipService } from '../core/social-relationship.js';
 import {
   GroupSessionManager,
   type PreGateExitReason,
@@ -69,12 +77,17 @@ import {
 } from '../core/shadow-comparison.js';
 import { loadExtensionProviders, type BuiltinProviderFactories } from '../extensions/index.js';
 import {
+  LLM_REFRESH_ERROR_CATEGORY_LABELS,
+  LlmRuntimeState,
   collectProviderSecrets,
-  createEmbeddingClientForSlot,
-  createLlmClientForSlot,
   resolveSlotProtocolMode,
   type EmbeddingClient,
+  type LlmCallTraceEvent,
   type LlmClient,
+  type LlmRefreshErrorCategory,
+  type LlmRefreshResult,
+  type LlmReloadDiagnostics,
+  type LlmStatusSummary,
 } from '../llm/index.js';
 import {
   InboundMediaCache,
@@ -176,6 +189,7 @@ export interface CreateRuntimeOptions {
   readonly llmClient?: LlmClient;
   readonly visionLlmClient?: LlmClient;
   readonly gateLlmClient?: LlmClient;
+  readonly reflectionLlmClient?: LlmClient;
   readonly embeddingClient?: EmbeddingClient;
   readonly persona?: Persona;
   readonly clock?: SimClock;
@@ -188,6 +202,11 @@ export interface CreateRuntimeOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly platform?: NodeJS.Platform;
   readonly homeDir?: string;
+  /**
+   * File configuration source watched for automatic LLM slot hot reload. Only CLI entrypoints
+   * that loaded config from disk provide this; in-memory test configs leave it undefined.
+   */
+  readonly configReloadSource?: LoadConfigOptions;
   readonly simGroupId?: string;
   readonly simBotNickname?: string;
   readonly simScriptPath?: string;
@@ -343,7 +362,14 @@ function classifyAdminCommandResult(
   if (result.resetFailed === true) {
     return 'reset_failed';
   }
-  if ((parsed.kind === 'reload' || parsed.kind === 'persona') && parsed.invalidArgs === true) {
+  if (
+    (parsed.kind === 'reload' ||
+      parsed.kind === 'persona' ||
+      parsed.kind === 'models' ||
+      parsed.kind === 'model' ||
+      parsed.kind === 'mngr') &&
+    parsed.invalidArgs === true
+  ) {
     return 'invalid_args';
   }
   if (parsed.kind === 'activity' && parsed.invalidArg !== undefined) {
@@ -418,6 +444,99 @@ function createPersonaRefreshFailureLog(error: unknown): {
       jsonMessage: message,
       data: { event: 'persona_refresh_failed', category },
     },
+  };
+}
+
+interface LlmAutoRefreshLogger {
+  refreshIfChanged(): Promise<LlmRefreshResult>;
+  forceRefresh(): Promise<LlmRefreshResult>;
+  reset(): void;
+}
+
+function formatLlmCallTraceLine(ev: LlmCallTraceEvent): string {
+  const slotLabel = ev.gateTask !== undefined ? `${ev.slot}:${ev.gateTask}` : ev.slot;
+  if (ev.status === 'ok') {
+    if (ev.operation === 'embed') {
+      const tokensNote = ev.inputTokens !== undefined ? `, in=${ev.inputTokens}` : '';
+      return `[verbose][llm][${slotLabel}] 调用 ${ev.provider}/${ev.model} (${ev.kind}) -> 成功 (条数=${ev.inputCount ?? 1}, 维度=${ev.dimensions ?? '?'}${tokensNote}, ${ev.durationMs}ms)`;
+    }
+    const toolsPart =
+      ev.toolCallCount !== undefined && ev.toolCallCount > 0 ? `, tools=${ev.toolCallCount}` : '';
+    const hasTokens = ev.inputTokens !== undefined || ev.outputTokens !== undefined;
+    const tokPart = hasTokens ? `, tokens=${ev.inputTokens ?? '?'}/${ev.outputTokens ?? '?'}` : '';
+    return `[verbose][llm][${slotLabel}] 调用 ${ev.provider}/${ev.model} (${ev.kind}) -> 成功 (stop=${ev.stopReason ?? 'unknown'}${toolsPart}${tokPart}, ${ev.durationMs}ms)`;
+  }
+  const httpPart = ev.statusCode !== undefined ? `, HTTP=${ev.statusCode}` : '';
+  return `[verbose][llm][${slotLabel}] 调用 ${ev.provider}/${ev.model} (${ev.kind}) -> 失败 (类别=${ev.errorCategory ?? 'unknown'}${httpPart}, ${ev.durationMs}ms)`;
+}
+
+function createLlmRefreshFailureLog(
+  category: LlmRefreshErrorCategory,
+): PersonaRefreshFailureLogEntry {
+  const label = LLM_REFRESH_ERROR_CATEGORY_LABELS[category];
+  const message = `模型配置刷新失败（类别：${label}）`;
+  return {
+    level: 'warn',
+    component: 'llm',
+    prettyLine: `[runtime][llm] ${message}`,
+    jsonMessage: message,
+    data: { event: 'llm_refresh_failed', category },
+  };
+}
+
+function createLlmAutoRefreshLogger(
+  source: {
+    refreshIfChanged(): Promise<LlmRefreshResult>;
+    forceRefresh(): Promise<LlmRefreshResult>;
+  },
+  emit: (entry: PersonaRefreshFailureLogEntry) => void,
+): LlmAutoRefreshLogger {
+  let lastErrorCategory: LlmRefreshErrorCategory | null = null;
+  const logResult = (result: LlmRefreshResult): void => {
+    if (result.errorCategory !== undefined) {
+      if (lastErrorCategory === result.errorCategory) {
+        return;
+      }
+      lastErrorCategory = result.errorCategory;
+      emit(createLlmRefreshFailureLog(result.errorCategory));
+      return;
+    }
+    lastErrorCategory = null;
+  };
+  return {
+    async refreshIfChanged(): Promise<LlmRefreshResult> {
+      const result = await source.refreshIfChanged();
+      logResult(result);
+      return result;
+    },
+    async forceRefresh(): Promise<LlmRefreshResult> {
+      const result = await source.forceRefresh();
+      logResult(result);
+      return result;
+    },
+    reset(): void {
+      lastErrorCategory = null;
+    },
+  };
+}
+
+function resolveRuntimeConfigReloadSource(
+  options: CreateRuntimeOptions,
+): LoadConfigOptions | undefined {
+  const source = options.configReloadSource;
+  if (source === undefined) {
+    return undefined;
+  }
+  return {
+    ...source,
+    ...(source.cwd === undefined && options.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(source.env === undefined && options.env !== undefined ? { env: options.env } : {}),
+    ...(source.platform === undefined && options.platform !== undefined
+      ? { platform: options.platform }
+      : {}),
+    ...(source.homeDir === undefined && options.homeDir !== undefined
+      ? { homeDir: options.homeDir }
+      : {}),
   };
 }
 
@@ -689,6 +808,36 @@ export function formatVerboseSessionLog(
       if (delayMs !== undefined) {
         extras.push(`延迟=${delayMs}ms`);
       }
+      const semanticDecision =
+        typeof data['semanticDecision'] === 'string' ? data['semanticDecision'] : undefined;
+      if (semanticDecision !== undefined) {
+        const semanticTarget =
+          typeof data['semanticTarget'] === 'string' ? data['semanticTarget'] : undefined;
+        const semanticEvidenceStrength =
+          typeof data['semanticEvidenceStrength'] === 'string'
+            ? data['semanticEvidenceStrength']
+            : undefined;
+        extras.push(
+          `语义=${semanticTarget !== undefined ? `${semanticTarget}/` : ''}${semanticDecision}${semanticEvidenceStrength !== undefined ? `(${semanticEvidenceStrength})` : ''}`,
+        );
+      }
+      const socialTrigger =
+        typeof data['socialDecisionTrigger'] === 'string'
+          ? data['socialDecisionTrigger']
+          : undefined;
+      if (socialTrigger !== undefined) {
+        if (data['socialDecisionCached'] === true) {
+          const action =
+            typeof data['socialDecisionAction'] === 'string'
+              ? data['socialDecisionAction']
+              : '降级';
+          extras.push(`社交决策[${socialTrigger}]=${action}(缓存)`);
+        } else if (typeof data['socialDecisionAction'] === 'string') {
+          extras.push(`社交决策[${socialTrigger}]=${data['socialDecisionAction']}`);
+        } else if (typeof data['socialDecisionFailureReason'] === 'string') {
+          extras.push(`社交决策[${socialTrigger}]=降级(${data['socialDecisionFailureReason']})`);
+        }
+      }
       const extraText = extras.length > 0 ? ` (${extras.join(', ')})` : '';
       return `[verbose][gate][${gid}] ${action} | 原因=${formatGateReason(reason)}${extraText}`;
     }
@@ -720,10 +869,12 @@ export function formatVerboseSessionLog(
       const settledTokens =
         typeof data['settledTokens'] === 'number' ? data['settledTokens'] : undefined;
       const diagnostic = typeof data['diagnostic'] === 'string' ? data['diagnostic'] : undefined;
+      const model = typeof data['model'] === 'string' ? data['model'] : undefined;
+      const modelNote = model !== undefined ? `, model=${model}` : '';
       const retryNote = retried ? `, 重试:${firstOutcome}->${finalOutcome}` : '';
 
       if (outcome === 'stay_silent') {
-        return `[verbose][responder][${gid}] 结局=保持沉默 (${silenceReason ?? '未说明'}${retryNote}, tokens=${settledTokens ?? '?'})`;
+        return `[verbose][responder][${gid}] 结局=保持沉默 (${silenceReason ?? '未说明'}${retryNote}${modelNote}, tokens=${settledTokens ?? '?'})`;
       }
       if (outcome === 'send_messages') {
         const plannedTexts = Array.isArray(data['plannedTexts'])
@@ -733,9 +884,9 @@ export function formatVerboseSessionLog(
         const intentNote = intent !== undefined ? `, intent=${intent}` : '';
         const previewSuffix =
           plannedTexts.length > 0 ? ` | 想说=${JSON.stringify(plannedTexts)}` : '';
-        return `[verbose][responder][${gid}] 结局=准备发送 ${messageCount} 条 (tokens=${settledTokens ?? '?'}${retryNote}${intentNote})${previewSuffix}`;
+        return `[verbose][responder][${gid}] 结局=准备发送 ${messageCount} 条 (tokens=${settledTokens ?? '?'}${retryNote}${intentNote}${modelNote})${previewSuffix}`;
       }
-      return `[verbose][responder][${gid}] 结局=${outcome}${retryNote}${diagnostic ? ` | ${diagnostic}` : ''}`;
+      return `[verbose][responder][${gid}] 结局=${outcome}${retryNote}${modelNote}${diagnostic ? ` | ${diagnostic}` : ''}`;
     }
     case 'typing_scheduled': {
       const idx = typeof data['segmentIndex'] === 'number' ? data['segmentIndex'] + 1 : 1;
@@ -1107,6 +1258,74 @@ export function createShutdownGuardedMediaStore(inner: Store): {
             ),
         }
       : {}),
+    ...(inner.getMemberRelationship !== undefined
+      ? {
+          getMemberRelationship: (p) =>
+            track(
+              () => inner.getMemberRelationship!(p),
+              () => Promise.resolve(null),
+            ),
+        }
+      : {}),
+    ...(inner.upsertMemberRelationship !== undefined
+      ? {
+          upsertMemberRelationship: (p) =>
+            track(() => inner.upsertMemberRelationship!(p), rejectClosing),
+        }
+      : {}),
+    ...(inner.listMemberRelationships !== undefined
+      ? {
+          listMemberRelationships: (p) =>
+            track(
+              () => inner.listMemberRelationships!(p),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.deleteMemberRelationship !== undefined
+      ? {
+          deleteMemberRelationship: (p) =>
+            track(
+              () => inner.deleteMemberRelationship!(p),
+              () => Promise.resolve(false),
+            ),
+        }
+      : {}),
+    ...(inner.insertReflection !== undefined
+      ? {
+          insertReflection: (p) => track(() => inner.insertReflection!(p), rejectClosing),
+        }
+      : {}),
+    ...(inner.listActiveReflections !== undefined
+      ? {
+          listActiveReflections: (p) =>
+            track(
+              () => inner.listActiveReflections!(p),
+              () => Promise.resolve([]),
+            ),
+        }
+      : {}),
+    ...(inner.incrementReflectionAppliedCount !== undefined
+      ? {
+          incrementReflectionAppliedCount: (p) =>
+            track(() => inner.incrementReflectionAppliedCount!(p), rejectClosing),
+        }
+      : {}),
+    ...(inner.pruneExpiredReflections !== undefined
+      ? {
+          pruneExpiredReflections: (nowMs) =>
+            track(
+              () => inner.pruneExpiredReflections!(nowMs),
+              () => Promise.resolve(0),
+            ),
+        }
+      : {}),
+    ...(inner.deleteGroupReflections !== undefined
+      ? {
+          deleteGroupReflections: (p) =>
+            track(() => inner.deleteGroupReflections!(p), rejectClosing),
+        }
+      : {}),
     ...(inner.addMemoryUsage !== undefined
       ? {
           addMemoryUsage: (hourStart, tokens) =>
@@ -1203,6 +1422,7 @@ export class BotRuntime {
   public readonly mediaCache: InboundMediaCache;
   public readonly visionService: MediaVisionService;
   public readonly memoryService: MemoryService | undefined;
+  public readonly backgroundReflectionService: BackgroundReflectionService | undefined;
   public readonly stickerLibrary: StickerLibraryService;
   public readonly stickerSelector: StickerSelector;
   public readonly toolRegistry: ToolRegistry;
@@ -1234,6 +1454,8 @@ export class BotRuntime {
   private readonly simBotNickname: string | undefined;
   private readonly personaState: PersonaState;
   private readonly personaAutoRefresh: PersonaAutoRefreshLogger;
+  private readonly llmState: LlmRuntimeState;
+  private readonly llmAutoRefresh: LlmAutoRefreshLogger;
 
   private unsubscribeAdapter: Unsubscribe | null = null;
   private eventQueueTail: Promise<void> = Promise.resolve();
@@ -1244,6 +1466,8 @@ export class BotRuntime {
     config: AppConfig;
     personaState: PersonaState;
     personaAutoRefresh: PersonaAutoRefreshLogger;
+    llmState: LlmRuntimeState;
+    llmAutoRefresh: LlmAutoRefreshLogger;
     adapter: PlatformAdapter;
     store: Store;
     ownsStore: boolean;
@@ -1260,6 +1484,7 @@ export class BotRuntime {
     mediaCache: InboundMediaCache;
     visionService: MediaVisionService;
     memoryService: MemoryService | undefined;
+    backgroundReflectionService: BackgroundReflectionService | undefined;
     stickerLibrary: StickerLibraryService;
     toolRegistry: ToolRegistry;
     allowedGroups: readonly string[];
@@ -1286,6 +1511,8 @@ export class BotRuntime {
     this.config = params.config;
     this.personaState = params.personaState;
     this.personaAutoRefresh = params.personaAutoRefresh;
+    this.llmState = params.llmState;
+    this.llmAutoRefresh = params.llmAutoRefresh;
     this.adapter = params.adapter;
     this.store = params.store;
     this.ownsStore = params.ownsStore;
@@ -1302,6 +1529,7 @@ export class BotRuntime {
     this.mediaCache = params.mediaCache;
     this.visionService = params.visionService;
     this.memoryService = params.memoryService;
+    this.backgroundReflectionService = params.backgroundReflectionService;
     this.stickerLibrary = params.stickerLibrary;
     this.stickerSelector = params.stickerLibrary.getSelector();
     this.toolRegistry = params.toolRegistry;
@@ -1342,6 +1570,18 @@ export class BotRuntime {
 
   getPersonaSnapshot(): PersonaSnapshot {
     return this.personaState.snapshot;
+  }
+
+  getLlmStatusSummary(): LlmStatusSummary {
+    return this.llmState.getStatusSummary();
+  }
+
+  getLlmReloadDiagnostics(): LlmReloadDiagnostics {
+    return this.llmState.getReloadDiagnostics();
+  }
+
+  getLlmSlotsBrief(): string {
+    return this.llmState.formatCompactSlots();
   }
 
   static async create(options: CreateRuntimeOptions): Promise<BotRuntime> {
@@ -1494,6 +1734,110 @@ export class BotRuntime {
     const personaAutoRefresh = createPersonaAutoRefreshLogger(personaState, (entry) => {
       emitStructuredLog(entry);
     });
+    let socialDecisionRef: ReturnType<typeof createSocialDecisionFromConfig> | undefined;
+    let backgroundReflectionServiceRef: BackgroundReflectionService | undefined;
+    let adapterRef: PlatformAdapter | undefined;
+    let sessionManagerRef: GroupSessionManager | undefined;
+    let currentHumanizeConfig = JSON.stringify(config.humanize);
+    let currentQqbotReadAllMessages = config.qqbot.readAllMessages;
+    const llmStateHolder: { current: LlmRuntimeState | undefined } = { current: undefined };
+    const llmReloadSource = resolveRuntimeConfigReloadSource(options);
+    const llmState = new LlmRuntimeState({
+      initialLlmConfig: config.llm,
+      clock,
+      ...(llmReloadSource !== undefined ? { reloadSource: llmReloadSource } : {}),
+      reflectionAllowChatFallback: config.behavior.backgroundReflection.allowChatFallback === true,
+      injected: {
+        ...(options.llmClient !== undefined ? { llmClient: options.llmClient } : {}),
+        ...(options.visionLlmClient !== undefined
+          ? { visionLlmClient: options.visionLlmClient }
+          : {}),
+        ...(options.gateLlmClient !== undefined ? { gateLlmClient: options.gateLlmClient } : {}),
+        ...(options.reflectionLlmClient !== undefined
+          ? { reflectionLlmClient: options.reflectionLlmClient }
+          : {}),
+        ...(options.embeddingClient !== undefined
+          ? { embeddingClient: options.embeddingClient }
+          : {}),
+      },
+      onSecrets: (newSecrets) => {
+        for (const secret of newSecrets) {
+          if (secret.length > 0 && !secrets.includes(secret)) {
+            secrets.push(secret);
+          }
+        }
+      },
+      onModelCall: (ev) => {
+        const prettyLine = formatLlmCallTraceLine(ev);
+        emitStructuredLog({
+          level: 'debug',
+          component: 'llm',
+          prettyLine,
+          jsonMessage: prettyLine,
+          data: { event: 'llm_call', ...ev },
+        });
+      },
+      onConfigReloaded: ({ config: nextConfig, reason }) => {
+        const changedSections: string[] = [];
+        const nextHumanizeSerialized = JSON.stringify(nextConfig.humanize);
+        if (nextHumanizeSerialized !== currentHumanizeConfig) {
+          currentHumanizeConfig = nextHumanizeSerialized;
+          sessionManagerRef?.setHumanizeConfig(nextConfig.humanize);
+          changedSections.push('humanize');
+        }
+        if (nextConfig.qqbot.readAllMessages !== currentQqbotReadAllMessages) {
+          currentQqbotReadAllMessages = nextConfig.qqbot.readAllMessages;
+          const maybeAdapter = adapterRef as unknown as
+            { readonly setReadAllMessages?: (enabled: boolean) => boolean } | undefined;
+          if (maybeAdapter !== undefined && typeof maybeAdapter.setReadAllMessages === 'function') {
+            maybeAdapter.setReadAllMessages(nextConfig.qqbot.readAllMessages);
+          }
+          changedSections.push('qqbot.readAllMessages');
+        }
+        if (changedSections.length > 0) {
+          const summaryParts = [...changedSections];
+          if (changedSections.includes('qqbot.readAllMessages')) {
+            summaryParts.push(`readAllMessages=${currentQqbotReadAllMessages}`);
+          }
+          const summary = summaryParts.join(', ');
+          const message = `运行配置已热重载 (${reason}): ${summary}`;
+          emitStructuredLog({
+            level: 'info',
+            component: 'config',
+            prettyLine: `[runtime][config] ${message}`,
+            jsonMessage: message,
+            data: {
+              event: 'runtime_config_reloaded',
+              reason,
+              sections: changedSections,
+              readAllMessages: currentQqbotReadAllMessages,
+            },
+          });
+        }
+        return changedSections;
+      },
+      onChanged: (change) => {
+        socialDecisionRef?.clearCache();
+        backgroundReflectionServiceRef?.setLlmClient(llmStateHolder.current?.reflectionClient);
+        const slotsBrief = llmStateHolder.current?.formatCompactSlots() ?? '';
+        const message = `模型配置已生效 (${change.reason}): ${slotsBrief}`;
+        emitStructuredLog({
+          level: 'info',
+          component: 'llm',
+          prettyLine: `[runtime][llm] ${message}`,
+          jsonMessage: message,
+          data: {
+            event: 'llm_slots_updated',
+            reason: change.reason,
+            slots: change.slots,
+          },
+        });
+      },
+    });
+    llmStateHolder.current = llmState;
+    const llmAutoRefresh = createLlmAutoRefreshLogger(llmState, (entry) => {
+      emitStructuredLog(entry);
+    });
     let dataDirLock: DataDirLockHandle | null = null;
     let store: Store | null = null;
     try {
@@ -1526,21 +1870,11 @@ export class BotRuntime {
         const dbPath = path.join(config.store.dataDir, `${APP_SLUG}.db`);
         store = await SqliteStore.open({ path: dbPath });
       }
-      const llmClient = options.llmClient ?? createLlmClientForSlot(config, 'chat');
-      const visionLlmClient =
-        options.visionLlmClient ??
-        (options.llmClient !== undefined
-          ? options.llmClient
-          : createLlmClientForSlot(config, 'vision'));
-      const gateSlot = config.llm.slots.gate;
+      const llmClient = llmState.chatClient;
+      const visionLlmClient = llmState.visionClient;
       const gateLlmClient =
         config.behavior.semanticJudgment.enabled || config.behavior.socialDecision.enabled
-          ? (options.gateLlmClient ??
-            (options.llmClient !== undefined
-              ? options.llmClient
-              : gateSlot !== undefined
-                ? createLlmClientForSlot(config, 'gate')
-                : llmClient))
+          ? llmState.gateClient
           : undefined;
       const stickersDir = path.join(config.store.dataDir, 'stickers');
       const stickerSendEnabled = config.stickers.enabled && config.stickers.send.enabled;
@@ -1666,6 +2000,7 @@ export class BotRuntime {
                 },
               });
             })());
+      adapterRef = adapter;
 
       let allowedGroups = [...new Set(config.groups.allowlist)];
       let implicitlyAllowedSimGroup: string | null = null;
@@ -1769,21 +2104,7 @@ export class BotRuntime {
             })
           : null,
       };
-      let embeddingClient: EmbeddingClient | undefined = options.embeddingClient;
-      if (
-        embeddingClient === undefined &&
-        config.behavior.semanticRetrieval.enabled &&
-        config.llm.slots.embedding !== undefined
-      ) {
-        try {
-          embeddingClient = createEmbeddingClientForSlot(config, {
-            timeoutMs: 3_000,
-            retry: { maxRetries: 0 },
-          });
-        } catch {
-          embeddingClient = undefined;
-        }
-      }
+      const embeddingClient: EmbeddingClient | undefined = llmState.getEmbeddingClient();
       if (config.behavior.semanticRetrieval.enabled && embeddingClient === undefined) {
         emitStructuredLog({
           level: 'warn',
@@ -1797,7 +2118,7 @@ export class BotRuntime {
         ? new SemanticRetrievalService({
             config: config.behavior.semanticRetrieval,
             store,
-            ...(embeddingClient !== undefined ? { embeddingClient } : {}),
+            embeddingClient: () => llmState.getEmbeddingClient(),
             onLog: (entry) => {
               const safeGroupId =
                 entry.groupId !== undefined && entry.platform !== undefined
@@ -1821,6 +2142,17 @@ export class BotRuntime {
         ? createSocialDecisionFromConfig({
             config,
             ...(gateLlmClient !== undefined ? { llmClient: gateLlmClient } : {}),
+            getSlotRuntimeConfig: () => llmState.getJudgeRuntimeConfig(),
+          })
+        : undefined;
+      socialDecisionRef = socialDecision;
+      const socialRelationshipService = config.behavior.socialRelationships.enabled
+        ? new SocialRelationshipService({
+            config: config.behavior.socialRelationships,
+            store,
+            clock,
+            selfUserId: () => adapter.selfUserId,
+            knownBotIds: config.behavior.knownBotIds,
           })
         : undefined;
       const speakGate = new SpeakGate({
@@ -1858,6 +2190,7 @@ export class BotRuntime {
               config,
               llmClient: gateLlmClient,
               budgetLedger,
+              getSlotRuntimeConfig: () => llmState.getJudgeRuntimeConfig(),
               clock,
             })
           : undefined;
@@ -1912,6 +2245,7 @@ export class BotRuntime {
         persona: () => personaState.persona,
         secrets,
         toolRegistry,
+        getSlotRuntimeConfig: () => llmState.getChatRuntimeConfig(),
         ...(config.memory.enabled
           ? {
               memoryProvider: (request) =>
@@ -2055,22 +2389,21 @@ export class BotRuntime {
             };
           },
           translate: () => {
-            const translateSlot = config.llm.slots.translate;
             const maxOutputTokens = Math.min(
-              translateSlot !== undefined
-                ? translateSlot.maxOutputTokens
-                : config.llm.slots.chat.maxOutputTokens,
+              llmState.getSlotMaxOutputTokens('translate'),
               MAX_TRANSLATE_OUTPUT_TOKENS,
             );
-            // Without a dedicated translate slot we reuse the chat client instance.
-            const translateClient =
-              translateSlot !== undefined ? createLlmClientForSlot(config, 'translate') : llmClient;
             return {
               kind: 'available',
               provider: createTranslateToolProvider({
-                llmClient: translateClient,
+                llmClient: llmState.translateClient,
                 budgetLedger,
                 maxOutputTokens,
+                getMaxOutputTokens: () =>
+                  Math.min(
+                    llmState.getSlotMaxOutputTokens('translate'),
+                    MAX_TRANSLATE_OUTPUT_TOKENS,
+                  ),
                 onLog: (entry) => {
                   emitToolsLog(entry.level, entry.message, `translate_${entry.event}`);
                 },
@@ -2144,6 +2477,7 @@ export class BotRuntime {
         mediaCache,
         llmClient: visionLlmClient,
         visionSlotMaxOutputTokens: config.llm.slots.vision.maxOutputTokens,
+        getVisionSlotMaxOutputTokens: () => llmState.getSlotMaxOutputTokens('vision'),
         config: config.media.vision,
         enableStickerClassification: config.stickers.enabled,
         store: shutdownMediaStore.store,
@@ -2156,12 +2490,9 @@ export class BotRuntime {
       const memoryService = !config.memory.enabled
         ? undefined
         : (() => {
-            const memorySlot = config.llm.slots.memory;
-            const memoryLlmClient =
-              memorySlot !== undefined ? createLlmClientForSlot(config, 'memory') : llmClient;
             // The caller passes min(slot maxOutputTokens, 1024) so one job stays cheap.
             const memoryMaxOutputTokens = Math.min(
-              memorySlot?.maxOutputTokens ?? config.llm.slots.chat.maxOutputTokens,
+              llmState.getSlotMaxOutputTokens('memory'),
               MEMORY_MAX_OUTPUT_TOKENS_CEILING,
             );
             const memoryGroups: MemoryGroupRef[] = getActiveGroups().map((groupId) => ({
@@ -2171,7 +2502,7 @@ export class BotRuntime {
             return new MemoryService({
               config: config.memory,
               store: shutdownMediaStore.store,
-              llmClient: memoryLlmClient,
+              llmClient: llmState.memoryServiceClient,
               budgetLedger,
               clock,
               groups: memoryGroups,
@@ -2185,6 +2516,11 @@ export class BotRuntime {
                   }
                 : {}),
               maxOutputTokens: memoryMaxOutputTokens,
+              getMaxOutputTokens: () =>
+                Math.min(
+                  llmState.getSlotMaxOutputTokens('memory'),
+                  MEMORY_MAX_OUTPUT_TOKENS_CEILING,
+                ),
               secrets,
               knownBotIds: config.behavior.knownBotIds,
               ...(semanticRetrievalService !== undefined
@@ -2216,6 +2552,58 @@ export class BotRuntime {
 
       memoryServiceRef = memoryService;
 
+      let backgroundReflectionService: BackgroundReflectionService | undefined;
+      if (config.behavior.backgroundReflection.enabled) {
+        const reflectionLlmClient: LlmClient | undefined = llmState.reflectionClient;
+        if (reflectionLlmClient === undefined) {
+          emitStructuredLog({
+            level: 'warn',
+            component: 'reflection',
+            prettyLine:
+              '[runtime][reflection] 未配置 memory 模型槽位且未启用 allowChatFallback，后台反思已回退停用',
+            jsonMessage: '未配置 memory 模型槽位且未启用 allowChatFallback，后台反思已回退停用',
+            data: { event: 'reflection_model_unavailable' },
+          });
+        }
+        const maxSlotOutputTokens = llmState.getSlotMaxOutputTokens('memory');
+        backgroundReflectionService = new BackgroundReflectionService({
+          config: config.behavior.backgroundReflection,
+          store: shutdownMediaStore.store,
+          ...(reflectionLlmClient !== undefined ? { llmClient: reflectionLlmClient } : {}),
+          budgetLedger,
+          clock,
+          maxSlotOutputTokens,
+          selfUserId: () => adapter.selfUserId,
+          onLog: (entry) => {
+            const safeGroupId =
+              entry.groupId !== undefined
+                ? redactGroupIdForLog(
+                    entry.platform ?? adapter.platform,
+                    entry.groupId,
+                    showContent,
+                  )
+                : undefined;
+            emitStructuredLog({
+              level: entry.level,
+              component: 'reflection',
+              prettyLine:
+                safeGroupId !== undefined
+                  ? `[reflection][${safeGroupId}] ${entry.message}`
+                  : `[reflection] ${entry.message}`,
+              jsonMessage: entry.message,
+              ...(safeGroupId !== undefined ? { groupId: safeGroupId } : {}),
+              data: {
+                event: entry.event,
+                ...(entry.triggerReason !== undefined
+                  ? { triggerReason: entry.triggerReason }
+                  : {}),
+              },
+            });
+          },
+        });
+      }
+
+      backgroundReflectionServiceRef = backgroundReflectionService;
       const stickerLibrary = new StickerLibraryService({
         stickersDir,
         config: config.stickers,
@@ -2249,6 +2637,8 @@ export class BotRuntime {
         ...(semanticRetrievalService !== undefined
           ? { semanticRetrieval: semanticRetrievalService }
           : {}),
+        ...(socialRelationshipService !== undefined ? { socialRelationshipService } : {}),
+        ...(backgroundReflectionService !== undefined ? { backgroundReflectionService } : {}),
         behavior: config.behavior,
         humanize: config.humanize,
         allowedGroups,
@@ -2326,7 +2716,19 @@ export class BotRuntime {
           }
         },
       });
+      sessionManagerRef = sessionManager;
 
+      const adminClaimStore = new AdminClaimManager({ dataDir: config.store.dataDir });
+      const adminLlmState: AdminLlmStatePort = {
+        getStatusSummary: () => llmState.getStatusSummary(),
+        forceRefresh: () => {
+          // Explicit admin reloads surface every failure instead of auto-refresh dedup.
+          llmAutoRefresh.reset();
+          return llmAutoRefresh.forceRefresh();
+        },
+        setSlotOverride: (slot, target) => llmState.setSlotOverride(slot, target),
+        resetSlotOverride: (slot) => llmState.resetSlotOverride(slot),
+      };
       const adminHandler = new AdminCommandHandler({
         adminConfig: config.admin,
         budgetLedger,
@@ -2335,6 +2737,18 @@ export class BotRuntime {
         isGroupAllowed,
         knownBotIds: config.behavior.knownBotIds,
         personaState,
+        llmState: adminLlmState,
+        claimStore: adminClaimStore,
+        onAdminClaimed: (event) => {
+          const loggedUserId = !showContent ? redactUserIdForLog(event.userId) : event.userId;
+          emitStructuredLog({
+            level: 'info',
+            component: 'admin',
+            prettyLine: `[runtime][admin] 已通过一次性令牌绑定管理员 (${event.platform}:${loggedUserId})`,
+            jsonMessage: '已通过一次性令牌绑定管理员',
+            data: { event: 'admin_claimed' },
+          });
+        },
         onPersonaRefreshError: (error) => {
           emitStructuredLog(createPersonaRefreshFailureLog(error).entry);
         },
@@ -2345,6 +2759,8 @@ export class BotRuntime {
           } catch {
             void 0;
           }
+          speakGate.getMoodTracker().resetGroup(platform, groupId);
+          backgroundReflectionService?.resetGroup(platform, groupId);
         },
         ...(memoryService !== undefined
           ? {
@@ -2354,7 +2770,11 @@ export class BotRuntime {
                   memoryService.forgetMember(platform, groupId, userId),
                 rememberMember: (platform, groupId, userId) =>
                   memoryService.rememberMember(platform, groupId, userId),
-                clearGroup: (platform, groupId) => memoryService.clearGroup(platform, groupId),
+                clearGroup: (platform, groupId) => {
+                  speakGate.getMoodTracker().resetGroup(platform, groupId);
+                  backgroundReflectionService?.resetGroup(platform, groupId);
+                  return memoryService.clearGroup(platform, groupId);
+                },
                 getCommandStatus: (statusParams) => memoryService.getCommandStatus(statusParams),
               },
             }
@@ -2365,6 +2785,8 @@ export class BotRuntime {
         config,
         personaState,
         personaAutoRefresh,
+        llmState,
+        llmAutoRefresh,
         adapter,
         store,
         ownsStore,
@@ -2381,6 +2803,7 @@ export class BotRuntime {
         mediaCache,
         visionService,
         memoryService,
+        backgroundReflectionService,
         stickerLibrary,
         toolRegistry,
         allowedGroups,
@@ -2545,6 +2968,7 @@ export class BotRuntime {
         // Start the memory stop together with the others, but await it last so an in-flight
         // job has settled its budget before the store is closed.
         const memoryStopPromise = this.memoryService?.stop() ?? Promise.resolve();
+        const reflectionStopPromise = this.backgroundReflectionService?.stop() ?? Promise.resolve();
         const stickerStopPromise = this.stickerLibrary.stop();
         const mediaStopPromise = this.mediaCache.stop();
         await this.sessionManager.stop();
@@ -2555,6 +2979,7 @@ export class BotRuntime {
         await visionStopPromise;
         await stickerStopPromise;
         await memoryStopPromise;
+        await reflectionStopPromise;
       })();
       // Ensure late rejection if timed out never surfaces as an unhandledRejection.
       drainWork.catch(() => undefined);
@@ -2684,11 +3109,16 @@ export class BotRuntime {
     return observer.getReport();
   }
 
-  private async refreshPersonaBeforeMessage(): Promise<void> {
+  private async refreshBeforeMessage(): Promise<void> {
     try {
       await this.personaAutoRefresh.refresh();
     } catch {
       // Refresh failures are already classified and logged; keep event handling unchanged.
+    }
+    try {
+      await this.llmAutoRefresh.refreshIfChanged();
+    } catch {
+      // Model refresh failures are already classified and logged; keep event handling unchanged.
     }
   }
 
@@ -2750,7 +3180,20 @@ export class BotRuntime {
     }
 
     if (event.type === 'message.created') {
-      const msg = event.message;
+      const originalMsg = event.message;
+      const parsedCmd = parseAdminCommandFromMessage(originalMsg, {
+        commandPrefix: this.config.admin.commandPrefix,
+        selfUserId: this.adapter.selfUserId,
+        ...(this.memoryService !== undefined ? { memoryCommands: true } : {}),
+      });
+      const processedMsg =
+        parsedCmd?.kind === 'mngr'
+          ? redactMngrMessageForStore(originalMsg, this.config.admin.commandPrefix)
+          : originalMsg;
+      if (processedMsg !== originalMsg) {
+        event = { ...event, message: processedMsg };
+      }
+      const msg = processedMsg;
       if (
         !msg.isSelf &&
         msg.sender.userId !== this.adapter.selfUserId &&
@@ -2821,11 +3264,6 @@ export class BotRuntime {
         }
       }
 
-      const parsedCmd = parseAdminCommandFromMessage(msg, {
-        commandPrefix: this.config.admin.commandPrefix,
-        selfUserId: this.adapter.selfUserId,
-        ...(this.memoryService !== undefined ? { memoryCommands: true } : {}),
-      });
       if (parsedCmd !== null && !msg.isSelf && msg.isHistoryBackfill !== true) {
         const loggedGroupId = redactGroupIdForLog(msg.platform, msg.groupId, this.showContent);
         let inserted: boolean;
@@ -2905,6 +3343,7 @@ export class BotRuntime {
             // Only an authorized admin reaches here. Clear auto-refresh failure dedup so a later
             // same-category auto-refresh failure is recorded again after an admin reload.
             this.personaAutoRefresh.reset();
+            this.llmAutoRefresh.reset();
           }
 
           if (adminRes.sessionUnavailable === true) {
@@ -3021,7 +3460,7 @@ export class BotRuntime {
     let messagePersonaFresh = false;
     if (event.type === 'message.created') {
       if (options?.personaFresh !== true) {
-        await this.refreshPersonaBeforeMessage();
+        await this.refreshBeforeMessage();
       }
       messagePersonaFresh = true;
     }

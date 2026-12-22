@@ -874,7 +874,17 @@ describe('recoverRemovedQqbotGroup safety, isolation, timestamps and locks', () 
     try {
       const selector = formatGroupSelector('qqbot', RAW_QQ_REMOVED);
 
-      for (const badVersion of [0, 7, 14, 15, 16, 17, GROUP_RECOVERY_SUPPORTED_USER_VERSION + 1]) {
+      for (const badVersion of [
+        0,
+        7,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        GROUP_RECOVERY_SUPPORTED_USER_VERSION + 1,
+      ]) {
         const sub = path.join(temp.dir, `ver-${badVersion}`);
         const dbPath = createMigratedDb(sub);
         const db = new DatabaseSync(dbPath);

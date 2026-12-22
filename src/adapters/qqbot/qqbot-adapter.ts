@@ -218,6 +218,7 @@ export class QqbotAdapter implements PlatformAdapter {
 
   private _selfUserId = '';
   private _selfDisplayName: string | undefined = undefined;
+  private _canReadAllMessages: boolean;
   private _secretSourceLabel: string | null = null;
   private started = false;
   private stopping = false;
@@ -276,9 +277,13 @@ export class QqbotAdapter implements PlatformAdapter {
         console.error(line);
       });
 
+    this._canReadAllMessages = options.readAllMessages === true;
+    const getCanReadAllMessages = (): boolean => this._canReadAllMessages;
     this.capabilities = {
       // Depends on per-group "接收所有消息" owner switch; cannot be auto-probed when group is quiet.
-      canReadAllMessages: options.readAllMessages === true,
+      get canReadAllMessages(): boolean {
+        return getCanReadAllMessages();
+      },
       canSendImage: true,
       canSendSticker: false,
       canFetchHistory: false,
@@ -321,6 +326,19 @@ export class QqbotAdapter implements PlatformAdapter {
 
   isAllowAllGroupsEnabled(): boolean {
     return this.allowAllGroups;
+  }
+
+  setReadAllMessages(enabled: boolean): boolean {
+    const next = enabled === true;
+    if (this._canReadAllMessages === next) {
+      return false;
+    }
+    this._canReadAllMessages = next;
+    return true;
+  }
+
+  isReadAllMessagesEnabled(): boolean {
+    return this._canReadAllMessages;
   }
 
   getAppId(): string {

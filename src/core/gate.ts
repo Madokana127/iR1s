@@ -31,6 +31,7 @@ import {
   type OpenHumanQuestion,
 } from './continuation.js';
 import { extractPlainText, type ChatMessage, type Platform } from './events.js';
+import { GroupMoodTracker } from './mood.js';
 import type { PersonaInterest } from './persona.js';
 import {
   computeInterestMultiplier,
@@ -673,6 +674,8 @@ export interface ComputeProbabilityParams {
   cooldownProbabilityFactor: number;
   interestMultiplier?: number;
   speechShareFactor?: number;
+  /** Optional non-mention probability multiplier from the per-group mood tracker. */
+  moodParticipationMultiplier?: number;
 }
 
 export interface ComputedProbability {
@@ -681,6 +684,7 @@ export interface ComputedProbability {
   readonly activityFactor: number;
   readonly interestMultiplier?: number;
   readonly speechShareFactor?: number;
+  readonly moodParticipationMultiplier?: number;
 }
 
 const QUESTION_FENCED_CODE_PATTERN = /(```[\s\S]*?```|~~~[\s\S]*?~~~)/g;
@@ -1091,7 +1095,18 @@ export function computeNonMentionProbability(
     params.speechShareFactor !== undefined && Number.isFinite(params.speechShareFactor)
       ? Math.min(1, Math.max(0, params.speechShareFactor))
       : 1;
-  const raw = base * activityFactor * cooldownFactor * interestMultiplier * speechShareFactor;
+  const moodParticipationMultiplier =
+    params.moodParticipationMultiplier !== undefined &&
+    Number.isFinite(params.moodParticipationMultiplier)
+      ? Math.min(1.45, Math.max(0.25, params.moodParticipationMultiplier))
+      : 1;
+  const raw =
+    base *
+    activityFactor *
+    cooldownFactor *
+    interestMultiplier *
+    speechShareFactor *
+    moodParticipationMultiplier;
   const probability = Math.min(1, Math.max(0, raw));
 
   return {
@@ -1100,6 +1115,7 @@ export function computeNonMentionProbability(
     activityFactor,
     ...(params.interestMultiplier !== undefined ? { interestMultiplier } : {}),
     ...(params.speechShareFactor !== undefined ? { speechShareFactor } : {}),
+    ...(params.moodParticipationMultiplier !== undefined ? { moodParticipationMultiplier } : {}),
   };
 }
 
@@ -1123,6 +1139,7 @@ export interface SpeakGateOptions {
   personaInterests?: readonly PersonaInterest[] | (() => readonly PersonaInterest[]);
   semanticRetrieval?: SemanticRetrievalService;
   socialDecision?: SocialDecisionService;
+  moodTracker?: GroupMoodTracker;
   extraAliases?: readonly string[] | (() => readonly string[]);
   allowedGroups?: readonly string[];
   isGroupAllowed?: (groupId: string) => boolean;
@@ -1232,6 +1249,7 @@ export class SpeakGate {
     readonly PersonaInterest[] | (() => readonly PersonaInterest[]) | undefined;
   private readonly semanticRetrieval: SemanticRetrievalService | undefined;
   private readonly socialDecision: SocialDecisionService | undefined;
+  private readonly moodTracker: GroupMoodTracker;
   private readonly extraAliasesSource: readonly string[] | (() => readonly string[]) | undefined;
   private readonly allowedGroups: ReadonlySet<string>;
   private readonly isGroupAllowedFn: ((groupId: string) => boolean) | undefined;
@@ -1274,6 +1292,14 @@ export class SpeakGate {
     this.allowKnownBots = options.allowKnownBots ?? this.behavior.allowReplyToBots;
     this.store = options.store;
     this.clock = options.clock ?? SYSTEM_GATE_CLOCK;
+    this.moodTracker =
+      options.moodTracker ??
+      new GroupMoodTracker({
+        config: options.behavior.moodAndEnergy,
+        clock: this.clock,
+        maxReplyMessages: options.behavior.maxReplyMessages,
+        maxReplyChars: options.behavior.maxReplyChars,
+      });
     this.random = options.random ?? Math.random;
     this.activityTracker =
       options.activityTracker ??
@@ -1761,7 +1787,12 @@ export class SpeakGate {
   clearContinuationGroup(platform: Platform, groupId: string): boolean {
     this.recentBotInteractionsByKey.delete(`${platform}\0${groupId}`);
     this.topicTracker.clearGroup(platform, groupId);
+    this.moodTracker.resetGroup(platform, groupId);
     return this.continuationTracker.clearGroup(platform, groupId);
+  }
+
+  getMoodTracker(): GroupMoodTracker {
+    return this.moodTracker;
   }
 
   getTopicTracker(): TopicTracker {
@@ -3436,6 +3467,15 @@ export class SpeakGate {
         ? {
             interestMultiplier: participation.interestMultiplier,
             speechShareFactor: participation.speechShareFactor,
+          }
+        : {}),
+      ...(this.behavior.moodAndEnergy.enabled
+        ? {
+            moodParticipationMultiplier: this.moodTracker.evaluateMoodAdjustment(
+              params.platform,
+              params.groupId,
+              params.nowMs,
+            ).participationMultiplier,
           }
         : {}),
     });

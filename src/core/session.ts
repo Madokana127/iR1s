@@ -65,7 +65,7 @@ import {
   type GateDecision,
   type GateRandomSource,
 } from './gate.js';
-import { shouldKeepIntentByRoll } from './participation.js';
+import { matchPersonaInterests, shouldKeepIntentByRoll } from './participation.js';
 import {
   createSemanticJudgeFromConfig,
   hasAtAllDirection,
@@ -92,6 +92,9 @@ import {
 import { computeTypingDelayMs, humanizeReplies } from './humanize.js';
 import { DEFAULT_PERSONA, extractPersonaAliases, type Persona } from './persona.js';
 import { computePersonaVersion } from './persona-state.js';
+import type { BackgroundReflectionService } from './background-reflection.js';
+import type { MoodDirective } from './mood.js';
+import type { RelationshipDirective, SocialRelationshipService } from './social-relationship.js';
 import {
   Responder,
   buildOutgoingMessageFromReply,
@@ -189,6 +192,8 @@ export interface GroupSessionOptions {
   readonly semanticJudge?: SemanticJudge;
   readonly preSendJudge?: PreSendJudge;
   readonly semanticRetrieval?: SemanticRetrievalService;
+  readonly socialRelationshipService?: SocialRelationshipService;
+  readonly backgroundReflectionService?: BackgroundReflectionService;
   readonly behavior?: BehaviorConfig;
   readonly humanize?: HumanizeConfig;
   readonly clock?: SimClock;
@@ -308,6 +313,11 @@ interface ActiveTurn {
   inFlightSegmentDispatched: boolean;
   preSendFocus?: 'supplement' | 'correction' | 'followup';
   optionalParticipationRoll?: number;
+  moodDirective?: MoodDirective;
+  moodReplyRecorded?: boolean;
+  relationshipReplyRecorded?: boolean;
+  reflectionOutboundRecorded?: boolean;
+  reflectionErrorRecorded?: boolean;
 }
 
 interface ActiveSemanticJudgment {
@@ -639,9 +649,11 @@ export class GroupSession {
   private readonly dailySendLedger: DailySendLedger | undefined;
   private readonly semanticJudge: SemanticJudge | undefined;
   private readonly semanticRetrieval: SemanticRetrievalService | undefined;
+  private readonly socialRelationshipService: SocialRelationshipService | undefined;
+  private readonly backgroundReflectionService: BackgroundReflectionService | undefined;
   private readonly preSendJudge: PreSendJudge | undefined;
   private readonly behavior: BehaviorConfig;
-  private readonly humanizeConfig: HumanizeConfig;
+  private humanizeConfig: HumanizeConfig;
   private readonly clock: SimClock;
   private readonly random: GateRandomSource;
   private readonly allowedAtUserIds: ReadonlySet<string> | readonly string[] | undefined;
@@ -742,6 +754,8 @@ export class GroupSession {
     this.dailySendLedger = options.dailySendLedger ?? options.sendScheduler.getDailySendLedger();
     this.semanticJudge = options.semanticJudge;
     this.semanticRetrieval = options.semanticRetrieval;
+    this.socialRelationshipService = options.socialRelationshipService;
+    this.backgroundReflectionService = options.backgroundReflectionService;
     this.behavior = options.behavior ?? DEFAULT_BEHAVIOR_CONFIG;
     if (options.preSendJudge !== undefined) {
       this.preSendJudge = options.preSendJudge;
@@ -759,6 +773,9 @@ export class GroupSession {
         budgetLedger: deps.budgetLedger,
         contextWindow: deps.contextWindow,
         slotMaxOutputTokens: deps.slotMaxOutputTokens,
+        ...(deps.getSlotRuntimeConfig !== undefined
+          ? { getSlotRuntimeConfig: deps.getSlotRuntimeConfig }
+          : {}),
         clock: deps.clock,
         ...(deps.estimator !== undefined ? { estimator: deps.estimator } : {}),
         knownBotIds: deps.knownBotIds,
@@ -889,6 +906,10 @@ export class GroupSession {
 
   getState(): SessionState {
     return this.state;
+  }
+
+  setHumanizeConfig(next: HumanizeConfig): void {
+    this.humanizeConfig = next;
   }
 
   getActivityStatus(): {
@@ -3125,6 +3146,16 @@ export class GroupSession {
     }
 
     this.recordVerifiedSelfDisplayName(authoritative);
+    await this.recordMoodInboundMessage(authoritative);
+    if (this.behavior.socialRelationships.enabled && this.socialRelationshipService !== undefined) {
+      await this.recordSocialRelationshipInboundMessage(authoritative);
+    }
+    if (
+      this.behavior.backgroundReflection.enabled &&
+      this.backgroundReflectionService?.isEnabled() === true
+    ) {
+      await this.recordBackgroundReflectionInboundMessage(authoritative);
+    }
 
     if (this.activeJudgment !== null && this.activeTurn === null) {
       await this.onInboundDuringSemanticJudgment(authoritative);
@@ -3137,6 +3168,302 @@ export class GroupSession {
     }
 
     await this.evaluateGateForMessage(authoritative);
+  }
+
+  private async detectInboundAddressing(message: ChatMessage): Promise<AddressingResult> {
+    try {
+      return await detectAddressing({
+        message,
+        selfUserId: this.selfUserId,
+        aliases: this.getMergedAliases(),
+        knownBotIds: this.behavior.knownBotIds,
+        allowKnownBots: this.behavior.allowReplyToBots,
+        store: this.createSessionScopedStore(this.sessionGeneration),
+      });
+    } catch {
+      return {
+        strength: 'none',
+        isDirectMention: false,
+        hasWeakSignal: false,
+        signals: [],
+        ignoredAsSelf: false,
+        ignoredAsKnownBot: false,
+      };
+    }
+  }
+
+  private async recordMoodInboundMessage(message: ChatMessage): Promise<void> {
+    if (!this.behavior.moodAndEnergy.enabled) {
+      return;
+    }
+    if (
+      this.blacklistSet.has(message.sender.userId) ||
+      this.speakGate.isBotSenderMessage(message)
+    ) {
+      return;
+    }
+    const addressing = await this.detectInboundAddressing(message);
+    const directInteraction = addressing.isDirectMention;
+    const engagedInteraction = !directInteraction && addressing.hasWeakSignal;
+    this.speakGate.getMoodTracker().recordInboundMessage(this.platform, this.groupId, {
+      nowMs: this.clock.now(),
+      directInteraction,
+      engagedInteraction,
+    });
+  }
+
+  private async recordSocialRelationshipInboundMessage(message: ChatMessage): Promise<void> {
+    const service = this.socialRelationshipService;
+    if (
+      service === undefined ||
+      !this.behavior.socialRelationships.enabled ||
+      this.blacklistSet.has(message.sender.userId) ||
+      this.speakGate.isBotSenderMessage(message)
+    ) {
+      return;
+    }
+    try {
+      const addressing = await this.detectInboundAddressing(message);
+      const directInteraction = addressing.isDirectMention;
+      const weakInteraction = !directInteraction && addressing.hasWeakSignal;
+      const interests = (this.resolvePersona() ?? DEFAULT_PERSONA).interests;
+      const sharedTopicMatched =
+        matchPersonaInterests(extractPlainText(message.segments), interests).length > 0;
+      if (!directInteraction && !weakInteraction && !sharedTopicMatched) {
+        return;
+      }
+      await service.recordHumanToBotInteraction({
+        platform: this.platform,
+        groupId: this.groupId,
+        userId: message.sender.userId,
+        directInteraction,
+        weakInteraction,
+        sharedTopicMatched,
+        ...(message.sender.isBot === true ? { isBot: true } : {}),
+        nowMs: this.clock.now(),
+      });
+    } catch {
+      // Relationship tracking must never disturb the main message pipeline.
+    }
+  }
+
+  private async resolveRelationshipDirectiveForResponder(
+    turn: ActiveTurn,
+  ): Promise<RelationshipDirective | undefined> {
+    const service = this.socialRelationshipService;
+    if (service === undefined || !this.behavior.socialRelationships.enabled) {
+      return undefined;
+    }
+    const sender = turn.triggerMessage.sender;
+    if (
+      sender.userId === this.selfUserId ||
+      this.blacklistSet.has(sender.userId) ||
+      this.speakGate.isBotSenderMessage(turn.triggerMessage)
+    ) {
+      return undefined;
+    }
+    try {
+      return await service.getRelationshipDirective({
+        platform: this.platform,
+        groupId: this.groupId,
+        userId: sender.userId,
+        nowMs: this.clock.now(),
+      });
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async recordSocialRelationshipOutboundReply(
+    turn: ActiveTurn,
+    sentTimestamp: number,
+  ): Promise<void> {
+    const service = this.socialRelationshipService;
+    if (service === undefined || !this.behavior.socialRelationships.enabled) {
+      return;
+    }
+    if (
+      turn.isProbeTurn ||
+      turn.relationshipReplyRecorded === true ||
+      turn.sessionGeneration !== this.sessionGeneration
+    ) {
+      return;
+    }
+    const sender = turn.triggerMessage.sender;
+    if (
+      sender.userId === this.selfUserId ||
+      this.blacklistSet.has(sender.userId) ||
+      this.speakGate.isBotSenderMessage(turn.triggerMessage)
+    ) {
+      return;
+    }
+    turn.relationshipReplyRecorded = true;
+    const interests = (this.resolvePersona() ?? DEFAULT_PERSONA).interests;
+    const sharedTopicMatched =
+      matchPersonaInterests(extractPlainText(turn.triggerMessage.segments), interests).length > 0;
+    const nowMs = Number.isFinite(sentTimestamp) ? sentTimestamp : this.clock.now();
+    try {
+      await service.recordBotToHumanInteraction({
+        platform: this.platform,
+        groupId: this.groupId,
+        targetUserId: sender.userId,
+        sharedTopicMatched,
+        countSharedTopic: false,
+        ...(sender.isBot === true ? { isBot: true } : {}),
+        nowMs,
+      });
+    } catch {
+      // Relationship tracking must never disturb delivery confirmation.
+    }
+  }
+
+  private async recordBackgroundReflectionInboundMessage(message: ChatMessage): Promise<void> {
+    const service = this.backgroundReflectionService;
+    if (service === undefined || !service.isEnabled()) {
+      return;
+    }
+    if (
+      message.recalled === true ||
+      message.isSelf === true ||
+      message.sender.userId === this.selfUserId ||
+      message.sender.isBot === true ||
+      this.blacklistSet.has(message.sender.userId) ||
+      this.behavior.knownBotIds.includes(message.sender.userId) ||
+      this.speakGate.isBotSenderMessage(message)
+    ) {
+      return;
+    }
+    try {
+      const addressing = await this.detectInboundAddressing(message);
+      const directInteraction = addressing.isDirectMention;
+      const engagedInteraction = !directInteraction && addressing.hasWeakSignal;
+      service.recordInboundMessage({
+        platform: this.platform,
+        groupId: this.groupId,
+        directInteraction,
+        engagedInteraction,
+        text: extractPlainText(message.segments),
+        nowMs: this.clock.now(),
+      });
+    } catch {
+      // Reflection signals must never disturb the main message pipeline.
+    }
+  }
+
+  private async loadReflectionSuggestionsForTurn(): Promise<readonly string[] | undefined> {
+    const service = this.backgroundReflectionService;
+    if (service === undefined || !service.isEnabled()) {
+      return undefined;
+    }
+    try {
+      const suggestions = await service.getSuggestionsForTurn({
+        platform: this.platform,
+        groupId: this.groupId,
+        nowMs: this.clock.now(),
+      });
+      return suggestions.length > 0 ? suggestions : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private recordBackgroundReflectionOutboundReply(turn: ActiveTurn, sentTimestamp: number): void {
+    const service = this.backgroundReflectionService;
+    if (service === undefined || !service.isEnabled()) {
+      return;
+    }
+    if (
+      turn.isProbeTurn ||
+      turn.reflectionOutboundRecorded === true ||
+      turn.sessionGeneration !== this.sessionGeneration
+    ) {
+      return;
+    }
+    turn.reflectionOutboundRecorded = true;
+    const isSpontaneous =
+      !turn.isDirectMention && !turn.isStrongContinuation && turn.isSemanticContinuation !== true;
+    const nowMs = Number.isFinite(sentTimestamp) ? sentTimestamp : this.clock.now();
+    try {
+      service.recordBotOutbound({
+        platform: this.platform,
+        groupId: this.groupId,
+        isSpontaneous,
+        nowMs,
+      });
+    } catch {
+      // Reflection signals must never disturb delivery confirmation.
+    }
+  }
+
+  private resolveReflectionTurnErrorKind(outcome: string): string | undefined {
+    if (outcome === 'llm_error') {
+      return 'llm_error';
+    }
+    if (
+      outcome === 'invalid_output' ||
+      outcome === 'parse_error' ||
+      outcome === 'invalid_action' ||
+      outcome === 'empty_output' ||
+      outcome === 'plain_text_ignored' ||
+      outcome === 'conflicting_actions' ||
+      outcome === 'truncated' ||
+      outcome === 'refused' ||
+      outcome === 'policy_rejected'
+    ) {
+      return 'invalid_output';
+    }
+    return undefined;
+  }
+
+  private recordBackgroundReflectionTurnError(turn: ActiveTurn, errorKind: string): void {
+    const service = this.backgroundReflectionService;
+    if (service === undefined || !service.isEnabled()) {
+      return;
+    }
+    if (turn.reflectionErrorRecorded === true) {
+      return;
+    }
+    turn.reflectionErrorRecorded = true;
+    try {
+      service.recordTurnError({
+        platform: this.platform,
+        groupId: this.groupId,
+        errorKind,
+        nowMs: this.clock.now(),
+      });
+    } catch {
+      // Reflection signals must never disturb the main turn flow.
+    }
+  }
+
+  private resolveMoodDirectiveForResponder(nowMs: number): MoodDirective | undefined {
+    if (!this.behavior.moodAndEnergy.enabled) {
+      return undefined;
+    }
+    return this.speakGate
+      .getMoodTracker()
+      .evaluateMoodAdjustment(this.platform, this.groupId, nowMs).directive;
+  }
+
+  private recordMoodBotReply(turn: ActiveTurn, sentTimestamp: number): void {
+    if (!this.behavior.moodAndEnergy.enabled) {
+      return;
+    }
+    if (
+      turn.isProbeTurn ||
+      turn.moodReplyRecorded === true ||
+      turn.sessionGeneration !== this.sessionGeneration
+    ) {
+      return;
+    }
+    turn.moodReplyRecorded = true;
+    const isSpontaneous =
+      !turn.isDirectMention && !turn.isStrongContinuation && turn.isSemanticContinuation !== true;
+    const nowMs = Number.isFinite(sentTimestamp) ? sentTimestamp : this.clock.now();
+    this.speakGate.getMoodTracker().recordBotReply(this.platform, this.groupId, {
+      nowMs,
+      isSpontaneous,
+    });
   }
 
   private async evaluateGateForMessage(message: ChatMessage): Promise<void> {
@@ -5640,6 +5967,17 @@ export class GroupSession {
         }
       }
 
+      const moodDirective = this.resolveMoodDirectiveForResponder(this.clock.now());
+      turn.moodDirective = moodDirective;
+      const relationshipDirective =
+        this.behavior.socialRelationships.enabled && this.socialRelationshipService !== undefined
+          ? await this.resolveRelationshipDirectiveForResponder(turn)
+          : undefined;
+      const reflectionSuggestions =
+        this.behavior.backgroundReflection.enabled &&
+        this.backgroundReflectionService?.isEnabled() === true
+          ? await this.loadReflectionSuggestionsForTurn()
+          : undefined;
       return this.responder.respond({
         platform: this.platform,
         groupId: this.groupId,
@@ -5653,6 +5991,9 @@ export class GroupSession {
         triggerMessage: turn.triggerMessage,
         turnId: `${turn.turnId}:v${turn.planVersion}`,
         isDirectMention: turn.isDirectMention,
+        ...(moodDirective !== undefined ? { moodDirective } : {}),
+        ...(relationshipDirective !== undefined ? { relationshipDirective } : {}),
+        ...(reflectionSuggestions !== undefined ? { reflectionSuggestions } : {}),
         contextIsolation,
         ...(isPostResponse ||
         turn.preSendFocus === 'supplement' ||
@@ -5725,6 +6066,12 @@ export class GroupSession {
       planVersion,
       data: { phase: 'responder' },
     });
+    if (
+      this.behavior.backgroundReflection.enabled &&
+      this.backgroundReflectionService?.isEnabled() === true
+    ) {
+      this.recordBackgroundReflectionTurnError(turn, 'responder_error');
+    }
     await this.completeAndClearTurn(turn, 'responder_error');
   }
 
@@ -5749,6 +6096,18 @@ export class GroupSession {
     }
 
     turn.modelAbortController = null;
+
+    if (
+      this.behavior.backgroundReflection.enabled &&
+      this.backgroundReflectionService?.isEnabled() === true
+    ) {
+      const reflectionErrorKind = this.resolveReflectionTurnErrorKind(result.outcome);
+      if (reflectionErrorKind !== undefined) {
+        this.recordBackgroundReflectionTurnError(turn, reflectionErrorKind);
+      } else if (this.clock.now() >= turn.deadlineMs) {
+        this.recordBackgroundReflectionTurnError(turn, 'turn_timeout');
+      }
+    }
 
     if (this.clock.now() >= turn.deadlineMs) {
       await this.completeAndClearTurn(turn, 'turn_timeout');
@@ -5797,6 +6156,7 @@ export class GroupSession {
         retried: result.retried,
         isDirectMention: turn.isDirectMention,
         protocolMode: result.protocolMode,
+        ...(result.model !== undefined ? { model: result.model } : {}),
         messageCount: plannedMessageCount,
         ...(plannedTexts.length > 0 ? { plannedTexts } : {}),
         ...(result.intent !== undefined ? { intent: result.intent } : {}),
@@ -6099,10 +6459,27 @@ export class GroupSession {
     let textSegments: readonly PlannedSendSegment[] = [];
     if (result.messages.length > 0) {
       try {
+        const effectiveTurnMaxMessages = Math.max(
+          1,
+          Math.min(
+            this.behavior.maxReplyMessages,
+            turn.moodDirective?.maxMessages ?? this.behavior.maxReplyMessages,
+          ),
+        );
+        const effectiveTurnMaxChars = Math.min(
+          this.behavior.maxReplyChars,
+          Math.max(
+            20,
+            Math.min(
+              this.behavior.maxReplyChars,
+              turn.moodDirective?.maxMessageChars ?? this.behavior.maxReplyChars,
+            ),
+          ),
+        );
         const textMaxMessages =
           selectedSticker !== null
-            ? Math.max(1, this.behavior.maxReplyMessages - 1)
-            : this.behavior.maxReplyMessages;
+            ? Math.max(1, effectiveTurnMaxMessages - 1)
+            : effectiveTurnMaxMessages;
         const validationBase = {
           platform: this.platform,
           groupId: this.groupId,
@@ -6121,7 +6498,7 @@ export class GroupSession {
           items: result.messages,
           config: this.humanizeConfig,
           maxMessages: textMaxMessages,
-          maxMessageChars: this.behavior.maxReplyChars,
+          maxMessageChars: effectiveTurnMaxChars,
           contextMessages: latestContext,
           triggerMessage: turn.triggerMessage,
           isDirectMention: turn.isDirectMention,
@@ -6145,8 +6522,8 @@ export class GroupSession {
           humanized = humanizeReplies({
             items: result.messages,
             config: this.humanizeConfig,
-            maxMessages: this.behavior.maxReplyMessages,
-            maxMessageChars: this.behavior.maxReplyChars,
+            maxMessages: effectiveTurnMaxMessages,
+            maxMessageChars: effectiveTurnMaxChars,
             contextMessages: latestContext,
             triggerMessage: turn.triggerMessage,
             isDirectMention: turn.isDirectMention,
@@ -7079,6 +7456,19 @@ export class GroupSession {
 
         await this.persistBotMessageWithRetries(botMsg, turnId, planVersion);
         this.speakGate.recordBotMessageSent(this.groupId, sentTimestamp, this.platform);
+        this.recordMoodBotReply(turn, sentTimestamp);
+        if (
+          this.behavior.socialRelationships.enabled &&
+          this.socialRelationshipService !== undefined
+        ) {
+          await this.recordSocialRelationshipOutboundReply(turn, sentTimestamp);
+        }
+        if (
+          this.behavior.backgroundReflection.enabled &&
+          this.backgroundReflectionService?.isEnabled() === true
+        ) {
+          this.recordBackgroundReflectionOutboundReply(turn, sentTimestamp);
+        }
         const lateSpeakerId = turn.triggerMessage.sender.userId;
         if (!turn.recordedSpeakerReplyUserIds.has(lateSpeakerId)) {
           turn.recordedSpeakerReplyUserIds.add(lateSpeakerId);
@@ -7249,6 +7639,19 @@ export class GroupSession {
         await this.persistBotMessageWithRetries(botMsg, turnId, planVersion);
 
         this.speakGate.recordBotMessageSent(this.groupId, sentTimestamp, this.platform);
+        this.recordMoodBotReply(turn, sentTimestamp);
+        if (
+          this.behavior.socialRelationships.enabled &&
+          this.socialRelationshipService !== undefined
+        ) {
+          await this.recordSocialRelationshipOutboundReply(turn, sentTimestamp);
+        }
+        if (
+          this.behavior.backgroundReflection.enabled &&
+          this.backgroundReflectionService?.isEnabled() === true
+        ) {
+          this.recordBackgroundReflectionOutboundReply(turn, sentTimestamp);
+        }
         if (turn.sessionGeneration === this.sessionGeneration && !turn.invalidated) {
           await this.recordConfirmedBotMessageForContinuation({
             botMsg,
@@ -9091,6 +9494,8 @@ export interface GroupSessionManagerOptions {
   readonly semanticJudge?: SemanticJudge;
   readonly preSendJudge?: PreSendJudge;
   readonly semanticRetrieval?: SemanticRetrievalService;
+  readonly socialRelationshipService?: SocialRelationshipService;
+  readonly backgroundReflectionService?: BackgroundReflectionService;
   readonly behavior?: BehaviorConfig;
   readonly humanize?: HumanizeConfig;
   readonly allowedGroups?: readonly string[];
@@ -9116,6 +9521,7 @@ export class GroupSessionManager {
   private readonly options: GroupSessionManagerOptions;
   private readonly clock: SimClock;
   private readonly allowedGroupsSet: ReadonlySet<string>;
+  private humanizeConfig: HumanizeConfig;
   private readonly sessions = new Map<string, GroupSession>();
   private readonly lastStickerSentAtByGroup = new Map<string, number>();
   private readonly pendingDirectOps = new Set<Promise<void>>();
@@ -9129,6 +9535,14 @@ export class GroupSessionManager {
     this.options = options;
     this.clock = options.clock ?? new SystemClock();
     this.allowedGroupsSet = new Set(options.allowedGroups ?? []);
+    this.humanizeConfig = options.humanize ?? DEFAULT_HUMANIZE_CONFIG;
+  }
+
+  setHumanizeConfig(next: HumanizeConfig): void {
+    this.humanizeConfig = next;
+    for (const session of this.sessions.values()) {
+      session.setHumanizeConfig(next);
+    }
   }
 
   private isGroupAllowed(groupId: string): boolean {
@@ -9433,8 +9847,14 @@ export class GroupSessionManager {
       ...(this.options.semanticRetrieval !== undefined
         ? { semanticRetrieval: this.options.semanticRetrieval }
         : {}),
+      ...(this.options.socialRelationshipService !== undefined
+        ? { socialRelationshipService: this.options.socialRelationshipService }
+        : {}),
+      ...(this.options.backgroundReflectionService !== undefined
+        ? { backgroundReflectionService: this.options.backgroundReflectionService }
+        : {}),
       ...(this.options.behavior !== undefined ? { behavior: this.options.behavior } : {}),
-      ...(this.options.humanize !== undefined ? { humanize: this.options.humanize } : {}),
+      humanize: this.humanizeConfig,
       ...(this.options.clock !== undefined ? { clock: this.options.clock } : {}),
       ...(this.options.random !== undefined ? { random: this.options.random } : {}),
       ...(this.options.adapter.getMemberInfo !== undefined

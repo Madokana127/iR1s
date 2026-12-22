@@ -1,5 +1,6 @@
 import { parseArgs } from 'node:util';
 import { APP_NAME, APP_SLUG } from '../config/index.js';
+import { runAdminCliCommand } from './admin.js';
 import { runCaptureAnonCommand } from './capture-anon.js';
 import { runDbCommand } from './db.js';
 import { runGroupsCommand } from './groups.js';
@@ -54,12 +55,13 @@ export function formatHelpText(): string {
     '  db            离线只读统计或清理旧消息（需先停止 bot）：db preview --db <已有文件> --days <正整数>；db prune 参数相同并需终端输入 DELETE <六位数字> 确认',
     '  groups        离线查看群状态或显式恢复单个 qqbot 遗留 removed（不读配置、不联网）：groups status --db <已有文件>；groups recover --db <已有文件> --group <精确选择器> [--dry-run | --confirm]',
     '  memory        查看或清空群记忆：memory show --bot <目录> [--group <群ID>] [--platform <sim|onebot11|qqbot>] | memory forget --bot <目录> --group <群ID> [--user <用户ID>] [--yes]',
+    '  admin         管理一次性管理员绑定令牌与动态管理员（无需停 bot）：admin token [--ttl <秒>] | admin list | admin revoke (--user <[platform:]userId> | --all)',
     '',
     '选项:',
     '  -h, --help            显示帮助信息',
     '  -v, --version         显示版本号',
-    '  -c, --config <path>   [doctor | run | sim --llm | stickers] 指定配置文件路径（不能与 --bot 同用）',
-    '      --bot <dir>       [doctor | run | stickers | set-secret | ext | memory] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
+    '  -c, --config <path>   [doctor | run | sim --llm | stickers | admin] 指定配置文件路径（不能与 --bot 同用）',
+    '      --bot <dir>       [doctor | run | stickers | set-secret | ext | memory | admin] 指定独立 bot 目录（进程只读该目录，默认数据目录 <dir>/data）',
     '      --force           [set-secret] 覆盖已存在的密钥文件（非交互管道模式必须显式指定）',
     '      --yes             [ext approve | memory forget] 非交互模式下跳过二次确认直接写入',
     '      --online          [doctor] 允许对 qqbot 执行一次只读 getAppAccessToken 连通性检查（默认不联网）',
@@ -110,6 +112,7 @@ export function formatHelpText(): string {
     '  [img:路径]            附带图片路径或 URL',
     '  [sticker:路径]        附带表情包路径或 URL',
     '  /mute /unmute /usage /activity   管理员指令（需在配置 admin.users 中登记，sim 需带 [uid:ID]）',
+    '  /mngr <token>                    群内绑定管理员：先在终端运行 ir1s admin token 生成一次性令牌',
     '',
     'memory show 输出说明:',
     '  显示记忆配置与逐群摘要/成员备注/已退出成员数；摘要与备注来自群聊，打印前会剥离 ANSI 与控件字符。',
@@ -118,6 +121,9 @@ export function formatHelpText(): string {
 }
 
 export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  if (argv[0] === 'admin') {
+    return runAdminCliCommand(argv.slice(1), io);
+  }
   if (argv[0] === 'db') {
     return runDbCommand(argv.slice(1), io);
   }

@@ -1054,6 +1054,11 @@ export interface SemanticJudgeOptions {
   readonly budgetLedger: BudgetLedger;
   readonly contextWindow?: number;
   readonly slotMaxOutputTokens?: number;
+  /** Optional dynamic reader for hot-reloaded gate/chat slot limits. */
+  readonly getSlotRuntimeConfig?: () => {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  };
   readonly clock?: SemanticJudgeClock;
   readonly estimator?: TokenEstimator;
   readonly knownBotIds?: readonly string[];
@@ -1107,6 +1112,12 @@ export class SemanticJudge {
   private readonly budgetLedger: BudgetLedger;
   private readonly contextWindow: number;
   private readonly effectiveMaxOutputTokens: number;
+  private readonly getSlotRuntimeConfig:
+    | (() => {
+        readonly contextWindow: number;
+        readonly maxOutputTokens: number;
+      })
+    | undefined;
   private readonly clock: SemanticJudgeClock;
   private readonly estimator: TokenEstimator | undefined;
   private readonly knownBotIds: readonly string[];
@@ -1119,9 +1130,31 @@ export class SemanticJudge {
     this.contextWindow = options.contextWindow ?? DEFAULT_LLM_CONTEXT_WINDOW;
     const slotOut = options.slotMaxOutputTokens ?? DEFAULT_LLM_MAX_OUTPUT_TOKENS;
     this.effectiveMaxOutputTokens = Math.min(this.config.maxOutputTokens, slotOut);
+    this.getSlotRuntimeConfig = options.getSlotRuntimeConfig;
     this.clock = options.clock ?? SYSTEM_SEMANTIC_JUDGE_CLOCK;
     this.estimator = options.estimator;
     this.knownBotIds = options.knownBotIds ?? [];
+  }
+
+  private resolveSlotRuntime(): {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  } {
+    try {
+      const dynamic = this.getSlotRuntimeConfig?.();
+      if (dynamic !== undefined) {
+        return {
+          contextWindow: dynamic.contextWindow,
+          maxOutputTokens: Math.min(this.config.maxOutputTokens, dynamic.maxOutputTokens),
+        };
+      }
+    } catch {
+      // Dynamic config readers must never break judging.
+    }
+    return {
+      contextWindow: this.contextWindow,
+      maxOutputTokens: this.effectiveMaxOutputTokens,
+    };
   }
 
   isEnabled(): boolean {
@@ -1134,6 +1167,10 @@ export class SemanticJudge {
     readonly budgetLedger: BudgetLedger;
     readonly contextWindow: number;
     readonly slotMaxOutputTokens: number;
+    readonly getSlotRuntimeConfig?: () => {
+      readonly contextWindow: number;
+      readonly maxOutputTokens: number;
+    };
     readonly clock: SemanticJudgeClock;
     readonly estimator: TokenEstimator | undefined;
     readonly knownBotIds: readonly string[];
@@ -1150,6 +1187,9 @@ export class SemanticJudge {
       budgetLedger: this.budgetLedger,
       contextWindow: this.contextWindow,
       slotMaxOutputTokens: this.effectiveMaxOutputTokens,
+      ...(this.getSlotRuntimeConfig !== undefined
+        ? { getSlotRuntimeConfig: this.getSlotRuntimeConfig }
+        : {}),
       clock: this.clock,
       estimator: this.estimator,
       knownBotIds: this.knownBotIds,
@@ -1212,6 +1252,9 @@ export class SemanticJudge {
   }
 
   async judge(params: SemanticJudgeParams): Promise<SemanticJudgeResult> {
+    const slotRuntime = this.resolveSlotRuntime();
+    const contextWindow = slotRuntime.contextWindow;
+    const effectiveMaxOutputTokens = slotRuntime.maxOutputTokens;
     const baseCounts = {
       windowMessageCount: params.windowMessages.length,
       candidateMessageCount: params.candidateMessageIds.length,
@@ -1277,8 +1320,8 @@ export class SemanticJudge {
       candidateMessageIds: params.candidateMessageIds,
       ...(params.openThreads !== undefined ? { openThreads: params.openThreads } : {}),
       config: this.config,
-      contextWindow: this.contextWindow,
-      maxOutputTokens: this.effectiveMaxOutputTokens,
+      contextWindow: contextWindow,
+      maxOutputTokens: effectiveMaxOutputTokens,
       nowMs,
       ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
       ...(params.hasWaitedBefore === true ? { hasWaitedBefore: true } : {}),
@@ -1299,7 +1342,7 @@ export class SemanticJudge {
       groupId: params.groupId,
       isMention: false,
       estimatedInputTokens: built.estimatedInputTokens,
-      maxOutputTokens: this.effectiveMaxOutputTokens,
+      maxOutputTokens: effectiveMaxOutputTokens,
     });
 
     if (!reserve1.allowed) {
@@ -1386,7 +1429,7 @@ export class SemanticJudge {
     const request: LlmChatRequest = {
       system: built.systemPrompt,
       messages: [{ role: 'user', content: built.userPrompt }],
-      maxTokens: this.effectiveMaxOutputTokens,
+      maxTokens: effectiveMaxOutputTokens,
       temperature: 0,
       signal: requestSignal,
       onBeforeRetryAttempt: async (_nextAttempt, previousAttempt) => {
@@ -1408,7 +1451,7 @@ export class SemanticJudge {
           groupId: params.groupId,
           isMention: false,
           estimatedInputTokens: built.estimatedInputTokens,
-          maxOutputTokens: this.effectiveMaxOutputTokens,
+          maxOutputTokens: effectiveMaxOutputTokens,
         });
         if (!nextReserve.allowed) {
           transportBudgetExhausted = true;
@@ -1498,7 +1541,7 @@ export class SemanticJudge {
               platform: params.platform,
               groupId: params.groupId,
               estimatedInputTokens: built.estimatedInputTokens,
-              maxOutputTokens: this.effectiveMaxOutputTokens,
+              maxOutputTokens: effectiveMaxOutputTokens,
               outcome:
                 recSan.isValid && recSan.validUsage !== undefined
                   ? { type: 'usage', usage: recSan.validUsage }
@@ -1523,7 +1566,7 @@ export class SemanticJudge {
               platform: params.platform,
               groupId: params.groupId,
               estimatedInputTokens: built.estimatedInputTokens,
-              maxOutputTokens: this.effectiveMaxOutputTokens,
+              maxOutputTokens: effectiveMaxOutputTokens,
               outcome: { type: 'timeout' },
             });
             settledTotal += extra.settledTokens;
@@ -1649,6 +1692,7 @@ export function createSemanticJudgeFromConfig(params: {
   readonly config: Pick<AppConfig, 'behavior' | 'llm'>;
   readonly llmClient?: LlmClient;
   readonly budgetLedger: BudgetLedger;
+  readonly getSlotRuntimeConfig?: SemanticJudgeOptions['getSlotRuntimeConfig'];
   readonly clock?: SemanticJudgeClock;
   readonly estimator?: TokenEstimator;
 }): SemanticJudge {
@@ -1659,6 +1703,9 @@ export function createSemanticJudgeFromConfig(params: {
     budgetLedger: params.budgetLedger,
     contextWindow: gateSlot.contextWindow,
     slotMaxOutputTokens: gateSlot.maxOutputTokens,
+    ...(params.getSlotRuntimeConfig !== undefined
+      ? { getSlotRuntimeConfig: params.getSlotRuntimeConfig }
+      : {}),
     knownBotIds: params.config.behavior.knownBotIds,
     ...(params.clock !== undefined ? { clock: params.clock } : {}),
     ...(params.estimator !== undefined ? { estimator: params.estimator } : {}),

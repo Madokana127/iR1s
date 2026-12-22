@@ -142,6 +142,8 @@ export interface MemoryServiceOptions {
   readonly getGroups?: () => readonly MemoryGroupRef[];
   /** Caller passes `min(slot maxOutputTokens, 1024)`. */
   readonly maxOutputTokens?: number;
+  /** Optional dynamic reader for hot-reloaded memory slot limits. */
+  readonly getMaxOutputTokens?: () => number;
   /** Background loop cadence (default 60 seconds). */
   readonly scanIntervalMs?: number;
   readonly secrets?: readonly string[];
@@ -191,6 +193,7 @@ export class MemoryService {
   private readonly groups: readonly MemoryGroupRef[];
   private readonly getGroups: (() => readonly MemoryGroupRef[]) | undefined;
   private readonly maxOutputTokens: number;
+  private readonly getMaxOutputTokens: (() => number) | undefined;
   private readonly secrets: readonly string[];
   private readonly knownBotIds: ReadonlySet<string>;
   private readonly semanticRetrieval: SemanticRetrievalService | undefined;
@@ -229,6 +232,7 @@ export class MemoryService {
     this.groups = options.groups;
     this.getGroups = options.getGroups;
     this.maxOutputTokens = Math.max(1, options.maxOutputTokens ?? MEMORY_DEFAULT_MAX_OUTPUT_TOKENS);
+    this.getMaxOutputTokens = options.getMaxOutputTokens;
     this.scanIntervalMs = Math.max(1, options.scanIntervalMs ?? MEMORY_DEFAULT_SCAN_INTERVAL_MS);
     this.secrets = options.secrets ?? [];
     this.knownBotIds =
@@ -886,6 +890,18 @@ export class MemoryService {
     });
   }
 
+  private currentMaxOutputTokens(): number {
+    try {
+      const dynamic = this.getMaxOutputTokens?.();
+      if (dynamic !== undefined && Number.isFinite(dynamic)) {
+        return Math.max(1, Math.min(Math.floor(dynamic), MEMORY_DEFAULT_MAX_OUTPUT_TOKENS));
+      }
+    } catch {
+      // Dynamic config readers must never break memory jobs.
+    }
+    return this.maxOutputTokens;
+  }
+
   private async callModelAndPersist(params: {
     readonly group: MemoryGroupRef;
     readonly jobInput: MemoryJobInput;
@@ -897,6 +913,7 @@ export class MemoryService {
     readonly signal: AbortSignal;
   }): Promise<MemoryRunResult> {
     const { group, jobInput, startedAt, hourStart, signal } = params;
+    const maxOutputTokens = this.currentMaxOutputTokens();
     const key = memoryGroupKey(group);
     const failureContext = {
       key,
@@ -910,7 +927,7 @@ export class MemoryService {
     const baseRequest: LlmChatRequest = {
       system: jobInput.systemPrompt,
       messages: [{ role: 'user', content: jobInput.userPrompt }],
-      maxTokens: this.maxOutputTokens,
+      maxTokens: maxOutputTokens,
       temperature: MEMORY_JOB_TEMPERATURE,
     };
     const estimatedInputTokens = Math.max(
@@ -931,7 +948,7 @@ export class MemoryService {
     // estimate, so the cap cannot be bypassed by a lower pre-trim estimate.
     const usedThisHour = await this.store.getMemoryUsage!(hourStart);
     const hasHourlyHeadroom = (): boolean =>
-      usedThisHour + accumulatedTokens + estimatedInputTokens + this.maxOutputTokens <=
+      usedThisHour + accumulatedTokens + estimatedInputTokens + maxOutputTokens <=
       this.config.hourlyMaxTokens;
 
     if (!hasHourlyHeadroom()) {
@@ -994,7 +1011,7 @@ export class MemoryService {
           isMention: false,
           globalOnly: true,
           estimatedInputTokens,
-          maxOutputTokens: this.maxOutputTokens,
+          maxOutputTokens: maxOutputTokens,
         });
         if (!result.allowed) {
           return false;
@@ -1099,13 +1116,13 @@ export class MemoryService {
             const extraResult = await this.budgetLedger.recordUnreservedAttempt({
               groupId: MEMORY_BUDGET_GROUP_KEY,
               estimatedInputTokens,
-              maxOutputTokens: this.maxOutputTokens,
+              maxOutputTokens: maxOutputTokens,
               outcome: { type: 'timeout' },
             });
             accumulatedTokens += extraResult.settledTokens;
           } catch {
             // Be conservative: an unbilled attempt still consumes this hour's allowance.
-            accumulatedTokens += estimatedInputTokens + this.maxOutputTokens;
+            accumulatedTokens += estimatedInputTokens + maxOutputTokens;
             this.emitLog('warn', 'settle_failed', '记忆任务的额外尝试记账失败', group);
           }
         }

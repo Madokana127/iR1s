@@ -60,6 +60,14 @@ const QUOTE_CLOSE_BY_OPEN: ReadonlyMap<string, string> = new Map([
 ]);
 const QUOTE_CLOSE_CHARS = new Set(['”', '’', '」', '』', '》']);
 
+const AI_HELP_FENCED_CODE_PATTERN = /```[\s\S]*?```|~~~[\s\S]*?~~~/;
+const AI_HELP_INLINE_LIST_PATTERN =
+  /(?:^|[\s，。；：])(?:1[.、)）]|（1）|\(1\))[\s\S]+(?:2[.、)）]|（2）|\(2\))/;
+const AI_HELP_HEADING_PATTERN = /^#{1,6}\s+\S/m;
+const AI_HELP_BOLD_LABEL_PATTERN = /\*\*[^*\r\n]{1,32}\*\*\s*[：:]/;
+const AI_HELP_DISCOURSE_PATTERN =
+  /(?:步骤|原因(?:是|如下|在于)?|解决(?:方法|方案|办法)|排查|定位|用法|示例|格式如下|具体如下|总结一下|需要注意|报错|异常|配置文件|命令行|参数(?:说明)?|环境变量|返回值|复杂度|区别在于|建议按以下|可以按下面|首先[\s\S]{4,}?(?:其次|然后|最后)|第一[\s\S]{4,}?第二|\b(?:step\s*1|for example|in summary|solution|workaround|here(?:'s| is) how|you can run)\b)/i;
+
 function segmentGraphemes(text: string): GraphemeInfo[] {
   const result: GraphemeInfo[] = [];
   for (const part of GRAPHEME_SEGMENTER.segment(text)) {
@@ -80,6 +88,48 @@ export function countGraphemes(text: string): number {
     }
   }
   return count;
+}
+
+/**
+ * Returns true when a long reply clearly looks like an AI help / tutorial / troubleshooting /
+ * structured explanation rather than casual single-paragraph banter, so simulated typing delay
+ * can be skipped while ordinary persona chat keeps natural timing.
+ */
+export function isAiHelpReplyText(
+  text: string,
+  minChars: number = DEFAULT_HUMANIZE_CONFIG.helpReplyMinChars,
+): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || countGraphemes(trimmed) < minChars) {
+    return false;
+  }
+
+  if (AI_HELP_FENCED_CODE_PATTERN.test(trimmed)) {
+    return true;
+  }
+  const inlineCodeMatches = trimmed.match(/`[^`\r\n]+`/g);
+  if (inlineCodeMatches !== null && inlineCodeMatches.length >= 2) {
+    return true;
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  const listLineCount = lines.filter((line) => LIST_LINE_PATTERN.test(line)).length;
+  if (listLineCount >= 2) {
+    return true;
+  }
+  if (AI_HELP_INLINE_LIST_PATTERN.test(trimmed)) {
+    return true;
+  }
+  if (AI_HELP_HEADING_PATTERN.test(trimmed) || AI_HELP_BOLD_LABEL_PATTERN.test(trimmed)) {
+    return true;
+  }
+
+  const nonEmptyLineCount = lines.filter((line) => line.trim().length > 0).length;
+  if (nonEmptyLineCount >= 3) {
+    return true;
+  }
+
+  return AI_HELP_DISCOURSE_PATTERN.test(trimmed);
 }
 
 function collectProtectedSpans(text: string): TextSpan[] {
@@ -576,6 +626,7 @@ export interface TypingDelayInput {
   readonly text?: string;
   readonly segments?: readonly Segment[];
   readonly isMediaOnly?: boolean;
+  readonly skipTypingDelay?: boolean;
 }
 
 export type TypingDelayConfig = Pick<
@@ -587,7 +638,10 @@ export type TypingDelayConfig = Pick<
   | 'nextDelayPerCharMs'
   | 'nextDelayMaxMs'
   | 'mediaDelayMs'
->;
+> & {
+  readonly skipDelayForHelpReplies?: boolean;
+  readonly helpReplyMinChars?: number;
+};
 
 export function isMediaOnlyContent(input: {
   text?: string;
@@ -641,6 +695,16 @@ export function computeTypingDelayMs(
   }
 
   const text = input.text ?? '';
+  if (input.skipTypingDelay === true) {
+    return 0;
+  }
+  if (
+    (config.skipDelayForHelpReplies ?? DEFAULT_HUMANIZE_CONFIG.skipDelayForHelpReplies) &&
+    isAiHelpReplyText(text, config.helpReplyMinChars ?? DEFAULT_HUMANIZE_CONFIG.helpReplyMinChars)
+  ) {
+    return 0;
+  }
+
   const charCount = countGraphemes(text.trim());
   if (charCount === 0) {
     return 0;
@@ -1638,11 +1702,22 @@ export function humanizeReplies(options: HumanizeRepliesOptions): HumanizeResult
   }
 
   // 7) Compute typing delays and build OutgoingMessage segments.
+  const combinedTurnText = finalItems
+    .map((item) => item.text.trim())
+    .filter((text) => text.length > 0)
+    .join('\n');
+  const skipTurnTypingDelay =
+    cfg.skipDelayForHelpReplies && isAiHelpReplyText(combinedTurnText, cfg.helpReplyMinChars);
   let totalDelayMs = 0;
   const segments: PlannedSendSegment[] = finalItems.map((item, index) => {
     const outgoing: OutgoingMessage = buildOutgoingMessageFromReply(item);
     const delayMs = computeTypingDelayMs(
-      { index, text: item.text, segments: outgoing.segments },
+      {
+        index,
+        text: item.text,
+        segments: outgoing.segments,
+        skipTypingDelay: skipTurnTypingDelay,
+      },
       cfg,
     );
     totalDelayMs += delayMs;

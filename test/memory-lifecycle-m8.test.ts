@@ -722,7 +722,7 @@ describe('M8-5-2: M8-2 stale/legacy persona self-replies and M8-3 old sessionGen
     const store = await SqliteStore.open({ path: dbPath });
     const verifyDb = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      expect(readUserVersion(verifyDb)).toBe(18);
+      expect(readUserVersion(verifyDb)).toBe(20);
     } finally {
       verifyDb.close();
     }

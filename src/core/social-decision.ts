@@ -122,6 +122,11 @@ export interface SocialDecisionServiceOptions {
   readonly llmClient?: LlmClient;
   readonly contextWindow?: number;
   readonly slotMaxOutputTokens?: number;
+  /** Optional dynamic reader for hot-reloaded gate/chat slot limits. */
+  readonly getSlotRuntimeConfig?: () => {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  };
   readonly clock?: SocialDecisionClock;
   readonly estimator?: TokenEstimator;
 }
@@ -411,6 +416,12 @@ export class SocialDecisionService {
   private readonly llmClient: LlmClient | undefined;
   private readonly contextWindow: number;
   private readonly effectiveMaxOutputTokens: number;
+  private readonly getSlotRuntimeConfig:
+    | (() => {
+        readonly contextWindow: number;
+        readonly maxOutputTokens: number;
+      })
+    | undefined;
   private readonly clock: SocialDecisionClock;
   private readonly estimator: TokenEstimator | undefined;
   private readonly cache = new Map<string, SocialDecisionResult>();
@@ -421,12 +432,39 @@ export class SocialDecisionService {
     this.contextWindow = options.contextWindow ?? DEFAULT_LLM_CONTEXT_WINDOW;
     const slotOut = options.slotMaxOutputTokens ?? DEFAULT_LLM_MAX_OUTPUT_TOKENS;
     this.effectiveMaxOutputTokens = Math.min(this.config.maxOutputTokens, slotOut);
+    this.getSlotRuntimeConfig = options.getSlotRuntimeConfig;
     this.clock = options.clock ?? SYSTEM_SOCIAL_DECISION_CLOCK;
     this.estimator = options.estimator;
   }
 
   isEnabled(): boolean {
     return this.config.enabled;
+  }
+
+  /** Clears cached decisions so a hot-switched gate model takes effect immediately. */
+  clearCache(): void {
+    this.cache.clear();
+  }
+
+  private resolveSlotRuntime(): {
+    readonly contextWindow: number;
+    readonly maxOutputTokens: number;
+  } {
+    try {
+      const dynamic = this.getSlotRuntimeConfig?.();
+      if (dynamic !== undefined) {
+        return {
+          contextWindow: dynamic.contextWindow,
+          maxOutputTokens: Math.min(this.config.maxOutputTokens, dynamic.maxOutputTokens),
+        };
+      }
+    } catch {
+      // Dynamic config readers must never break decisions.
+    }
+    return {
+      contextWindow: this.contextWindow,
+      maxOutputTokens: this.effectiveMaxOutputTokens,
+    };
   }
 
   async decide(params: SocialDecisionRequest): Promise<SocialDecisionResult> {
@@ -446,11 +484,12 @@ export class SocialDecisionService {
       return { ok: false, failureReason: 'cancelled', llmCalled: false, cached: false };
     }
 
+    const slotRuntime = this.resolveSlotRuntime();
     const built = buildSocialDecisionPrompt({
       request: params,
       config: this.config,
-      contextWindow: this.contextWindow,
-      maxOutputTokens: this.effectiveMaxOutputTokens,
+      contextWindow: slotRuntime.contextWindow,
+      maxOutputTokens: slotRuntime.maxOutputTokens,
       ...(this.estimator !== undefined ? { estimator: this.estimator } : {}),
     });
     if (!built.ok) {
@@ -472,7 +511,7 @@ export class SocialDecisionService {
     const request: LlmChatRequest = {
       system: built.prompt.systemPrompt,
       messages: [{ role: 'user', content: built.prompt.userPrompt }],
-      maxTokens: this.effectiveMaxOutputTokens,
+      maxTokens: slotRuntime.maxOutputTokens,
       temperature: 0,
       signal: requestSignal,
     };
@@ -549,6 +588,7 @@ export class SocialDecisionService {
 export function createSocialDecisionFromConfig(params: {
   readonly config: Pick<AppConfig, 'behavior' | 'llm'>;
   readonly llmClient?: LlmClient;
+  readonly getSlotRuntimeConfig?: SocialDecisionServiceOptions['getSlotRuntimeConfig'];
   readonly clock?: SocialDecisionClock;
   readonly estimator?: TokenEstimator;
 }): SocialDecisionService {
@@ -558,6 +598,9 @@ export function createSocialDecisionFromConfig(params: {
     ...(params.llmClient !== undefined ? { llmClient: params.llmClient } : {}),
     contextWindow: gateSlot.contextWindow,
     slotMaxOutputTokens: gateSlot.maxOutputTokens,
+    ...(params.getSlotRuntimeConfig !== undefined
+      ? { getSlotRuntimeConfig: params.getSlotRuntimeConfig }
+      : {}),
     ...(params.clock !== undefined ? { clock: params.clock } : {}),
     ...(params.estimator !== undefined ? { estimator: params.estimator } : {}),
   });
